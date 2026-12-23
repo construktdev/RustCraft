@@ -18,6 +18,7 @@ use crate::net;
 use crate::packets::{self, Buf};
 use crate::player::GameMode;
 use crate::pool::Priority;
+use crate::props::Prop;
 use crate::server::Server;
 use crate::species;
 use crate::world::Pid;
@@ -135,6 +136,8 @@ const COMMANDS: &[Command] = commands! {
     "kill" 2 "[player | @e | creature]" "Kills players or all creatures of a kind" [Arg::Player] => cmd_kill;
     "summon" 2 "<creature> [x y z]" "Summons an animal or monster"
         [Arg::Creature, Arg::Position, Arg::Position, Arg::Position] => cmd_summon;
+    "event" 2 "<raid|patrol|trader|stop> [player] [level]" "Sends raiders or a wandering trader, or ends all raids"
+        [Arg::Choice(&["raid", "patrol", "trader", "stop"]), Arg::Player, Arg::Any] => cmd_event;
     "title" 2 "<player> <text> [| subtitle]" "Shows a title" [Arg::Player, Arg::Any] => cmd_title;
     "time" 2 "<set|add|query> [value]" "Sets the time of day"
         [Arg::Choice(&["set", "add", "query"]), Arg::Choice(&["day", "noon", "night", "midnight"])] => cmd_time;
@@ -845,14 +848,45 @@ impl Server {
 
     fn cmd_summon(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let name = args.get(0).ok_or("Usage: /summon <creature> [x y z]")?;
-        let species = species::by_name(name).ok_or_else(|| format!("The creature `{name}` does not exist here"))?;
         let words: Vec<&str> = (1..4).filter_map(|i| args.get(i)).collect();
-        let pos = self.coordinates(from, if words.is_empty() { &["~", "~", "~"] } else { &words })?;
+        let words = if words.is_empty() { vec!["~", "~", "~"] } else { words };
+        if let Some(prop) = Prop::by_name(name) {
+            let pos = self.coordinates(from, &words)?;
+            let title = prop.name();
+            self.spawn_prop(prop, pos, 0.0).ok_or("The world is not loaded there")?;
+            self.reply(from, format!("Summoned {title}"));
+            return Ok(());
+        }
+        let species = species::by_name(name).ok_or_else(|| format!("The creature `{name}` does not exist here"))?;
+        let pos = self.coordinates(from, &words)?;
         if self.level.difficulty == 0 && species.monster() {
             return Err("There are no monsters on peaceful difficulty".into());
         }
         self.spawn_mob(species, pos, |_| {}).ok_or("The world is not loaded there")?;
         self.reply(from, format!("Summoned {}", species.name));
+        Ok(())
+    }
+
+    fn cmd_event(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
+        let kind = args.get(0).ok_or("Usage: /event <raid|patrol|trader|stop> [player] [level]")?;
+        if kind == "stop" {
+            let ended = self.stop_raids();
+            self.reply(from, format!("Ended {ended} raids"));
+            return Ok(());
+        }
+        let level = args.get(2).map(number::<i32>).transpose()?.unwrap_or(1).clamp(1, 5);
+        for pid in self.targets_or_self(from, args.get(1))? {
+            let (done, problem) = match kind {
+                "raid" => (self.start_raid(pid, level), "There is no village here or raids are turned off"),
+                "patrol" => (self.send_patrol(Some(pid)), "There is no room for a patrol"),
+                "trader" => (self.send_trader(Some(pid)), "There is no room for a trader"),
+                _ => return Err(format!("Unknown event `{kind}`")),
+            };
+            if !done {
+                return Err(problem.into());
+            }
+        }
+        self.reply(from, format!("Sent: {kind}"));
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Increase on every incompatible change to these structures.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct RawData {
@@ -45,6 +45,8 @@ pub struct RawData {
     pub smelting: Vec<RawSmelting>,
     /// `blocks/stone`, `entities/cow`, `chests/igloo_chest`, ...
     pub loot: BTreeMap<String, LootTable>,
+    /// `farmer/level_1`, `wandering_trader/common`, ...
+    pub trades: BTreeMap<String, TradeSet>,
     pub worldgen: Worldgen,
 }
 
@@ -232,6 +234,8 @@ pub enum Condition {
     /// Appearance, such as the color of unshorn sheep
     Look(String),
     Biome(Vec<String>),
+    /// Leader of a patrol
+    Captain,
     Not(Box<Condition>),
     Any(Vec<Condition>),
     All(Vec<Condition>),
@@ -262,6 +266,14 @@ pub enum Modifier {
     /// Enchanted as at the table with this many levels
     EnchantLevels(Vec<i32>, Amount),
     Enchant(Vec<(i32, i32)>),
+    /// A random potion from this selection
+    PotionOne(Vec<i32>),
+    /// Leather in a random mixture of this many colors
+    Dye(Amount),
+    /// Suspicious stew with one of these effects
+    Stew(Vec<(i32, i32)>),
+    /// Potency of an ominous bottle
+    Omen(Amount),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -307,4 +319,32 @@ pub struct Pool {
 pub struct LootTable {
     pub pools: Vec<Pool>,
     pub modifiers: Vec<Modifier>,
+}
+
+/// Offers of a merchant from which some are drawn.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct TradeSet {
+    pub amount: i32,
+    pub trades: Vec<Trade>,
+}
+
+/// An offer. Items are ID and count.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Trade {
+    pub wants: (i32, i32),
+    /// Potion type the first item has to contain
+    pub potion: Option<i32>,
+    pub also: Option<(i32, i32)>,
+    pub gives: (i32, i32),
+    pub modifiers: Vec<Modifier>,
+    /// The offer lapses if the item could not be enchanted.
+    pub enchanted: bool,
+    /// Enchantments cost extra, these twice as much
+    pub surcharge: Option<Vec<i32>>,
+    pub uses: i32,
+    pub experience: i32,
+    /// How strongly reputation and demand affect the price
+    pub sway: f32,
+    /// Origins of the villagers who offer it, empty = all
+    pub homes: Vec<String>,
 }

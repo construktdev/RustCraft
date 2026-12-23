@@ -19,6 +19,7 @@ pub struct LootContext<'a> {
     pub size: i32,
     pub look: &'a str,
     pub biome: &'a str,
+    pub captain: bool,
 }
 
 /// A rolled stack including its special features
@@ -30,6 +31,10 @@ pub struct Drop {
     pub wear: Option<f32>,
     pub potion: Option<i32>,
     pub enchantments: Vec<(i32, i32)>,
+    pub color: Option<i32>,
+    /// Effect and duration of a suspicious stew
+    pub stew: Option<(i32, i32)>,
+    pub omen: Option<i32>,
 }
 
 impl LootContext<'_> {
@@ -41,6 +46,11 @@ impl LootContext<'_> {
 /// Rolls the loot. The result is item IDs with counts.
 pub fn roll(data: &GameData, table: &LootTable, context: &LootContext<'_>, rng: &mut Rng) -> Vec<(i32, i32)> {
     draw(data, table, context, rng).into_iter().map(|drop| (drop.item, drop.count)).collect()
+}
+
+/// Applies the special features of an offer to its item.
+pub fn refine(data: &GameData, modifiers: &[Modifier], rng: &mut Rng, drop: &mut Drop) {
+    apply(data, modifiers, &LootContext::default(), rng, drop);
 }
 
 /// Rolls the loot with all special features.
@@ -160,6 +170,7 @@ fn test(data: &GameData, condition: &Condition, context: &LootContext<'_>, rng: 
         }
         Condition::Size(min, max) => (*min..=*max).contains(&context.size),
         Condition::Look(look) => context.look == look,
+        Condition::Captain => context.captain,
         Condition::Biome(names) => names.iter().any(|name| crate::short(name) == crate::short(context.biome)),
         Condition::Not(inner) => !test(data, inner, context, rng),
         Condition::Any(list) => list.iter().any(|c| test(data, c, context, rng)),
@@ -213,7 +224,7 @@ fn apply(data: &GameData, modifiers: &[Modifier], context: &LootContext<'_>, rng
             Modifier::Wear(min, max) => drop.wear = Some(min + rng.f32() * (max - min)),
             Modifier::Potion(kind) => drop.potion = Some(*kind),
             Modifier::EnchantOne(choices) => {
-                let book = data.item(drop.item).short_name() == "book";
+                let book = matches!(data.item(drop.item).short_name(), "book" | "enchanted_book");
                 let fits = |id: &&i32| {
                     book || data.enchantments.get(**id as usize).is_some_and(|e| e.items.contains(&drop.item))
                 };
@@ -234,6 +245,19 @@ fn apply(data: &GameData, modifiers: &[Modifier], context: &LootContext<'_>, rng
                 drop.enchantments.extend(levels);
                 bind(data, drop);
             }
+            Modifier::PotionOne(kinds) if !kinds.is_empty() => {
+                drop.potion = Some(kinds[rng.below(kinds.len() as u32) as usize]);
+            }
+            Modifier::Dye(count) => {
+                let dyes: Vec<i32> =
+                    (0..amount(count, rng).max(1)).map(|_| DYES[rng.below(DYES.len() as u32) as usize]).collect();
+                drop.color = Some(mix(&dyes));
+            }
+            Modifier::Stew(effects) if !effects.is_empty() => {
+                drop.stew = Some(effects[rng.below(effects.len() as u32) as usize]);
+            }
+            Modifier::PotionOne(_) | Modifier::Stew(_) => {}
+            Modifier::Omen(level) => drop.omen = Some(amount(level, rng)),
         }
     }
 }
@@ -247,6 +271,23 @@ fn amount(value: &Amount, rng: &mut Rng) -> i32 {
         }
         Amount::Binomial(n, p) => binomial(*n, *p, rng),
     }
+}
+
+/// Colors of the dyes in the order of their numbers
+pub const DYES: [i32; 16] = [
+    0xF9_FFFE, 0xF9_801D, 0xC7_4EBD, 0x3A_B3DA, 0xFE_D83D, 0x80_C71F, 0xF3_8BAA, 0x47_4F52, 0x9D_9D97, 0x16_9C9C,
+    0x89_32B8, 0x3C_44AA, 0x83_5432, 0x5E_7C16, 0xB0_2E26, 0x1D_1D21,
+];
+
+/// Mixes colors the way leather takes them on: the average, but no darker than its parts.
+fn mix(colors: &[i32]) -> i32 {
+    let count = colors.len().max(1) as i32;
+    let parts = |color: i32| [color >> 16 & 0xFF, color >> 8 & 0xFF, color & 0xFF];
+    let brightest = |color: [i32; 3]| color.into_iter().max().unwrap_or(0);
+    let sum = colors.iter().fold([0; 3], |sum: [i32; 3], c| std::array::from_fn(|i| sum[i] + parts(*c)[i]));
+    let mean = sum.map(|v| v / count);
+    let wanted = colors.iter().map(|c| brightest(parts(*c))).sum::<i32>() / count;
+    mean.iter().fold(0, |out, v| out << 8 | (v * wanted / brightest(mean).max(1)).min(255))
 }
 
 fn binomial(n: i32, p: f32, rng: &mut Rng) -> i32 {

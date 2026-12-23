@@ -4,10 +4,11 @@
 use bytes::BufMut;
 use rc_data::data;
 use rc_data::ids::PlayOut;
-use rc_protocol::{BlockPos, Text, Uuid, Write};
+use rc_protocol::{BlockPos, Nbt, Text, Uuid, Write};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::effects::{Effect, Modifier};
+use crate::folk::Offer;
 
 pub type Buf = Vec<u8>;
 
@@ -37,6 +38,8 @@ pub mod game {
 
 pub mod sound {
     pub const BLOCKS: i32 = 4;
+    pub const HOSTILE: i32 = 5;
+    pub const NEUTRAL: i32 = 6;
     pub const PLAYERS: i32 = 7;
 }
 
@@ -265,6 +268,41 @@ pub fn motion(entity: i32, velocity: [f64; 3]) -> Buf {
     out
 }
 
+/// Who sits on this entity.
+pub fn passengers(vehicle: i32, riders: &[i32]) -> Buf {
+    let mut out = begin(ids().set_passengers);
+    out.varint(vehicle);
+    out.varint(riders.len() as i32);
+    riders.iter().for_each(|rider| out.varint(*rider));
+    out
+}
+
+/// Ties a creature to its holder, 0 = nobody.
+pub fn link(leashed: i32, holder: i32) -> Buf {
+    let mut out = begin(ids().set_entity_link);
+    out.put_i32(leashed);
+    out.put_i32(holder);
+    out
+}
+
+/// Puts the vehicle a client steers itself back in its place.
+pub fn move_vehicle(pos: [f64; 3], yaw: f32, pitch: f32) -> Buf {
+    let mut out = begin(ids().move_vehicle);
+    pos.iter().for_each(|v| out.put_f64(*v));
+    out.put_f32(yaw);
+    out.put_f32(pitch);
+    out
+}
+
+/// Window of a rideable animal, `columns` of three slots each for its luggage
+pub fn mount_screen(window: i32, columns: i32, entity: i32) -> Buf {
+    let mut out = begin(ids().mount_screen_open);
+    out.varint(window);
+    out.varint(columns);
+    out.put_i32(entity);
+    out
+}
+
 pub fn swing(entity: i32, offhand: bool) -> Buf {
     let mut out = begin(ids().swing_animation);
     out.varint(entity);
@@ -435,6 +473,46 @@ pub fn open_screen(window: i32, menu: i32, title: &Text) -> Buf {
     out
 }
 
+/// What a merchant has to offer
+pub fn merchant_offers(window: i32, offers: &[Offer], level: i32, experience: i32, settled: bool) -> Buf {
+    let mut out = begin(ids().merchant_offers);
+    out.varint(window);
+    out.varint(offers.len() as i32);
+    for offer in offers {
+        out.varint(offer.wants.0);
+        out.varint(offer.wants.1);
+        match (offer.potion, data().registry_id("minecraft:data_component_type", "minecraft:potion_contents")) {
+            (Some(kind), Some(component)) => {
+                out.varint(1);
+                out.varint(component);
+                out.boolean(true);
+                out.varint(kind);
+                out.extend_from_slice(&[0; 3]);
+            }
+            _ => out.varint(0),
+        }
+        offer.gives.write(&mut out);
+        out.boolean(offer.also.is_some());
+        if let Some((id, count)) = offer.also {
+            out.varint(id);
+            out.varint(count);
+            out.varint(0);
+        }
+        out.boolean(offer.sold_out());
+        for number in [offer.uses, offer.limit, offer.experience, offer.special] {
+            out.put_i32(number);
+        }
+        out.put_f32(offer.sway);
+        out.put_i32(offer.demand);
+    }
+    out.varint(level);
+    out.varint(experience);
+    // Progress bar and restocking only concern settled villagers.
+    out.boolean(settled);
+    out.boolean(settled);
+    out
+}
+
 pub fn sign_editor(pos: BlockPos, back: bool) -> Buf {
     let mut out = begin(ids().open_sign_editor);
     out.position(pos);
@@ -458,6 +536,8 @@ pub mod boss_bar {
     pub const GREEN: i32 = 3;
     pub const YELLOW: i32 = 4;
     pub const RED: i32 = 2;
+    pub const PINK: i32 = 0;
+    pub const PURPLE: i32 = 5;
 }
 
 fn boss_event(id: Uuid, action: i32) -> Buf {
@@ -568,6 +648,15 @@ impl Meta {
     }
 
     /// Number with a serializer of its own, such as an entry of a registry
+    /// Particles of the dragon's breath at normal strength
+    pub fn breath(self, index: u8) -> Self {
+        let Some(kind) = data().registry_id("minecraft:particle_type", "minecraft:dragon_breath") else { return self };
+        let mut out = self.entry(index, 16);
+        out.0.varint(kind);
+        out.0.put_f32(1.0);
+        out
+    }
+
     pub fn raw(self, index: u8, form: i32, value: i32) -> Self {
         let mut out = self.entry(index, form);
         out.0.varint(value);
@@ -611,6 +700,31 @@ impl Meta {
     pub fn boolean(self, index: u8, value: bool) -> Self {
         let mut out = self.entry(index, 8);
         out.0.boolean(value);
+        out
+    }
+
+    /// Three angles in degrees
+    pub fn angles(self, index: u8, value: [f32; 3]) -> Self {
+        let mut out = self.entry(index, 9);
+        value.iter().for_each(|v| out.0.put_f32(*v));
+        out
+    }
+
+    /// Reference to a living entity
+    pub fn reference(self, index: u8, value: Option<Uuid>) -> Self {
+        let mut out = self.entry(index, 13);
+        out.0.boolean(value.is_some());
+        if let Some(id) = value {
+            out.0.uuid(id);
+        }
+        out
+    }
+
+    /// Displayed name in its network form
+    pub fn name(self, value: &Nbt) -> Self {
+        let mut out = self.entry(2, 6);
+        out.0.boolean(true);
+        value.write_network(&mut out.0);
         out
     }
 

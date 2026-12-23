@@ -2,21 +2,25 @@
 
 use rc_data::loot::{self, LootContext};
 use rc_data::{Rng, data};
-use rc_protocol::{BlockPos, Compound};
+use rc_protocol::{BlockPos, Compound, Nbt};
 use rc_world::chunk::{MAX_Y, MIN_Y};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::blocks::Hazard;
+use crate::boss::Craft;
 use crate::effects::Effect;
 use crate::entity::{Entity, Kind};
+use crate::folk::Folk;
 use crate::missiles::{Arrow, Missile};
 use crate::motion::Aabb;
 use crate::packets::{self, Buf, Meta};
 use crate::paths::Walker;
 use crate::play::Aim;
 use crate::player::{GameMode, MAX_AIR, Relay};
+use crate::raid::Band;
 use crate::server::Server;
 use crate::species::{self, Attack, CREATURE, GROUPS, Gait, MISC, Species, Temper};
+use crate::tame::Bond;
 use crate::world::Pid;
 
 /// Sound categories for monsters and animals
@@ -27,7 +31,7 @@ const CHILDHOOD: i32 = 24_000;
 const PAUSE: i32 = 6_000;
 const LOVE: i32 = 600;
 /// Falling over and disappearing
-const DYING: i32 = 20;
+pub const DYING: i32 = 20;
 /// A hit protects from further ones for this long.
 const PROTECTED: u32 = 10;
 /// A player counts as the victor for this long after their last hit.
@@ -58,35 +62,54 @@ pub struct Mob {
 
     /// Dead for this many ticks, 0 = alive
     pub dying: i32,
-    hurt_at: Option<u32>,
-    last_damage: f32,
+    pub hurt_at: Option<u32>,
+    pub last_damage: f32,
     /// Last player who injured it
-    credit: Option<(String, u64)>,
+    pub credit: Option<(String, u64)>,
     pub target: Option<i32>,
     /// A peaceful creature stays angry for this long.
-    anger: i32,
-    cooldown: i32,
-    swell: i32,
-    swelling: bool,
-    path: Vec<BlockPos>,
+    pub anger: i32,
+    pub cooldown: i32,
+    pub swell: i32,
+    pub swelling: bool,
+    pub path: Vec<BlockPos>,
     /// Target in the water or in the air
-    goal: Option<[f64; 3]>,
-    pace: f64,
+    pub goal: Option<[f64; 3]>,
+    pub pace: f64,
     /// Look for a new path at this time at the earliest
-    repath: u32,
-    panic: i32,
-    mating: i32,
+    pub repath: u32,
+    pub panic: i32,
+    pub mating: i32,
     pub head: f32,
     /// What it looks at and for how much longer
-    gaze: Option<([f64; 3], i32)>,
-    idle: i32,
-    voice: i32,
-    fall: f64,
-    blocked: bool,
-    stuck: i32,
-    hop: i32,
+    pub gaze: Option<([f64; 3], i32)>,
+    pub idle: i32,
+    pub voice: i32,
+    pub fall: f64,
+    pub blocked: bool,
+    pub stuck: i32,
+    pub hop: i32,
     /// The appearance has changed.
-    dirty: bool,
+    pub dirty: bool,
+
+    /// Relationship to its owner, saddle and luggage
+    pub bond: Bond,
+    /// Entity that holds its leash
+    pub leash: Option<i32>,
+    /// Fence it was tied to when it was saved
+    pub tether: Option<BlockPos>,
+    /// Given name in its network form
+    pub name: Option<Nbt>,
+    /// On its way to its owner
+    pub trailing: bool,
+    /// Ticks of weakness left, the first half of a cure
+    pub weak: i32,
+    /// Profession, offers and acquaintances of villagers and traders
+    pub folk: Option<Box<Folk>>,
+    /// Membership in a patrol or a raid
+    pub band: Option<Box<Band>>,
+    /// State of a boss or a spellcaster
+    pub craft: Craft,
 }
 
 impl std::fmt::Debug for Mob {
@@ -97,13 +120,13 @@ impl std::fmt::Debug for Mob {
 
 /// A living target, player or mob
 #[derive(Clone, Copy)]
-struct Creature {
-    id: i32,
-    pos: [f64; 3],
-    body: Aabb,
-    eyes: [f64; 3],
-    player: Option<Pid>,
-    index: Option<usize>,
+pub struct Creature {
+    pub id: i32,
+    pub pos: [f64; 3],
+    pub body: Aabb,
+    pub eyes: [f64; 3],
+    pub player: Option<Pid>,
+    pub index: Option<usize>,
 }
 
 /// Cause of damage that is not a player
@@ -114,7 +137,7 @@ pub struct Foe {
     pub name: &'static str,
 }
 
-fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
 }
 
@@ -123,12 +146,12 @@ pub fn block_at(pos: [f64; 3]) -> BlockPos {
 }
 
 /// Turns `from` towards `to` by at most `limit` degrees.
-fn turn(from: f32, to: f32, limit: f32) -> f32 {
+pub fn turn(from: f32, to: f32, limit: f32) -> f32 {
     let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
     from + delta.clamp(-limit, limit)
 }
 
-fn facing(from: [f64; 3], to: [f64; 3]) -> f32 {
+pub fn facing(from: [f64; 3], to: [f64; 3]) -> f32 {
     (to[2] - from[2]).atan2(to[0] - from[0]).to_degrees() as f32 - 90.0
 }
 
@@ -143,7 +166,7 @@ impl Mob {
             "piglin_brute" => "golden_axe",
             _ => "",
         };
-        Self {
+        let mut mob = Self {
             species,
             health: species.health,
             growth: 0,
@@ -180,7 +203,19 @@ impl Mob {
             stuck: 0,
             hop: 10,
             dirty: false,
-        }
+            bond: Bond::new(species, rng),
+            leash: None,
+            tether: None,
+            name: None,
+            trailing: false,
+            weak: 0,
+            folk: Folk::new(species),
+            band: None,
+            craft: Craft::default(),
+        };
+        mob.health = mob.max_health();
+        mob.kept = mob.boss();
+        mob
     }
 
     pub fn alive(&self) -> bool {
@@ -192,7 +227,12 @@ impl Mob {
     }
 
     pub fn max_health(&self) -> f32 {
-        if self.species.gait == Gait::Hop { (self.size * self.size) as f32 } else { self.species.health }
+        match self.species.name {
+            _ if self.species.gait == Gait::Hop => (self.size * self.size) as f32,
+            _ if self.bond.vigor > 0.0 => self.bond.vigor,
+            "wolf" if self.bond.tame => 40.0,
+            _ => self.species.health,
+        }
     }
 
     pub fn resize(&mut self, size: i32) {
@@ -200,7 +240,7 @@ impl Mob {
         self.health = self.max_health();
     }
 
-    fn scale(&self) -> f64 {
+    pub fn scale(&self) -> f64 {
         if self.species.gait == Gait::Hop {
             f64::from(self.size)
         } else if self.baby() {
@@ -214,33 +254,46 @@ impl Mob {
         (self.species.width * self.scale(), self.species.height * self.scale())
     }
 
-    fn body(&self, pos: [f64; 3]) -> Aabb {
+    pub fn body(&self, pos: [f64; 3]) -> Aabb {
         let (width, height) = self.dimensions();
         Aabb::standing(pos, width, height)
     }
 
-    fn eyes(&self, pos: [f64; 3]) -> [f64; 3] {
+    pub fn eyes(&self, pos: [f64; 3]) -> [f64; 3] {
         [pos[0], pos[1] + self.species.eyes * self.scale(), pos[2]]
     }
 
-    fn speed(&self) -> f64 {
-        let base = if self.species.gait == Gait::Hop { 0.2 + 0.1 * f64::from(self.size) } else { self.species.speed };
+    pub fn speed(&self) -> f64 {
+        let base = match () {
+            () if self.species.gait == Gait::Hop => 0.2 + 0.1 * f64::from(self.size),
+            () if self.bond.pace > 0.0 => self.bond.pace,
+            () => self.species.speed,
+        };
         // Small zombies run.
         let quick = self.baby() && self.species.monster();
         base * self.pace * if quick { 1.5 } else { 1.0 }
     }
 
-    fn walker(&self) -> Walker {
+    pub fn walker(&self) -> Walker {
         let (width, height) = self.dimensions();
         Walker { width, height, swims: self.species.gait == Gait::Both, fireproof: self.species.fireproof, drop: 3 }
     }
 
-    fn halt(&mut self) {
+    pub fn halt(&mut self) {
         self.path.clear();
         self.goal = None;
     }
 
-    fn resting(&self) -> bool {
+    pub fn glows(&self) -> bool {
+        self.band.as_ref().is_some_and(|band| band.glow > 0)
+    }
+
+    /// Is it invisible right now?
+    pub fn unseen(&self) -> bool {
+        self.folk.as_ref().is_some_and(|folk| folk.hidden)
+    }
+
+    pub fn resting(&self) -> bool {
         self.path.is_empty() && self.goal.is_none()
     }
 
@@ -249,7 +302,8 @@ impl Mob {
         let data = data();
         // A value in the wrong form would disconnect the client, so better none at all.
         let place = |name: &str, form: i32| data.field(name).filter(|(_, f)| *f == form).map(|(index, _)| index);
-        let mut meta = Meta::new(id).byte(0, u8::from(self.fire > 0));
+        let mut meta =
+            Meta::new(id).byte(0, u8::from(self.fire > 0) | u8::from(self.unseen()) << 5 | u8::from(self.glows()) << 6);
         if let Some(index) = place("LivingEntity.DATA_HEALTH_ID", 3) {
             meta = meta.float(index, self.health.max(0.0));
         }
@@ -271,7 +325,8 @@ impl Mob {
             "villager" | "zombie_villager" => {
                 let owner = if self.species.name == "villager" { "Villager" } else { "ZombieVillager" };
                 if let Some((index, form)) = data.field(&format!("{owner}.DATA_VILLAGER_DATA")) {
-                    meta = meta.villager(index, form, [self.look & 0xFF, self.look >> 8 & 0xFF, 1]);
+                    let level = self.folk.as_ref().map_or(1, |folk| folk.level);
+                    meta = meta.villager(index, form, [self.look & 0xFF, self.look >> 8 & 0xFF, level]);
                 }
             }
             "creeper" => {
@@ -296,11 +351,16 @@ impl Mob {
             }
             _ => {}
         }
+        if let Some(name) = &self.name {
+            meta = meta.name(name);
+        }
+        meta = self.craft_fields(self.folk_fields(self.bond_fields(meta)));
         meta.finish()
     }
 
     pub fn store(&self, tag: Compound) -> Compound {
-        tag.with("Health", self.health)
+        let mut tag = tag
+            .with("Health", self.health)
             .with("Age", self.growth)
             .with("InLove", self.love)
             .with("Fire", self.fire as i16)
@@ -309,13 +369,29 @@ impl Mob {
             .with("Look", self.look)
             .with("Sheared", self.sheared)
             .with("Size", self.size)
-            .with("EggLayTime", self.egg)
+            .with("EggLayTime", self.egg);
+        self.bond.store(&mut tag);
+        if let Some(fence) = self.tether {
+            tag.put("leash", Nbt::IntArray(vec![fence.x, fence.y, fence.z]));
+        }
+        if let Some(name) = &self.name {
+            tag.put("CustomName", name.clone());
+        }
+        if let Some(folk) = &self.folk {
+            folk.store(&mut tag);
+        }
+        if let Some(band) = &self.band {
+            band.store(&mut tag);
+        }
+        self.craft.store(&mut tag);
+        tag
     }
 
     pub fn restore(species: &'static Species, tag: &Compound, rng: &mut Rng) -> Self {
         let mut mob = Self::new(species, rng);
         let int = |key: &str, other: i32| tag.int(key).map_or(other, |v| v as i32);
         mob.size = int("Size", 1).clamp(1, 16);
+        mob.bond.restore(tag);
         mob.health = tag.double("Health").map_or(mob.max_health(), |v| v as f32).clamp(0.5, mob.max_health());
         mob.growth = int("Age", 0);
         mob.love = int("InLove", 0);
@@ -325,6 +401,17 @@ impl Mob {
         mob.look = int("Look", 0);
         mob.sheared = int("Sheared", 0) != 0;
         mob.egg = int("EggLayTime", mob.egg);
+        if let Some(Nbt::IntArray(at)) = tag.get("leash")
+            && let [x, y, z] = at[..]
+        {
+            mob.tether = Some(BlockPos::new(x, y, z));
+        }
+        mob.name = tag.get("CustomName").cloned();
+        if let Some(folk) = &mut mob.folk {
+            folk.restore(tag);
+        }
+        mob.band = Band::restore(tag);
+        mob.craft.restore(tag);
         mob
     }
 }
@@ -425,7 +512,7 @@ impl Server {
 
     // ---- Who is where ----------------------------------------------------------------
 
-    fn creature(&self, id: i32) -> Option<Creature> {
+    pub fn creature(&self, id: i32) -> Option<Creature> {
         if let Some(index) = self.entities.by_id(id) {
             return self.mob_creature(index);
         }
@@ -441,7 +528,7 @@ impl Server {
         Some(Foe { id, pos: entity.pos, name: mob.species.name })
     }
 
-    fn mob_creature(&self, index: usize) -> Option<Creature> {
+    pub fn mob_creature(&self, index: usize) -> Option<Creature> {
         let entity = self.entities.get(index)?;
         let Kind::Mob(mob) = &entity.kind else { return None };
         mob.alive().then(|| Creature {
@@ -473,7 +560,7 @@ impl Server {
         out
     }
 
-    fn nearest_mob(&self, pos: [f64; 3], range: f64, fits: impl Fn(&Mob) -> bool) -> Option<Creature> {
+    pub fn nearest_mob(&self, pos: [f64; 3], range: f64, fits: impl Fn(&Mob) -> bool) -> Option<Creature> {
         let area = Aabb::standing(pos, 0.0, 0.0).grown([range, range.min(8.0), range]);
         let near = self
             .mobs_near(area)
@@ -498,7 +585,7 @@ impl Server {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    fn sees(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+    pub fn sees(&self, from: [f64; 3], to: [f64; 3]) -> bool {
         let length = distance(from, to);
         length < 1e-6 || {
             let aim = std::array::from_fn(|i| (to[i] - from[i]) / length);
@@ -539,14 +626,18 @@ impl Server {
         entity.kind = Kind::Mob(mob);
         if keep {
             self.rehome(index, entity);
+            self.carry(entity);
             self.relay_mob(entity);
         }
         keep
     }
 
-    fn live_on(&mut self, index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
+    pub fn live_on(&mut self, index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
         if entity.pos[1] < f64::from(MIN_Y - 64) {
             return false;
+        }
+        if mob.dying > 0 && mob.species.name == "ender_dragon" {
+            return self.soar(entity, mob);
         }
         if mob.dying > 0 {
             mob.dying += 1;
@@ -563,11 +654,36 @@ impl Server {
             return false;
         }
         mob.idle = if nearest.is_some_and(|d| d < 32.0) { 0 } else { mob.idle + 1 };
+        if mob.species.name == "ender_dragon" {
+            return self.soar(entity, mob);
+        }
         self.endure(entity, mob);
         if !mob.alive() {
             return true;
         }
         self.age(entity, mob);
+        self.bewitch(entity, mob);
+        if !mob.alive() {
+            return true;
+        }
+        if mob.species.name == "wither" {
+            self.rage(index, entity, mob);
+            self.murmur(entity, mob);
+            return true;
+        }
+        if mob.bond.leaping > 0 {
+            mob.bond.leaping -= 1;
+            mob.dirty |= mob.bond.leaping == 0;
+        }
+        mob.weak = (mob.weak - 1).max(0);
+        if mob.folk.is_some() && !self.grow_old(entity, mob) {
+            return false;
+        }
+        if self.driven(entity, mob) {
+            self.murmur(entity, mob);
+            return true;
+        }
+        self.buck(entity, mob);
         mob.cooldown = (mob.cooldown - 1).max(0);
         mob.panic = (mob.panic - 1).max(0);
         if mob.anger > 0 {
@@ -589,17 +705,20 @@ impl Server {
         if !mob.alive() {
             return true;
         }
-        self.travel(entity, mob, step);
-        self.jostle(index, entity, mob);
+        if entity.vehicle.is_none() {
+            self.tug(entity, mob);
+            self.travel(entity, mob, step);
+            self.jostle(index, entity, mob);
+        }
         self.gaze(entity, mob);
         self.murmur(entity, mob);
         true
     }
 
     /// Does this creature disappear because no player is nearby?
-    fn fades(&mut self, mob: &Mob, nearest: Option<f64>) -> bool {
+    pub fn fades(&mut self, mob: &Mob, nearest: Option<f64>) -> bool {
         let species = mob.species;
-        if self.level.difficulty == 0 && species.monster() {
+        if self.level.difficulty == 0 && species.monster() && species.name != "ender_dragon" {
             return true;
         }
         let Some(near) = nearest else { return false };
@@ -610,7 +729,7 @@ impl Server {
     }
 
     /// Growth, eggs, wool.
-    fn age(&mut self, entity: &mut Entity, mob: &mut Mob) {
+    pub fn age(&mut self, entity: &mut Entity, mob: &mut Mob) {
         if mob.growth != 0 {
             let grown = mob.growth == -1;
             // Small zombies stay small.
@@ -660,7 +779,7 @@ impl Server {
     }
 
     /// Fire, lava, water, sun and tight spots.
-    fn endure(&mut self, entity: &mut Entity, mob: &mut Mob) {
+    pub fn endure(&mut self, entity: &mut Entity, mob: &mut Mob) {
         let species = mob.species;
         let (mut wet, mut lava, mut danger) = (false, false, Hazard::None);
         for block in mob.body(entity.pos).blocks() {
@@ -735,7 +854,7 @@ impl Server {
         }
     }
 
-    fn ignite(&self, mob: &mut Mob, ticks: i32) {
+    pub fn ignite(&self, mob: &mut Mob, ticks: i32) {
         if !mob.species.fireproof {
             mob.dirty |= mob.fire == 0;
             mob.fire = mob.fire.max(ticks);
@@ -745,8 +864,15 @@ impl Server {
     // ---- Behavior --------------------------------------------------------------------
 
     /// Decides what happens next. `false` if it dissolves in the process.
-    fn think(&mut self, index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
+    pub fn think(&mut self, index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
         let clock = entity.age.wrapping_add(entity.id as u32);
+        if mob.bond.sits {
+            mob.halt();
+            return true;
+        }
+        if self.slumber(entity, mob) {
+            return true;
+        }
         if clock.is_multiple_of(10) {
             self.choose_target(entity, mob);
         }
@@ -780,6 +906,15 @@ impl Server {
             return true;
         }
         if mob.love > 0 && self.court(index, entity, mob) {
+            return true;
+        }
+        if mob.folk.is_some() && self.dwell(entity, mob) {
+            return true;
+        }
+        if mob.band.is_some() && self.march(entity, mob) {
+            return true;
+        }
+        if self.attend(entity, mob) {
             return true;
         }
         if !mob.species.food.is_empty() && clock.is_multiple_of(5) {
@@ -818,7 +953,7 @@ impl Server {
         true
     }
 
-    fn choose_target(&mut self, entity: &Entity, mob: &mut Mob) {
+    pub fn choose_target(&mut self, entity: &Entity, mob: &mut Mob) {
         let species = mob.species;
         let eyes = mob.eyes(entity.pos);
         if let Some(foe) = mob.target.and_then(|id| self.creature(id)) {
@@ -861,8 +996,12 @@ impl Server {
         } else if species.teleports && self.level.difficulty > 0 {
             found = self.starer(eyes);
         }
-        if found.is_none() && !species.prey.is_empty() && self.rng.below(10) == 0 {
-            let prey = self.nearest_mob(entity.pos, species.sight, |other| species.prey.contains(&other.species.name));
+        // Tame wolves leave everything but skeletons alone, tame cats hunt nothing at all.
+        let tame = mob.bond.tame;
+        if found.is_none() && !species.prey.is_empty() && (!tame || species.name == "wolf") && self.rng.below(10) == 0 {
+            let prey = self.nearest_mob(entity.pos, species.sight, |other| {
+                species.prey.contains(&other.species.name) && (!tame || other.species.undead)
+            });
             found = prey.filter(|prey| self.sees(eyes, prey.eyes)).map(|prey| prey.id);
         }
         if found.is_some() {
@@ -873,7 +1012,7 @@ impl Server {
     }
 
     /// A player who looks this enderman in the eyes.
-    fn starer(&self, eyes: [f64; 3]) -> Option<i32> {
+    pub fn starer(&self, eyes: [f64; 3]) -> Option<i32> {
         let stares = |p: &crate::player::Player| {
             let head = &p.items[crate::inventory::ARMOR];
             let away = distance(p.eyes(), eyes);
@@ -887,7 +1026,10 @@ impl Server {
         self.nearest_player(eyes, 64.0, stares).map(|(pid, _)| self.players[pid].entity)
     }
 
-    fn threat(&self, entity: &Entity, mob: &Mob) -> Option<[f64; 3]> {
+    pub fn threat(&self, entity: &Entity, mob: &Mob) -> Option<[f64; 3]> {
+        if mob.bond.tame {
+            return None;
+        }
         mob.species.fears.iter().find_map(|(name, range)| {
             if *name == "player" {
                 let calm = |p: &crate::player::Player| p.mode.mortal() && !(p.sneaking && mob.species.name == "fox");
@@ -901,7 +1043,7 @@ impl Server {
     }
 
     /// Random place nearby, away from `threat` if desired.
-    fn stroll_goal(&mut self, pos: [f64; 3], range: i32, threat: Option<[f64; 3]>) -> [f64; 3] {
+    pub fn stroll_goal(&mut self, pos: [f64; 3], range: i32, threat: Option<[f64; 3]>) -> [f64; 3] {
         let mut best = (f64::NEG_INFINITY, pos);
         for _ in 0..6 {
             let mut spread = |r: i32| f64::from(self.rng.below(2 * r as u32 + 1) as i32 - r);
@@ -922,7 +1064,7 @@ impl Server {
     }
 
     /// Sets off. It only looks for new paths occasionally.
-    fn go(&mut self, entity: &Entity, mob: &mut Mob, to: [f64; 3], pace: f64) {
+    pub fn go(&mut self, entity: &Entity, mob: &mut Mob, to: [f64; 3], pace: f64) {
         mob.pace = pace;
         let wet = self.data.fluid[usize::from(self.world.block(block_at(entity.pos)))] == 1;
         match mob.species.gait {
@@ -966,7 +1108,7 @@ impl Server {
     }
 
     /// Looks for a partner. `true` as long as it is busy.
-    fn court(&mut self, _index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
+    pub fn court(&mut self, _index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
         let name = mob.species.name;
         let fits = |other: &Mob| {
             other.love > 0
@@ -987,16 +1129,19 @@ impl Server {
         let Some(Kind::Mob(other)) = partner.index.and_then(|i| self.entities.get_mut(i)).map(|e| &mut e.kind) else {
             return false;
         };
-        let theirs = (other.look, other.species.name);
+        let theirs = (other.look, other.species.name, other.bond.clone());
         for one in [&mut *mob, &mut **other] {
             (one.love, one.mating, one.growth) = (0, 0, PAUSE);
         }
         let kind = if theirs.1 == name { mob.species } else { species::by_name("mule").unwrap_or(mob.species) };
         let look = if self.rng.below(2) == 0 { mob.look } else { theirs.0 };
+        let bond = mob.bond.clone();
         self.spawn_mob(kind, entity.pos, |child| {
             child.growth = -CHILDHOOD;
             child.look = if child.species.variant.is_some() || name == "sheep" { look } else { 0 };
             child.kept = true;
+            child.bond.inherit(&bond, &theirs.2);
+            child.health = child.max_health();
         });
         self.tracker.emit(entity.cell, &packets::entity_event(entity.id, 18));
         if let Some((pid, _)) = self.nearest_player(entity.pos, 16.0, |_| true) {
@@ -1008,7 +1153,7 @@ impl Server {
 
     // ---- Attack ----------------------------------------------------------------------
 
-    fn fight(&mut self, entity: &mut Entity, mob: &mut Mob, foe: Creature) -> bool {
+    pub fn fight(&mut self, entity: &mut Entity, mob: &mut Mob, foe: Creature) -> bool {
         let eyes = mob.eyes(entity.pos);
         let away = distance(foe.pos, entity.pos);
         let visible = self.sees(eyes, foe.eyes);
@@ -1049,6 +1194,8 @@ impl Server {
                     mob.cooldown = if self.level.difficulty == 3 { 40 } else { 60 };
                 }
             }
+            Attack::Spell => self.conjure(entity, mob, &foe, visible),
+            Attack::Beam => self.focus(entity, mob, &foe, visible),
             Attack::Brew if visible && away < 10.0 => {
                 mob.halt();
                 if mob.cooldown == 0 {
@@ -1079,7 +1226,7 @@ impl Server {
         true
     }
 
-    fn bite(&mut self, entity: &mut Entity, mob: &mut Mob, foe: &Creature) {
+    pub fn bite(&mut self, entity: &mut Entity, mob: &mut Mob, foe: &Creature) {
         mob.cooldown = 20;
         let species = mob.species;
         let mut damage = species.damage;
@@ -1107,6 +1254,12 @@ impl Server {
         if !hit {
             return;
         }
+        if let Some(index) = foe.index {
+            if species.name.starts_with("zombie") || matches!(species.name, "husk" | "drowned") {
+                self.infect(index);
+            }
+            self.strike_back(index, entity.id);
+        }
         if let (Some(pid), Some((effect, normal, hard))) = (foe.player, species.venom) {
             let seconds = [0, 0, normal, hard][self.level.difficulty.min(3) as usize];
             if seconds > 0
@@ -1129,6 +1282,19 @@ impl Server {
         }
     }
 
+    /// Whoever was bitten by another creature defends itself if it can.
+    pub fn strike_back(&mut self, index: usize, foe: i32) {
+        if let Some(Kind::Mob(mob)) = self.entities.get_mut(index).map(|e| &mut e.kind)
+            && mob.alive()
+            && mob.species.attack != Attack::None
+            && mob.species.temper != Temper::Timid
+            && mob.target.is_none()
+            && !(mob.baby() && !mob.species.monster())
+        {
+            (mob.target, mob.anger, mob.repath) = (Some(foe), 400, 0);
+        }
+    }
+
     /// Damage to players depends on the difficulty.
     pub fn scaled(&self, damage: f32) -> f32 {
         match self.level.difficulty {
@@ -1139,7 +1305,7 @@ impl Server {
         }
     }
 
-    fn shoot(&mut self, entity: &Entity, mob: &Mob, foe: &Creature) {
+    pub fn shoot(&mut self, entity: &Entity, mob: &Mob, foe: &Creature) {
         let eyes = mob.eyes(entity.pos);
         let from = [eyes[0], eyes[1] - 0.1, eyes[2]];
         let high = foe.body.min[1] + (foe.body.max[1] - foe.body.min[1]) / 3.0;
@@ -1168,10 +1334,11 @@ impl Server {
         };
         self.hurl(entity.id, "arrow", item, from, aim, (1.6, f64::from(14 - difficulty * 4)), Some(arrow));
         let pitch = 1.0 / (self.rng.f32() * 0.4 + 0.8);
-        self.sound("entity.skeleton.shoot", HOSTILE, entity.pos, 1.0, pitch);
+        let bow = if mob.species.name == "pillager" { "item.crossbow.shoot" } else { "entity.skeleton.shoot" };
+        self.sound(bow, HOSTILE, entity.pos, 1.0, pitch);
     }
 
-    fn brew(&mut self, entity: &Entity, mob: &Mob, foe: &Creature, away: f64) {
+    pub fn brew(&mut self, entity: &Entity, mob: &Mob, foe: &Creature, away: f64) {
         let level = |name: &str| foe.player.map_or(0, |pid| self.players[pid].effects.level(name));
         let healthy = foe.player.is_some_and(|pid| self.players[pid].health >= 8.0);
         let potion = match () {
@@ -1192,7 +1359,7 @@ impl Server {
     }
 
     /// Sends a projectile in the direction `aim`, speed and spread in `force`.
-    fn hurl(
+    pub fn hurl(
         &mut self,
         owner: i32,
         kind: &str,
@@ -1208,11 +1375,11 @@ impl Server {
             let spread = 0.017_227_5 * force.1 * (self.rng.f64() - self.rng.f64());
             (aim[i] / length + spread) * force.0
         });
-        self.spawn(Kind::Missile(Box::new(Missile { owner, kind, item, arrow })), from, velocity);
+        self.spawn(Kind::Missile(Box::new(Missile { owner, kind, item, arrow, bolt: None })), from, velocity);
     }
 
     /// Teleports an enderman to a random free place.
-    fn vanish(&mut self, entity: &mut Entity, toward: Option<[f64; 3]>) -> bool {
+    pub fn vanish(&mut self, entity: &mut Entity, toward: Option<[f64; 3]>) -> bool {
         let from = entity.pos;
         let (center, reach) = toward.map_or((from, 32.0), |to| (to, 8.0));
         for _ in 0..16 {
@@ -1248,7 +1415,7 @@ impl Server {
     // ---- Movement --------------------------------------------------------------------
 
     /// Next step on the path: direction and whether it has to jump for it.
-    fn steer(&mut self, entity: &mut Entity, mob: &mut Mob) -> Option<([f64; 3], bool)> {
+    pub fn steer(&mut self, entity: &mut Entity, mob: &mut Mob) -> Option<([f64; 3], bool)> {
         if let Some(goal) = mob.goal {
             let near = distance(goal, entity.pos) < 1.0;
             let lost = mob.blocked && self.rng.below(10) == 0;
@@ -1281,7 +1448,7 @@ impl Server {
         None
     }
 
-    fn travel(&mut self, entity: &mut Entity, mob: &mut Mob, step: Option<([f64; 3], bool)>) {
+    pub fn travel(&mut self, entity: &mut Entity, mob: &mut Mob, step: Option<([f64; 3], bool)>) {
         let species = mob.species;
         let feet = self.world.block(block_at([entity.pos[0], entity.pos[1] + 0.3, entity.pos[2]]));
         let fluid = self.data.fluid[usize::from(feet)];
@@ -1357,7 +1524,7 @@ impl Server {
     }
 
     /// Swimming and flying: glides towards the target.
-    fn glide(&self, entity: &mut Entity, mob: &Mob, goal: Option<[f64; 3]>) {
+    pub fn glide(&self, entity: &mut Entity, mob: &Mob, goal: Option<[f64; 3]>) {
         let cruise = match mob.species.name {
             "dolphin" | "phantom" => 0.35,
             "vex" => 0.3,
@@ -1387,7 +1554,7 @@ impl Server {
     }
 
     /// Running and hopping: force in the view direction as long as there is progress.
-    fn push_off(&mut self, entity: &mut Entity, mob: &mut Mob, step: Option<([f64; 3], bool)>, fluid: u8) {
+    pub fn push_off(&mut self, entity: &mut Entity, mob: &mut Mob, step: Option<([f64; 3], bool)>, fluid: u8) {
         let speed = mob.speed();
         let mut forward = step.is_some();
         let mut jump = step.is_some_and(|(_, jump)| jump);
@@ -1434,7 +1601,7 @@ impl Server {
     }
 
     /// Creatures push each other apart.
-    fn jostle(&mut self, index: usize, entity: &mut Entity, mob: &Mob) {
+    pub fn jostle(&mut self, index: usize, entity: &mut Entity, mob: &Mob) {
         let area = mob.body(entity.pos);
         let mut others: Vec<[f64; 3]> = Vec::new();
         for other in self.tracker.entities(entity.cell) {
@@ -1464,7 +1631,7 @@ impl Server {
         }
     }
 
-    fn gaze(&mut self, entity: &mut Entity, mob: &mut Mob) {
+    pub fn gaze(&mut self, entity: &mut Entity, mob: &mut Mob) {
         let floating = matches!(mob.species.gait, Gait::Fly | Gait::Swim);
         if mob.gaze.is_none() && self.rng.below(50) == 0 {
             let eyes = mob.eyes(entity.pos);
@@ -1503,7 +1670,7 @@ impl Server {
         }
     }
 
-    fn murmur(&mut self, entity: &Entity, mob: &mut Mob) {
+    pub fn murmur(&mut self, entity: &Entity, mob: &mut Mob) {
         mob.voice += 1;
         if (self.rng.below(1000) as i32) < mob.voice {
             mob.voice = if mob.species.monster() { -80 } else { -120 };
@@ -1513,21 +1680,21 @@ impl Server {
         }
     }
 
-    fn voice(&mut self, sound: i32, mob: &Mob, pos: [f64; 3]) {
+    pub fn voice(&mut self, sound: i32, mob: &Mob, pos: [f64; 3]) {
         let pitch = (self.rng.f32() - self.rng.f32()) * 0.2 + if mob.baby() { 1.5 } else { 1.0 };
         let group = if mob.species.monster() { HOSTILE } else { NEUTRAL };
         let packet = packets::sound(sound, group, pos, 1.0, pitch, self.rng.next_u64() as i64);
         self.tracker.emit(ChunkPos::at(pos[0], pos[2]), &packet);
     }
 
-    fn mob_sound(&mut self, name: &str, mob: &Mob, pos: [f64; 3]) {
+    pub fn mob_sound(&mut self, name: &str, mob: &Mob, pos: [f64; 3]) {
         if let Some(id) = self.sound_id(name) {
             self.voice(id, mob, pos);
         }
     }
 
     /// Reports position and view, every three ticks is enough.
-    fn relay_mob(&mut self, entity: &mut Entity) {
+    pub fn relay_mob(&mut self, entity: &mut Entity) {
         if !(entity.age + entity.id as u32).is_multiple_of(3) {
             return;
         }
@@ -1568,7 +1735,7 @@ impl Server {
         hit
     }
 
-    fn wound(&mut self, entity: &mut Entity, mob: &mut Mob, kind: &str, amount: f32, source: Option<i32>) -> bool {
+    pub fn wound(&mut self, entity: &mut Entity, mob: &mut Mob, kind: &str, amount: f32, source: Option<i32>) -> bool {
         let species = mob.species;
         if !mob.alive() || amount.is_nan() || amount <= 0.0 && source.is_none() {
             return false;
@@ -1583,13 +1750,35 @@ impl Server {
             self.vanish(entity, None);
             return false;
         }
+        let comrade = source.and_then(|id| self.entities.get(self.entities.by_id(id)?));
+        if species::RAIDERS.contains(&species.name)
+            && matches!(comrade.map(|e| &e.kind), Some(Kind::Mob(other)) if species::RAIDERS.contains(&other.species.name))
+        {
+            // Raiders do not hurt each other.
+            return false;
+        }
+        if mob.shrugs(is("is_projectile"), kind) {
+            return false;
+        }
+        self.provoke(mob);
         let recent = mob.hurt_at.is_some_and(|at| entity.age < at + PROTECTED);
         if recent && amount <= mob.last_damage {
             return false;
         }
         let mut damage = if recent { amount - mob.last_damage } else { amount };
         if !is("bypasses_armor") {
-            let effective = (species.armor - damage / (2.0 + species.toughness / 4.0)).clamp(species.armor * 0.2, 20.0);
+            if species.name == "wolf" && !mob.bond.armor.is_empty() {
+                // Wolf armor takes the whole blow until it breaks.
+                if mob.bond.armor.wear(self.data, damage.ceil() as i32) {
+                    self.sound("item.wolf_armor.break", NEUTRAL, entity.pos, 1.0, 1.0);
+                    self.tracker.emit(entity.cell, &packets::equipment(entity.id, &[(6, &ItemStack::EMPTY)]));
+                } else {
+                    self.sound("item.wolf_armor.damage", NEUTRAL, entity.pos, 1.0, 1.0);
+                }
+                damage = 0.0;
+            }
+            let armor = species.armor + mob.plating();
+            let effective = (armor - damage / (2.0 + species.toughness / 4.0)).clamp(armor * 0.2, 20.0);
             damage *= 1.0 - effective / 25.0;
         }
         mob.last_damage = amount;
@@ -1609,8 +1798,13 @@ impl Server {
                 self.shove(entity, mob, away, 0.4);
             }
         }
+        if let Some(pid) = player {
+            self.accuse(entity, mob, pid, mob.health <= 0.0);
+        }
         if mob.health <= 0.0 {
             self.perish(entity, mob, player);
+            self.mourn(entity, mob, player);
+            self.fall_of_boss(entity, mob);
             return true;
         }
         if !recent && let Some(sound) = species.hurt {
@@ -1621,8 +1815,12 @@ impl Server {
     }
 
     /// Flight, defense or help from its own kind.
-    fn react(&mut self, entity: &mut Entity, mob: &mut Mob, attacker: Option<Creature>) {
+    pub fn react(&mut self, entity: &mut Entity, mob: &mut Mob, attacker: Option<Creature>) {
         let species = mob.species;
+        mob.bond.sits = false;
+        if attacker.is_some_and(|a| a.player.is_some_and(|pid| self.owned_by(mob, pid))) {
+            return;
+        }
         let Some(attacker) = attacker else {
             if species.temper == Temper::Timid {
                 mob.panic = 60;
@@ -1648,6 +1846,8 @@ impl Server {
             for index in self.mobs_near(mob.body(entity.pos).grown([species.sight, 10.0, species.sight])) {
                 if let Some(Kind::Mob(friend)) = self.entities.get_mut(index).map(|e| &mut e.kind)
                     && friend.species.name == species.name
+                    && (!friend.bond.tame || friend.bond.owner == mob.bond.owner)
+                    && !friend.bond.sits
                     && friend.target.is_none()
                     && !friend.baby()
                 {
@@ -1659,7 +1859,7 @@ impl Server {
         }
     }
 
-    fn shove(&mut self, entity: &mut Entity, mob: &Mob, direction: [f64; 2], strength: f64) {
+    pub fn shove(&mut self, entity: &mut Entity, mob: &Mob, direction: [f64; 2], strength: f64) {
         let strength = strength * (1.0 - mob.species.steady.min(1.0));
         let length = direction[0].hypot(direction[1]);
         if strength <= 0.0 || length < 1e-6 {
@@ -1705,17 +1905,27 @@ impl Server {
             ("instant_damage", false) | ("instant_health", true) => {
                 self.hurt_mob(index, "indirect_magic", (6.0 * strength * share) as f32, source);
             }
+            ("weakness", _) => mob.weak = mob.weak.max((1800.0 * share) as i32),
             _ => {}
         }
     }
 
-    fn perish(&mut self, entity: &mut Entity, mob: &mut Mob, killer: Option<Pid>) {
+    pub fn perish(&mut self, entity: &mut Entity, mob: &mut Mob, killer: Option<Pid>) {
         mob.dying = 1;
         mob.health = 0.0;
         mob.halt();
         self.tracker.emit(entity.cell, &packets::entity_event(entity.id, 3));
         if let Some(sound) = mob.species.death {
             self.voice(sound, mob, entity.pos);
+        }
+        self.unleash(entity, mob, true);
+        if !mob.bond.bags.is_empty() {
+            let chest = ItemStack::new(self.data.item_id("chest").unwrap_or(0), 1);
+            self.scatter(entity.pos, chest);
+        }
+        let belongings = [std::mem::take(&mut mob.bond.saddle), std::mem::take(&mut mob.bond.armor)];
+        for item in belongings.into_iter().chain(std::mem::take(&mut mob.bond.bags)) {
+            self.scatter(entity.pos, item);
         }
         if !self.level.rules.mob_drops {
             return;
@@ -1729,24 +1939,6 @@ impl Server {
         if let Some(table) = mob.species.loot {
             let weapon = winner.map(|pid| self.players[pid].hand(false).clone()).unwrap_or_default();
             let enchantments = weapon.enchantments();
-            const COLORS: [&str; 16] = [
-                "white",
-                "orange",
-                "magenta",
-                "light_blue",
-                "yellow",
-                "lime",
-                "pink",
-                "gray",
-                "light_gray",
-                "cyan",
-                "purple",
-                "blue",
-                "brown",
-                "green",
-                "red",
-                "black",
-            ];
             let wool = mob.species.name == "sheep" && !mob.sheared;
             let context = LootContext {
                 tool: weapon.id,
@@ -1754,7 +1946,8 @@ impl Server {
                 by_player: winner.is_some(),
                 burning: mob.fire > 0,
                 size: mob.size,
-                look: if wool { COLORS[mob.look as usize & 15] } else { "" },
+                captain: mob.band.as_ref().is_some_and(|band| band.captain),
+                look: if wool { crate::props::COLORS[mob.look as usize & 15] } else { "" },
                 ..LootContext::default()
             };
             let [x, y, z] = entity.pos;
@@ -1776,7 +1969,7 @@ impl Server {
         }
     }
 
-    fn scatter(&mut self, pos: [f64; 3], stack: ItemStack) {
+    pub fn scatter(&mut self, pos: [f64; 3], stack: ItemStack) {
         if stack.is_empty() {
             return;
         }
@@ -1785,7 +1978,7 @@ impl Server {
     }
 
     /// Large slimes split into small ones.
-    fn divide(&mut self, entity: &Entity, mob: &Mob) {
+    pub fn divide(&mut self, entity: &Entity, mob: &Mob) {
         if mob.species.gait != Gait::Hop || mob.size <= 1 {
             return;
         }
@@ -1804,14 +1997,26 @@ impl Server {
     // ---- Right-click -----------------------------------------------------------------
 
     /// A player uses something on a creature.
-    pub fn interact(&mut self, pid: Pid, target: i32, offhand: bool) {
+    pub fn interact(&mut self, pid: Pid, target: i32, offhand: bool, height: f32) {
         let Some(index) = self.entities.by_id(target) else { return };
+        if let Some(entity) = self.entities.get(index)
+            && matches!(entity.kind, Kind::Prop(_))
+        {
+            let player = &self.players[pid];
+            if player.present() && entity.body().distance(player.eyes()) <= 6.0 {
+                self.use_prop(pid, index, offhand, height);
+            }
+            return;
+        }
         let Some(creature) = self.mob_creature(index) else { return };
         let player = &self.players[pid];
         if !player.present() || creature.body.distance(player.eyes()) > 6.0 {
             return;
         }
-        let item = player.hand(offhand).clone();
+        if self.tend(pid, index, offhand) || self.greet(pid, index, offhand) {
+            return;
+        }
+        let item = self.players[pid].hand(offhand).clone();
         let name = self.data.item(item.id).short_name();
         let Some(entity) = self.entities.get_mut(index) else { return };
         let (pos, cell) = (entity.pos, entity.cell);
@@ -1831,6 +2036,10 @@ impl Server {
             return;
         }
         if species.food.contains(&item.id) && (species.group == CREATURE || species.name == "axolotl") {
+            let shy = matches!(species.name, "wolf" | "cat" | "nautilus") && !mob.bond.tame;
+            if shy || matches!(species.name, "parrot" | "mule" | "skeleton_horse" | "zombie_horse") {
+                return;
+            }
             if mob.baby() {
                 // Food ages young animals by a tenth of the remaining time.
                 mob.growth = (mob.growth - mob.growth / 10).min(-1);
@@ -1963,7 +2172,7 @@ mod tests {
         assert!(cow.variant.is_some() && !cow.food.is_empty() && !cow.burns_in_sun);
         assert!(species::by_name("spider").unwrap().arthropod);
         assert!(species::by_name("chicken").unwrap().safe_fall.is_none());
-        assert!(species::by_name("player").is_none() && species::by_name("ender_dragon").is_none());
+        assert!(species::by_name("player").is_none() && species::by_name("shulker").is_none());
         assert!(species::names().count() > 70);
     }
 

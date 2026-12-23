@@ -76,6 +76,8 @@ pub enum Inbound {
     Interact {
         target: i32,
         offhand: bool,
+        /// Height of the clicked point above the feet
+        height: f32,
     },
     /// `at` is the time of arrival. Up to one tick passes before the game loop looks.
     KeepAlive {
@@ -98,7 +100,18 @@ pub enum Inbound {
     },
     Sprint(bool),
     LeaveBed,
+    /// Lets the mount jump, with this much force up to 100
+    Leap(i32),
+    /// Opens the window of the mount
+    MountWindow,
     Input(u8),
+    MoveVehicle {
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        ground: bool,
+    },
+    SelectTrade(i32),
     Swing,
     Hotbar(i16),
     Creative {
@@ -181,7 +194,10 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
             Inbound::Click(click)
         }
         PlayIn::ContainerClose => Inbound::CloseWindow,
-        PlayIn::Interact => Inbound::Interact { target: r.varint()?, offhand: r.varint()? == 1 },
+        PlayIn::Interact => {
+            let (target, offhand) = (r.varint()?, r.varint()? == 1);
+            Inbound::Interact { target, offhand, height: r.low_precision_vec()?[1] as f32 }
+        }
         PlayIn::KeepAlive => Inbound::KeepAlive { id: r.i64()?, at: Instant::now() },
         PlayIn::MovePlayerPos | PlayIn::MovePlayerPosRot | PlayIn::MovePlayerRot | PlayIn::MovePlayerStatusOnly => {
             let pos = match kind {
@@ -214,10 +230,19 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
                 0 => Inbound::LeaveBed,
                 1 => Inbound::Sprint(true),
                 2 => Inbound::Sprint(false),
+                3 => Inbound::Leap(r.varint()?.clamp(0, 100)),
+                5 => Inbound::MountWindow,
                 _ => return Ok(None),
             }
         }
         PlayIn::PlayerInput => Inbound::Input(r.u8()?),
+        PlayIn::MoveVehicle => Inbound::MoveVehicle {
+            pos: [r.finite_f64()?, r.finite_f64()?, r.finite_f64()?],
+            yaw: r.finite_f32()?,
+            pitch: r.finite_f32()?,
+            ground: r.bool()?,
+        },
+        PlayIn::SelectTrade => Inbound::SelectTrade(r.varint()?),
         PlayIn::Punch => Inbound::Swing,
         PlayIn::SetCarriedItem => Inbound::Hotbar(r.i16()?),
         PlayIn::SetCreativeModeSlot => Inbound::Creative { slot: r.i16()?, item: ItemStack::read_delimited(r)? },

@@ -43,13 +43,14 @@ If you open the server to others, the
 | Area | Scope |
 |---|---|
 | **World** | Vanilla seeds: the same seed gives the same Overworld as in the game, including biomes, caves, ores, plants and structures such as villages, mineshafts, strongholds, ocean monuments and woodland mansions; flat worlds; sky and block light; storage in the game's region format |
-| **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing |
+| **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, ender dragon (through `/summon`), elder guardian and evoker |
+| **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, armor stands and item frames, placed by hand and, where they belong, in generated structures |
 | **Survival** | Mining with tools and enchantments, loot tables, hunger, healing, fall damage, drowning, fire, lava, beds, death and respawning, experience |
 | **Crafting** | 1185 crafting recipes, crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes |
 | **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, snowballs, ender pearls, splash potions, TNT |
 | **Effects** | Status effects from food, potions, arrows and `/effect`, including their modifiers |
 | **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, time of day, weather |
-| **Administration** | 41 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
+| **Administration** | 42 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
 | **Protection** | Movement checks (speed, flying, through walls), reach checks, anti-xray, packet, connection and chat limits |
 | **Network** | Encrypted login with a Microsoft account, compression, Velocity forwarding |
 
@@ -130,10 +131,13 @@ internet.
 `/help` lists everything you are allowed to use.
 
 - **Everyone:** `help`, `list`, `tps`, `version`, `plugins`, `spawn`, `me`, `msg`
-- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `summon`, `say`, `title`, `time`,
+- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `summon`, `event`, `say`, `title`, `time`,
   `weather`, `difficulty`, `gamerule`, `seed`, `setblock`, `fill`, `setworldspawn`, `spawnpoint`, `mspt`
 - **Level 3:** `kick`, `ban`, `ban-ip`, `pardon`, `pardon-ip`, `banlist`, `whitelist`, `op`, `deop`, `reload`
 - **Level 4:** `save-all`, `stop`
+
+`/event raid|patrol|trader|stop [player] [level]` sends raiders, a patrol or a wandering trader right away. The game rules
+`raids`, `spawn_patrols` and `spawn_wandering_traders` turn off the visits that come on their own.
 
 Potions are available with `/give @s splash_potion[potion_contents=strong_healing]`.
 
@@ -235,9 +239,9 @@ building. Only Windows 11 has been tested so far.
 
 ## Limitations
 
-- **Mobs are simplified.** There is no riding, taming, trading or leashing, villagers do not work, and there are no raids,
-  patrols, wandering traders or bosses. Structures lack their minecarts (including those with chests in mineshafts),
-  armor stands and item frames.
+- **Mobs are close to the game, but not identical.** Parrots do not sit on shoulders, llamas do not form caravans,
+  cartographers sell no explorer maps, and there are no shulkers. The ender dragon has no End to live in: it circles the
+  place where it was summoned and never lands.
 - **Chest contents** come from the game's loot tables and are fixed by the seed, but individual rolls differ from the
   game.
 - **No redstone.** Levers, buttons and doors can be operated by hand but do not switch anything. Hoppers, dispensers and
@@ -247,8 +251,8 @@ building. Only Windows 11 has been tested so far.
   table, brewing stand, beacon. Enchantments and potions are available through `/enchant` and `/give`.
 - **Decorative only:** cauldron, campfire, flower pot, sponge, note block, jukebox, lectern, chiseled bookshelf, respawn
   anchor and beehive.
-- **Items without effect:** crossbow, trident, fishing rod, fireworks, wind charges, lingering potions, elytra, boats,
-  minecarts, armor stands, item frames and paintings. Recipes with special rules are also missing, such as dyeing armor,
+- **Items without effect:** crossbow, trident, fishing rod, fireworks, wind charges, lingering potions, elytra, totem of
+  undying, boats and paintings. Recipes with special rules are also missing, such as dyeing armor,
   repairing in the crafting grid and maps.
 - **Simplified:** experience goes directly to players instead of through orbs, copper does not age, and advancements and
   statistics are not tracked.

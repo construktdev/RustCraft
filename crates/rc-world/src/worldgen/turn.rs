@@ -1,7 +1,7 @@
 //! Rotating and mirroring positions and block states.
 
 use rc_data::{GameData, Property};
-use rc_protocol::BlockPos;
+use rc_protocol::{BlockPos, Compound, Nbt};
 
 use super::shape::{FACES, HORIZONTAL, axis, clockwise, face_of, opposite};
 
@@ -62,6 +62,30 @@ impl Flip {
             (Self::Sides, 1) | (Self::Front, 2) => opposite(face),
             _ => face,
         }
+    }
+}
+
+impl Pose {
+    /// Turns the gaze of a creature or a picture frame with the piece it belongs to.
+    pub fn turned(&self, guest: &Compound, pos: [f64; 3]) -> Compound {
+        let mut out = guest.clone();
+        if let Some([yaw, pitch]) = guest.list("Rotation").map(|r| [0, 1].map(|i| r.get(i).and_then(Nbt::as_f64))) {
+            let yaw = yaw.unwrap_or(0.0);
+            let yaw = match self.flip {
+                Flip::None => yaw,
+                Flip::Sides => 180.0 - yaw,
+                Flip::Front => -yaw,
+            };
+            let yaw = (yaw + 90.0 * self.turn.quarters() as f64).rem_euclid(360.0) as f32;
+            out.put("Rotation", Nbt::List(vec![Nbt::Float(yaw), Nbt::Float(pitch.unwrap_or(0.0) as f32)]));
+        }
+        if let Some(face) = guest.int("Facing").and_then(|f| usize::try_from(f).ok()).filter(|f| *f < 6) {
+            out.put("Facing", self.turn.face(self.flip.face(face)) as i8);
+        }
+        if guest.get("block_pos").is_some() {
+            out.put("block_pos", Nbt::IntArray(pos.map(|v| v.floor() as i32).to_vec()));
+        }
+        out
     }
 }
 

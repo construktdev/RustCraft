@@ -28,6 +28,8 @@ impl Server {
         let allowed = self.config.settings.chat.messages_per_ten_seconds.max(1) as f32;
         player.chat_credit = (player.chat_credit + allowed / 200.0).min(allowed);
         let rate = if player.flying || player.mode == GameMode::Spectator { FLY } else { WALK };
+        // Mounts are faster than their riders.
+        let rate = if player.vehicle.is_some() { rate.max(1.6) } else { rate };
         let rate = rate * player.affected("movement_speed", 1.0).max(1.0);
         player.budget = (player.budget + rate).min(rate * 40.0);
         if let Some((_, at)) = player.teleport
@@ -464,7 +466,11 @@ impl Server {
             self.level.weather_timer = 12_000 + self.rng.below(168_000) as i32;
         }
         for pid in self.players.ids() {
+            let rested = self.players[pid].sleeping.is_some();
             self.wake(pid);
+            if rested {
+                self.cat_gifts(pid);
+            }
         }
         self.broadcast(&self.time_packet());
     }

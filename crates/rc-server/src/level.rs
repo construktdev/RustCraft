@@ -59,6 +59,9 @@ rules! {
     mob_drops: bool = true,
     /// Whether creatures change blocks, for example through explosions
     mob_griefing: bool = true,
+    raids: bool = true,
+    spawn_patrols: bool = true,
+    spawn_wandering_traders: bool = true,
 }
 
 impl Rules {
@@ -72,6 +75,8 @@ impl Rules {
             "doImmediateRespawn" => "immediate_respawn",
             "doMobSpawning" => "spawn_mobs",
             "doMobLoot" => "mob_drops",
+            "doPatrolSpawning" => "spawn_patrols",
+            "doTraderSpawning" => "spawn_wandering_traders",
             _ => {
                 let mut out = String::with_capacity(name.len() + 4);
                 for c in name.chars() {
@@ -137,6 +142,8 @@ pub struct Level {
     pub structures: bool,
     /// The world was created by another program.
     pub foreign: bool,
+    /// State of raids, patrols and traders when loading
+    pub saga: Compound,
     /// The state when loading. What RustCraft does not know of it, it writes back unchanged.
     kept: Records,
 }
@@ -221,6 +228,7 @@ impl Level {
             generator,
             structures: true,
             foreign: false,
+            saga: Compound::new(),
             kept: Records::default(),
         }
     }
@@ -271,6 +279,7 @@ impl Level {
             generator,
             structures: settings.int("generate_structures") != Some(0),
             foreign: own.is_none(),
+            saga: level.compound("RustCraft").and_then(|own| own.compound("saga")).cloned().unwrap_or_default(),
             kept: Records::default(),
         };
         // From older versions only what is known: on saving everything counts as current, and the

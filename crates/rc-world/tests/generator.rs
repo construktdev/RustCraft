@@ -168,3 +168,16 @@ fn structures_bring_their_residents() {
     assert!(listed(&bare, data, village, LOOSE).is_empty());
     assert!(listed(&bare, data, monument, ZONES).is_empty());
 }
+
+/// Mineshafts leave chests on wheels behind, also below villages.
+#[test]
+fn structures_bring_their_furniture() {
+    let Some(data) = game() else { return };
+    let generator = Generator::terrain(data, 42, true).unwrap();
+    let extra = generator.generate(data, ChunkPos::new(25, 66)).extra.unwrap();
+    let mut carts = extra.list(LOOSE).unwrap_or_default().iter().filter_map(Nbt::as_compound);
+    let cart = carts.find(|e| e.string("id") == Some("minecraft:chest_minecart")).expect("cart");
+    assert_eq!(cart.string("LootTable"), Some("minecraft:chests/abandoned_mineshaft"));
+    let furniture = listed(&generator, data, ChunkPos::new(-185, 5), LOOSE);
+    assert!(furniture.iter().any(|id| id == "minecraft:chest_minecart"), "{furniture:?}");
+}

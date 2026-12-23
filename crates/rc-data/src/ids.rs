@@ -71,6 +71,7 @@ outbound!(PlayOut = "play/clientbound" {
     set_subtitle_text, set_time, set_title_text, set_titles_animation, sound,
     swing_animation, system_chat, tab_list, take_item_entity, update_attributes,
     pong_response, open_sign_editor, clear_titles, explode,
+    set_passengers, set_entity_link, merchant_offers, mount_screen_open, move_vehicle,
 });
 
 inbound!(LoginIn = "login/serverbound" {
@@ -110,6 +111,7 @@ inbound!(PlayIn = "play/serverbound" {
     MovePlayerPosRot = "move_player_pos_rot",
     MovePlayerRot = "move_player_rot",
     MovePlayerStatusOnly = "move_player_status_only",
+    MoveVehicle = "move_vehicle",
     PickItemFromBlock = "pick_item_from_block",
     PingRequest = "ping_request",
     PlayerAbilities = "player_abilities",
@@ -118,6 +120,7 @@ inbound!(PlayIn = "play/serverbound" {
     PlayerInput = "player_input",
     PlayerLoaded = "player_loaded",
     Punch = "punch",
+    SelectTrade = "select_trade",
     SetCarriedItem = "set_carried_item",
     SetCreativeModeSlot = "set_creative_mode_slot",
     SignUpdate = "sign_update",

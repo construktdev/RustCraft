@@ -304,6 +304,8 @@ impl Server {
                 "poison" if due(&effect, 25) && player.health > 1.0 => _ = self.hurt(pid, "magic", 1.0, None),
                 "wither" if due(&effect, 40) => _ = self.hurt(pid, "wither", 1.0, None),
                 "hunger" => player.exhaust(0.005 * f32::from(u16::from(effect.level) + 1)),
+                "bad_omen" if tick.is_multiple_of(20) => self.portend(pid, effect.level),
+                "raid_omen" if effect.ticks == 1 => _ = self.start_raid(pid, i32::from(effect.level) + 1),
                 "absorption" if player.absorption <= 0.0 => _ = self.remove_effect(pid, effect.id),
                 _ => {}
             }

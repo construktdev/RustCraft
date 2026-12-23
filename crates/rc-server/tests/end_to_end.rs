@@ -623,3 +623,326 @@ async fn creepers_explode_and_monsters_come_at_night() {
     check(run.await);
     server.stop();
 }
+
+/// Right-click on an entity with the main hand
+async fn touch(client: &mut Client, entity: i32) -> Outcome {
+    let click = |out: &mut Vec<u8>| {
+        out.varint(entity);
+        out.varint(0);
+        out.low_precision_vec(0.0, 0.5, 0.0);
+        out.boolean(false);
+    };
+    client.send(PlayIn::Interact, click).await
+}
+
+/// Waits until exactly these passengers sit on the vehicle.
+async fn seated(client: &mut Client, vehicle: i32, riders: &[i32]) -> Outcome {
+    let kind = client.data.packets.play_out.set_passengers;
+    let mut wanted = Vec::new();
+    wanted.varint(vehicle);
+    wanted.varint(riders.len() as i32);
+    riders.iter().for_each(|id| wanted.varint(*id));
+    client.until("passengers", |c, id| id == kind && c.body() == wanted).await
+}
+
+/// Gives an item into the empty main hand.
+async fn hold(server: &mut Running, client: &mut Client, item: &str, count: i32) -> Outcome {
+    let name = client.name.clone();
+    server.say(&format!("clear {name}"));
+    server.say(&format!("give {name} {item} {count}"));
+    let kind = client.data.packets.play_out.container_set_slot;
+    let wanted = client.data.item_id(item);
+    client
+        .until(item, |c, id| {
+            let mut r = Reader::new(c.body());
+            let placed =
+                (|| Some((r.varint().ok()?, r.varint().ok()?, r.i16().ok()?, r.varint().ok()?, r.varint().ok()?)))();
+            id == kind && placed.is_some_and(|(.., amount, item)| amount > 0 && Some(item) == wanted)
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn animals_are_tamed_ridden_and_led() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "riding", QUIET, "");
+    server.say("gamerule spawn_mobs false");
+    let ids = &data.packets.play_out;
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let me = anna.entity;
+        let [x, y, z] = anna.pos.unwrap_or_default();
+
+        // Bones win over a wolf sooner or later.
+        hold(&mut server, &mut anna, "bone", 64).await?;
+        server.say(&format!("summon wolf {:.1} {y} {z:.1}", x + 1.5));
+        let (wolf, _) = meets(&mut anna, "wolf").await?;
+        for _ in 0..40 {
+            touch(&mut anna, wolf).await?;
+        }
+        event(&mut anna, wolf, 7).await?;
+
+        // A pig carries whoever saddles it.
+        hold(&mut server, &mut anna, "saddle", 1).await?;
+        server.say(&format!("summon pig {:.1} {y} {z:.1}", x - 1.5));
+        let (pig, _) = meets(&mut anna, "pig").await?;
+        touch(&mut anna, pig).await?;
+        anna.until("saddle", |_, id| id == ids.set_equipment).await?;
+        touch(&mut anna, pig).await?;
+        seated(&mut anna, pig, &[me]).await?;
+        anna.send(PlayIn::PlayerInput, |out| out.push(0x20)).await?;
+        seated(&mut anna, pig, &[]).await?;
+        anna.send(PlayIn::PlayerInput, |out| out.push(0)).await?;
+
+        // The leash leads from the pig to the player.
+        hold(&mut server, &mut anna, "lead", 1).await?;
+        touch(&mut anna, pig).await?;
+        anna.until("leash", |c, id| {
+            let mut r = Reader::new(c.body());
+            id == ids.set_entity_link && r.i32().is_ok_and(|e| e == pig) && r.i32().is_ok_and(|e| e == me)
+        })
+        .await?;
+
+        // Minecarts: one to sit in, one to rummage in.
+        server.say("clear Anna");
+        server.say(&format!("summon minecart {x:.1} {y} {:.1}", z + 1.5));
+        let (cart, _) = meets(&mut anna, "minecart").await?;
+        touch(&mut anna, cart).await?;
+        seated(&mut anna, cart, &[me]).await?;
+        anna.send(PlayIn::PlayerInput, |out| out.push(0x20)).await?;
+        seated(&mut anna, cart, &[]).await?;
+        anna.send(PlayIn::PlayerInput, |out| out.push(0)).await?;
+        server.say(&format!("summon chest_minecart {x:.1} {y} {:.1}", z - 1.5));
+        let (chest, _) = meets(&mut anna, "chest_minecart").await?;
+        touch(&mut anna, chest).await?;
+        anna.until("window", |_, id| id == ids.open_screen).await?;
+        Ok(())
+    };
+    check(run.await);
+    // The animal comes back tame, the carts are still there.
+    let mut server = server.restart();
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let mut missing = vec!["wolf", "pig", "minecart", "chest_minecart"];
+        anna.until("everyone", |c, id| {
+            missing.retain(|kind| appeared(c, id, kind).is_none());
+            missing.is_empty()
+        })
+        .await
+    };
+    check(run.await);
+    server.stop();
+}
+
+/// A villager takes a job, trades and remembers both after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn villagers_find_work_and_trade() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "trade", QUIET, "");
+    server.say("gamerule spawn_mobs false");
+    server.say("time set 3000");
+    let ids = &data.packets.play_out;
+    let emerald = data.item_id("emerald").unwrap();
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default();
+        let (bx, by, bz) = (x.floor() as i32, y as i32, z.floor() as i32);
+        server.say(&format!("setblock {} {by} {bz} fletching_table", bx + 4));
+        server.say(&format!("summon villager {:.1} {y} {z:.1}", x + 2.5));
+        let (villager, _) = meets(&mut anna, "villager").await?;
+        // The sparks announce the new profession.
+        event(&mut anna, villager, 14).await?;
+        hold(&mut server, &mut anna, "emerald", 64).await?;
+        touch(&mut anna, villager).await?;
+        let mut offers = Vec::new();
+        let mut window = 0;
+        anna.until("offers", |c, id| {
+            if id != ids.merchant_offers {
+                return false;
+            }
+            let mut r = Reader::new(c.body());
+            let mut read = || -> Option<()> {
+                window = r.varint().ok()?;
+                for _ in 0..r.varint().ok()? {
+                    let wants = (r.varint().ok()?, r.varint().ok()?, r.varint().ok()?);
+                    let gives = (r.varint().ok()?, r.varint().ok()?, r.varint().ok()?, r.varint().ok()?);
+                    let also = if r.bool().ok()? {
+                        Some((r.varint().ok()?, r.varint().ok()?, r.varint().ok()?))
+                    } else {
+                        None
+                    };
+                    r.bool().ok()?;
+                    for _ in 0..6 {
+                        r.i32().ok()?;
+                    }
+                    offers.push((wants, gives, also));
+                }
+                Some(())
+            };
+            read().is_some()
+        })
+        .await?;
+        assert_eq!(offers.len(), 2, "{offers:?}");
+        // Lays the price on the table and takes the goods with a shift-click.
+        let Some(choice) = offers.iter().position(|(wants, _, also)| wants.0 == emerald && also.is_none()) else {
+            return Ok(());
+        };
+        let goods = offers[choice].1.1;
+        anna.send(PlayIn::SelectTrade, |out| out.varint(choice as i32)).await?;
+        anna.until("goods", |c, id| {
+            let mut r = Reader::new(c.body());
+            let slot =
+                (|| Some((r.varint().ok()?, r.varint().ok()?, r.i16().ok()?, r.varint().ok()?, r.varint().ok()?)))();
+            id == ids.container_set_slot && slot.is_some_and(|(_, _, slot, _, item)| slot == 2 && item == goods)
+        })
+        .await?;
+        anna.send(PlayIn::ContainerClick, |out| {
+            out.varint(window);
+            out.varint(0);
+            out.extend_from_slice(&2i16.to_be_bytes());
+            out.push(0);
+            out.varint(1);
+            out.varint(0);
+            out.push(0);
+        })
+        .await?;
+        anna.until("experience", |_, id| id == ids.set_experience).await?;
+        Ok(())
+    };
+    check(run.await);
+    let mut server = server.restart();
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let (villager, _) = meets(&mut anna, "villager").await?;
+        touch(&mut anna, villager).await?;
+        anna.until("offers", |_, id| id == ids.merchant_offers).await
+    };
+    check(run.await);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raiders_patrols_and_traders_come() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "raid", QUIET, "");
+    server.say("gamerule spawn_mobs false");
+    server.say("time set 3000");
+    let ids = &data.packets.play_out;
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        server.say("gamemode creative Anna");
+        let [x, y, z] = anna.pos.unwrap_or_default();
+        let (bx, by, bz) = (x.floor() as i32, y as i32, z.floor() as i32);
+        server.say(&format!("setblock {} {by} {bz} lectern", bx + 3));
+        server.say(&format!("summon villager {:.1} {y} {z:.1}", x + 2.5));
+        let (villager, _) = meets(&mut anna, "villager").await?;
+        event(&mut anna, villager, 14).await?;
+        // Now this is a village, and the omen comes true.
+        server.say("event raid Anna 2");
+        anna.until("boss bar", |_, id| id == ids.boss_event).await?;
+        server.say("event trader Anna");
+        meets(&mut anna, "wandering_trader").await?;
+        let (llama, _) = meets(&mut anna, "trader_llama").await?;
+        anna.until("leash of the llama", |c, id| {
+            id == ids.set_entity_link && Reader::new(c.body()).i32().is_ok_and(|e| e == llama)
+        })
+        .await?;
+        server.say("effect give Anna resistance 60 5");
+        for _ in 0..2 {
+            if meets(&mut anna, "pillager").await.is_ok() {
+                break;
+            }
+        }
+        // The captain wears the banner on its head.
+        anna.until("banner", |_, id| id == ids.set_equipment).await?;
+        Ok(())
+    };
+    check(run.await);
+    let mut server = server.restart();
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        // The raid goes on where it left off.
+        for _ in 0..2 {
+            if anna.until("boss bar", |_, id| id == ids.boss_event).await.is_ok() {
+                return Ok(());
+            }
+        }
+        Err("The raid was forgotten".to_owned())
+    };
+    check(run.await);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bosses_and_evokers_fight() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "bosses", QUIET, "");
+    server.say("gamerule spawn_mobs false");
+    server.say("time set 14000");
+    let ids = &data.packets.play_out;
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        server.say("effect give Anna resistance 600 5");
+        let [x, y, z] = anna.pos.unwrap_or_default();
+        let (bx, by, bz) = (x.floor() as i32, y as i32, z.floor() as i32);
+
+        // An evoker calls vexes and lets fangs snap.
+        server.say(&format!("summon evoker {:.1} {y} {z:.1}", x + 6.0));
+        meets(&mut anna, "evoker").await?;
+        let (mut vex, mut fangs) = (false, false);
+        for _ in 0..3 {
+            let seen = anna.until("magic", |c, id| {
+                vex |= appeared(c, id, "vex").is_some();
+                fangs |= appeared(c, id, "evoker_fangs").is_some();
+                vex && fangs
+            });
+            if seen.await.is_ok() {
+                break;
+            }
+        }
+        assert!(vex && fangs, "vex {vex}, fangs {fangs}");
+        server.say("kill evoker");
+        server.say("kill vex");
+
+        // The dragon comes with its bar, attacks and takes its time to die.
+        server.say(&format!("summon ender_dragon {:.1} {:.1} {z:.1}", x + 20.0, y + 25.0));
+        let (dragon, _) = meets(&mut anna, "ender_dragon").await?;
+        anna.until("bar of the dragon", |_, id| id == ids.boss_event).await?;
+        server.say("kill ender_dragon");
+        event(&mut anna, dragon, 3).await?;
+        let gone = |c: &Client, id: i32| {
+            let mut r = Reader::new(c.body());
+            id == ids.remove_entities && r.varint().is_ok_and(|n| (0..n).any(|_| r.varint().is_ok_and(|e| e == dragon)))
+        };
+        if anna.until("end of the dragon", |c, id| gone(c, id)).await.is_err() {
+            anna.until("end of the dragon", |c, id| gone(c, id)).await?;
+        }
+
+        // The last skull brings the wither to life.
+        server.say("gamemode creative Anna");
+        for (dx, dy) in [(2, 0), (2, 1), (1, 1), (3, 1)] {
+            server.say(&format!("setblock {} {} {bz} soul_sand", bx + dx, by + dy));
+        }
+        for dx in [1, 3] {
+            server.say(&format!("setblock {} {} {bz} wither_skeleton_skull", bx + dx, by + 2));
+        }
+        server.say("say The frame stands");
+        hears(&mut anna, "The frame stands").await?;
+        anna.creative_slot(36, data.item_id("wither_skeleton_skull").ok_or("Skull is missing")?, 1)?;
+        anna.use_on(BlockPos::new(bx + 2, by + 1, bz))?;
+        anna.flush().await?;
+        let (wither, _) = meets(&mut anna, "wither").await?;
+        anna.until("bar of the wither", |_, id| id == ids.boss_event).await?;
+        server.say("gamemode survival Anna");
+        let skull = |c: &Client, id: i32| appeared(c, id, "wither_skull").is_some();
+        let mut shot = false;
+        for _ in 0..3 {
+            shot = shot || anna.until("skull", |c, id| skull(c, id)).await.is_ok();
+        }
+        assert!(shot, "The wither does not shoot");
+        server.say("kill wither");
+        event(&mut anna, wither, 3).await
+    };
+    check(run.await);
+    server.stop();
+}

@@ -241,6 +241,21 @@ impl<'a> Reader<'a> {
     }
 
     /// Finite floating-point value. NaN and infinity are rejected.
+    /// Counterpart of [`Write::low_precision_vec`]
+    pub fn low_precision_vec(&mut self) -> Result<[f64; 3]> {
+        let first = u64::from(self.u8()?);
+        if first == 0 {
+            return Ok([0.0; 3]);
+        }
+        let packed = first | u64::from(self.u8()?) << 8 | u64::from(self.i32()? as u32) << 16;
+        let mut scale = packed & 3;
+        if packed & 4 != 0 {
+            scale |= u64::from(self.varint()? as u32) << 2;
+        }
+        let part = |shift: u32| ((packed >> shift & 0x7FFF) as f64 / 32766.0).min(1.0) * 2.0 - 1.0;
+        Ok([3, 18, 33].map(|shift| part(shift) * scale as f64))
+    }
+
     pub fn finite_f64(&mut self) -> Result<f64> {
         let v = self.f64()?;
         if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("non-finite number")) }
@@ -429,8 +444,11 @@ mod tests {
         out.clear();
         out.low_precision_vec(0.5, -0.25, 0.125);
         assert_eq!(out.len(), 6);
+        let back = Reader::new(&out).low_precision_vec().unwrap();
+        assert!(back.iter().zip([0.5, -0.25, 0.125]).all(|(a, b)| (a - b).abs() < 1e-3), "{back:?}");
         out.clear();
         out.low_precision_vec(10.0, 0.0, 0.0);
         assert_eq!(out.len(), 7);
+        assert!((Reader::new(&out).low_precision_vec().unwrap()[0] - 10.0).abs() < 1e-2);
     }
 }

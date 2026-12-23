@@ -4,6 +4,7 @@ use rc_protocol::{BlockPos, Text};
 use rc_world::{ChunkPos, ItemStack};
 use rustc_hash::FxHashSet;
 
+use crate::boss;
 use crate::effects::Effects;
 use crate::entity::Kind;
 use crate::inventory::{ARMOR, OFFHAND};
@@ -42,7 +43,12 @@ impl Server {
             Mark::Player(victim) => self.hurt(victim, kind, amount, Some(by)),
             Mark::Mob(index) => {
                 let source = self.players.get(by).map(|p| p.entity);
-                self.hurt_mob(index, kind, amount, source)
+                let target = self.entities.get(index).map(|e| e.id);
+                let hit = self.hurt_mob(index, kind, amount, source);
+                if hit && let Some(target) = target {
+                    self.rally(by, target);
+                }
+                hit
             }
         }
     }
@@ -66,7 +72,16 @@ impl Server {
             }
             Mark::Mob(index) => {
                 let Some(entity) = self.entities.get(index) else { return };
-                let Kind::Mob(mob) = &entity.kind else { return };
+                let Kind::Mob(mob) = &entity.kind else {
+                    let reach = if me.mode == GameMode::Creative { 5.0 } else { 3.0 } + REACH_TOLERANCE;
+                    let near = me.present() && me.mode.may_build() && entity.body().distance(me.eyes()) <= reach;
+                    if near && matches!(entity.kind, Kind::Prop(_)) {
+                        let force = 1.0 + self.data.item(me.hand(false).id).attack_damage;
+                        self.players[pid].last_attack = self.world.tick;
+                        self.hit_prop(index, Some(pid), force);
+                    }
+                    return;
+                };
                 if !mob.alive() {
                     return;
                 }
@@ -114,6 +129,13 @@ impl Server {
             damage *= 1.5;
         }
         damage += bonus;
+        if let Mark::Mob(index) = victim
+            && let Some(entity) = self.entities.get(index)
+            && matches!(&entity.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon")
+        {
+            // Clients report which part of the body was hit.
+            damage = boss::softened(damage, target == entity.id + 1);
+        }
         let knock = me.enchantment(&weapon, "knockback") + i32::from(charged);
         let flame = me.enchantment(&weapon, "fire_aspect");
         let edge = me.enchantment(&weapon, "sweeping_edge");
@@ -346,6 +368,9 @@ impl Server {
         } else if self.players[pid].sleeping.is_some() {
             self.wake(pid);
         }
+        if let Some((_, enemy, _)) = source {
+            self.rally(pid, enemy);
+        }
         true
     }
 
@@ -381,6 +406,7 @@ impl Server {
         (player.fire, player.fall, player.impulse) = (0, 0.0, None);
         (player.effects, player.absorption) = (Effects::default(), 0.0);
         self.wake(pid);
+        self.unseat(pid);
         self.stop_digging(pid);
         self.stop_consuming(pid);
         self.close_window(pid, true);
@@ -593,6 +619,10 @@ impl Server {
                 if damage(strength) >= 5.0 {
                     self.remove_entity(index);
                 }
+                continue;
+            }
+            if matches!(entity.kind, Kind::Prop(_)) {
+                self.hit_prop(index, None, damage(strength));
                 continue;
             }
             if matches!(entity.kind, Kind::Mob(_)) {

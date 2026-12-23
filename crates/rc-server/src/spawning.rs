@@ -453,7 +453,7 @@ impl Server {
     }
 
     /// Height above the ground or water, leaves do not count.
-    fn surface(&self, x: i32, z: i32) -> i32 {
+    pub fn surface(&self, x: i32, z: i32) -> i32 {
         let Some(live) = self.world.live(ChunkPos::of(BlockPos::new(x, 0, z))) else { return MIN_Y };
         let mut y = live.chunk.top_y(x, z);
         while y > MIN_Y {

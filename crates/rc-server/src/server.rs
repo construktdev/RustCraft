@@ -29,6 +29,7 @@ use crate::packets::{self, Buf, game};
 use crate::player::{GameMode, Player, Players, Relay};
 use crate::plugins::Plugins;
 use crate::pool::{Pool, Priority};
+use crate::raid::Saga;
 use crate::recipes::Recipes;
 use crate::spawning::{Census, Habitat, Lairs};
 use crate::tracker::{Body, Tracker};
@@ -209,6 +210,7 @@ pub struct Server {
     pub census: Census,
     /// Creatures may still search for this many paths in this tick.
     pub routes: u32,
+    pub saga: Saga,
     pub tracker: Tracker,
     pub moves: Vec<Move>,
     pub level: Level,
@@ -253,6 +255,7 @@ impl Server {
             pending: Mutex::default(),
             shards: std::array::from_fn(|_| Mutex::new(())),
         };
+        let saga = Saga::restore(&parts.level.saga);
         let mut server = Self {
             ids: Ids::new(parts.data)?,
             tables: Tables::new(parts.data),
@@ -270,6 +273,7 @@ impl Server {
             lairs: Lairs::load(parts.data),
             census: Census::default(),
             routes: 0,
+            saga,
             tracker: Tracker::new(threshold),
             moves: Vec::new(),
             level: parts.level,
@@ -417,6 +421,7 @@ impl Server {
         self.tick_world();
         self.stats.lap(4, &mut mark);
         self.populate();
+        self.tick_saga();
         self.routes = MAX_ROUTES;
         self.tick_entities();
         self.apply_effects();
@@ -546,8 +551,12 @@ impl Server {
         for pid in self.players.ids() {
             let player = &mut self.players[pid];
             let Some(cell) = player.cell else { continue };
-            let next = Relay::new(player.pos, player.yaw, player.pitch, player.ground);
+            let mut next = Relay::new(player.pos, player.yaw, player.pitch, player.ground);
             let last = player.relay;
+            if player.vehicle.is_some() {
+                // Clients seat passengers themselves.
+                next.pos = last.pos;
+            }
             let changed_look = (player.visible_flags(), player.pose) != (player.flags, player.shown_pose);
             let worn: [ItemStack; 6] = std::array::from_fn(|i| {
                 let item = player.equipment()[i];
@@ -1125,6 +1134,7 @@ impl Server {
         }
         self.close_window(pid, false);
         self.wake(pid);
+        self.unseat(pid);
         self.stop_digging(pid);
         let state = self.save_player(pid);
         let id = self.players[pid].profile.id;
@@ -1165,7 +1175,9 @@ impl Server {
 
     pub fn save_level(&self) {
         let mode = GameMode::parse(&self.config.game_mode).unwrap_or(GameMode::Survival);
-        let state = self.level.save(self.data, &self.config.level_name, mode as i32);
+        let mut state = self.level.save(self.data, &self.config.level_name, mode as i32);
+        let own = state.level.compound("RustCraft").cloned().unwrap_or_default();
+        state.level.put("RustCraft", own.with("saga", self.saga.store()));
         let storage = self.storage.clone();
         self.world.pool.spawn(Priority::Low, move || {
             if let Err(e) = storage.save_records(state) {

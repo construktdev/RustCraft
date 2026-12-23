@@ -53,7 +53,14 @@ pub enum Attack {
     Swell,
     /// Throws potions.
     Brew,
+    /// Casts spells.
+    Spell,
+    /// Charges a beam.
+    Beam,
 }
+
+/// Members of raids and patrols
+pub const RAIDERS: [&str; 6] = ["pillager", "vindicator", "evoker", "illusioner", "witch", "ravager"];
 
 pub struct Species {
     pub kind: i32,
@@ -114,9 +121,13 @@ pub struct Variant {
 }
 
 /// Alive, but cannot be treated like an animal.
-const EXCLUDED: [&str; 6] = ["player", "mannequin", "armor_stand", "ender_dragon", "wither", "shulker"];
+const EXCLUDED: [&str; 4] = ["player", "mannequin", "armor_stand", "shulker"];
 
 impl Species {
+    pub fn illager(&self) -> bool {
+        RAIDERS[..4].contains(&self.name)
+    }
+
     fn load(data: &'static GameData, kind: i32) -> Option<Self> {
         let entity = &data.entities[kind as usize];
         let name = short(&entity.name);
@@ -128,7 +139,8 @@ impl Species {
         let tagged = |tag: &str| data.tag("minecraft:entity_type", &format!("minecraft:{tag}")).contains(&kind);
         let gait = match name {
             "slime" | "magma_cube" | "sulfur_cube" => Gait::Hop,
-            "bat" | "bee" | "parrot" | "allay" | "vex" | "phantom" | "ghast" | "happy_ghast" | "blaze" => Gait::Fly,
+            "bat" | "bee" | "parrot" | "allay" | "vex" | "phantom" | "ghast" | "happy_ghast" | "blaze" | "wither"
+            | "ender_dragon" => Gait::Fly,
             "squid" | "glow_squid" | "cod" | "salmon" | "tropical_fish" | "pufferfish" | "dolphin" | "tadpole"
             | "guardian" | "elder_guardian" | "nautilus" | "zombie_nautilus" => Gait::Swim,
             "axolotl" | "turtle" | "frog" | "drowned" => Gait::Both,
@@ -148,6 +160,8 @@ impl Species {
             "skeleton" | "stray" | "bogged" | "parched" | "pillager" | "illusioner" => Attack::Bow,
             "creeper" => Attack::Swell,
             "witch" => Attack::Brew,
+            "evoker" => Attack::Spell,
+            "guardian" | "elder_guardian" => Attack::Beam,
             "snow_golem" => Attack::None,
             _ => Attack::Melee,
         };
@@ -208,7 +222,7 @@ impl Species {
             sight: value("follow_range", 16.0),
             armor: value("armor", 0.0) as f32,
             toughness: value("armor_toughness", 0.0) as f32,
-            steady: value("knockback_resistance", 0.0),
+            steady: if name == "ender_dragon" { 1.0 } else { value("knockback_resistance", 0.0) },
             step: value("step_height", 0.6),
             safe_fall: (!tagged("fall_damage_immune")
                 && gait != Gait::Fly
@@ -307,6 +321,9 @@ impl Species {
             "blaze" | "guardian" | "elder_guardian" | "evoker" | "breeze" => 10,
             "endermite" | "vex" => 3,
             "ravager" | "piglin_brute" => 20,
+            "wither" => 50,
+            // The dragon gives its experience away while it dissolves.
+            "ender_dragon" => 0,
             "bat" | "villager" | "wandering_trader" | "iron_golem" | "snow_golem" | "copper_golem" | "allay"
             | "creaking" => 0,
             _ if self.monster() => 5,

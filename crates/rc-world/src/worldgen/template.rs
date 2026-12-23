@@ -291,7 +291,7 @@ impl Template {
                 if settings.reaches(p.offset(cell.x, cell.y, cell.z)) {
                     let [x, y, z] = settings.pose.apply_point(guest.pos);
                     let pos = [x + f64::from(p.x), y + f64::from(p.y), z + f64::from(p.z)];
-                    region.invite(guest.nbt.clone(), pos);
+                    region.invite(settings.pose.turned(&guest.nbt, pos), pos);
                 }
             }
         }

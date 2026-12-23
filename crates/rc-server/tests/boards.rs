@@ -8,6 +8,7 @@ use std::path::Path;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use rc_data::GameData;
+use rc_server::folk::Offer;
 use rc_server::inventory::{ARMOR, Board, Drag, Kind, MAIN, OFFHAND, SLOTS};
 use rc_server::recipes::Recipes;
 use rc_server::windows::burn;
@@ -31,7 +32,17 @@ fn board<'a>(data: &'static GameData, recipes: &'a Recipes, kind: Kind) -> Board
     // Every foreign window is followed by the backpack, hotbar and off hand.
     let size = if kind == Kind::Own { SLOTS } else { kind.size() + 37 };
     let slots = vec![ItemStack::EMPTY; size];
-    Board { data, recipes, kind, slots, cursor: ItemStack::EMPTY, creative: false, dropped: Vec::new(), smelted: 0 }
+    Board {
+        data,
+        recipes,
+        kind,
+        slots,
+        cursor: ItemStack::EMPTY,
+        creative: false,
+        dropped: Vec::new(),
+        smelted: 0,
+        deal: Default::default(),
+    }
 }
 
 fn tally(board: &Board<'_>) -> BTreeMap<i32, i32> {
@@ -198,4 +209,38 @@ fn furnaces_know_times_fuel_and_kinds() {
         assert_eq!((oven.items[0].count, oven.items[2].count), (2, 8), "Furnace type {kind}");
         assert!((seconds * 20..seconds * 20 + 3).contains(&lit), "Furnace type {kind}: {lit} ticks");
     }
+}
+
+#[test]
+fn trades_take_exactly_their_price() {
+    let Some(data) = data() else { return };
+    let recipes = Recipes::new(data);
+    let id = |name: &str| data.item_id(name).unwrap();
+    let offer = Offer {
+        wants: (id("emerald"), 5),
+        potion: None,
+        also: Some((id("book"), 1)),
+        gives: ItemStack::new(id("bread"), 6),
+        uses: 0,
+        limit: 3,
+        experience: 1,
+        sway: 0.05,
+        demand: 0,
+        special: 0,
+    };
+    let mut table = board(data, &recipes, Kind::Trade);
+    table.deal.offers = vec![offer];
+    table.slots[3] = ItemStack::new(id("emerald"), 64);
+    table.slots[4] = ItemStack::new(id("book"), 10);
+    table.select(0);
+    assert_eq!((table.slots[0].count, table.slots[1].count, table.slots[2].count), (64, 10, 6));
+    // A shift-click buys until the shelf is empty.
+    table.click(2, 0, 1, &mut Drag::default());
+    assert_eq!((table.slots[0].count, table.slots[1].count), (49, 7));
+    assert!(table.slots[2].is_empty());
+    assert_eq!(table.deal.made.len(), 3);
+    let bread: i32 = table.slots.iter().filter(|item| item.id == id("bread")).map(|item| item.count).sum();
+    assert_eq!(bread, 18);
+    table.click(2, 0, 1, &mut Drag::default());
+    assert_eq!(table.deal.made.len(), 3);
 }

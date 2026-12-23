@@ -58,7 +58,7 @@ import net.minecraft.world.phys.*;
 /**
  * Checks a running server with the protocol classes of a locally installed game version.
  *
- * Usage: play HOST PORT WORLD_FOLDER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | crypto HOST PORT
+ * Usage: play HOST PORT WORLD_FOLDER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | zoo HOST PORT | bosses HOST PORT | crypto HOST PORT
  *
  * Original source code. It uses the classes of the installation only at runtime and contains nothing from them.
  */
@@ -91,6 +91,12 @@ public final class ClientCheck {
             }
         }
         return out;
+    }
+
+    /** Class behind an entity type, taken from the declaration of its constant. */
+    static Class<?> entityClass(String type) throws Exception {
+        var kind = EntityTypes.class.getField(type.toUpperCase(Locale.ROOT)).getGenericType();
+        return (Class<?>) ((ParameterizedType) kind).getActualTypeArguments()[0];
     }
 
     /** A client without rendering. */
@@ -312,16 +318,7 @@ public final class ClientCheck {
             var entity = entities.get(packet.id());
             if (entity != null && entity.getType() != EntityTypes.PLAYER) {
                 String type = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).getPath();
-                layout = layout(switch (type) {
-                    case "item" -> net.minecraft.world.entity.item.ItemEntity.class;
-                    case "falling_block" -> net.minecraft.world.entity.item.FallingBlockEntity.class;
-                    case "tnt" -> net.minecraft.world.entity.item.PrimedTnt.class;
-                    case "arrow" -> net.minecraft.world.entity.projectile.arrow.Arrow.class;
-                    case "spectral_arrow" -> net.minecraft.world.entity.projectile.arrow.SpectralArrow.class;
-                    case "snowball", "egg", "ender_pearl", "splash_potion", "experience_bottle" ->
-                        net.minecraft.world.entity.projectile.throwableitemprojectile.ThrowableItemProjectile.class;
-                    default -> throw new IllegalStateException("unexpected entity " + type);
-                });
+                layout = layout(entityClass(type));
             }
             for (var value : packet.packedItems()) {
                 if (layout.get(value.id()) != value.serializer()) problem("Metadata " + value.id() + " has the wrong type");
@@ -542,6 +539,8 @@ public final class ClientCheck {
             case "duel" -> duel(args[1], Integer.parseInt(args[2]));
             case "magic" -> magic(args[1], Integer.parseInt(args[2]));
             case "tour" -> tour(args[1], Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+            case "zoo" -> zoo(args[1], Integer.parseInt(args[2]));
+            case "bosses" -> bosses(args[1], Integer.parseInt(args[2]));
             case "crypto" -> crypto(args[1], Integer.parseInt(args[2]));
             default -> throw new IllegalArgumentException(args[0]);
             }
@@ -1165,6 +1164,89 @@ public final class ClientCheck {
         OUT.println("  " + kinds.size() + " Block types: " + kinds);
         OUT.println("  " + biomes.size() + " Biomes: " + biomes);
         summary(a);
+    }
+
+    /** Every kind of creature, trading, a raid and the bosses. The player needs operator rights, the world should be flat. */
+    static void zoo(String host, int port) throws Exception {
+        OUT.println("Zoo");
+        var a = join(host, port, "Keeper", 6);
+        enter(a);
+        a.command("gamerule spawn_mobs false");
+        a.command("gamemode creative");
+        a.expect("Creative mode", () -> a.mode == GameType.CREATIVE);
+        var kinds = new TreeSet<String>();
+        int number = 0;
+        for (var key : BuiltInRegistries.ENTITY_TYPE.keySet()) {
+            var type = BuiltInRegistries.ENTITY_TYPE.getValue(key);
+            if (type == EntityTypes.PLAYER) continue;
+            a.command("summon " + key.getPath() + " ~" + (number % 5 * 3 - 6) + " ~ ~6");
+            if (a.await(() -> a.entities.values().stream().anyMatch(e -> e.getType() == type), 250)) kinds.add(key.getPath());
+            if (++number % 20 == 0) a.command("kill @e");
+        }
+        a.await(() -> false, 1000);
+        a.command("kill @e");
+        check(kinds.size() > 90, kinds.size() + " kinds: " + kinds);
+
+        var at = BlockPos.containing(a.pos);
+        a.command("setblock " + (at.getX() + 3) + " " + at.getY() + " " + at.getZ() + " lectern");
+        a.command("summon villager ~2 ~ ~");
+        a.await(() -> a.last(ClientboundEntityEventPacket.class, p -> true) != null, 500);
+        a.await(() -> false, 8000);
+        a.entities.values().stream().filter(e -> e.getType() == EntityTypes.VILLAGER).forEach(e ->
+            a.send(new ServerboundInteractPacket(e.getId(), InteractionHand.MAIN_HAND, new Vec3(0, 1, 0), false)));
+        a.expect("A villager offers its goods", () -> a.got(ClientboundMerchantOffersPacket.class));
+        var goods = a.last(ClientboundMerchantOffersPacket.class, p -> true);
+        check(goods != null && goods.getOffers().size() == 2 && a.menu == MenuType.MERCHANT, "Two offers for a beginner");
+        if (goods != null) goods.getOffers().forEach(o -> OUT.println("  " + o.getCostA() + " + " + o.getCostB() + " -> " + o.getResult()));
+        a.send(new ServerboundContainerClosePacket(a.windowId));
+
+        a.command("event trader");
+        a.expect("Llamas are on the leash", () -> a.last(ClientboundSetEntityLinkPacket.class, p -> p.getDestId() > 0) != null);
+        a.command("event raid");
+        a.expect("Bar of the raid", () -> a.got(ClientboundBossEventPacket.class));
+        a.await(() -> a.last(ClientboundSetEquipmentPacket.class, p -> banner(p) != null) != null, 25000);
+        var worn = a.last(ClientboundSetEquipmentPacket.class, p -> banner(p) != null);
+        check(worn != null && banner(worn).get(DataComponents.BANNER_PATTERNS).layers().size() == 8, "The captain wears its banner");
+        if (worn != null) check(ItemStack.isSameItemSameComponents(banner(worn), ominous(a)), "It equals the banner of the game");
+        a.command("event stop");
+        a.command("kill @e");
+        summary(a);
+    }
+
+    /** Waits until bosses and evokers have shown everything they throw. */
+    static void bosses(String host, int port) throws Exception {
+        OUT.println("Bosses");
+        var a = join(host, port, "Keeper", 6);
+        enter(a);
+        a.command("gamerule spawn_mobs false");
+        a.command("effect give @s resistance 600 5");
+        a.command("gamemode survival");
+        a.command("summon evoker ~8 ~ ~");
+        a.command("summon ender_dragon ~ ~20 ~20");
+        var wanted = List.of("vex", "evoker_fangs", "dragon_fireball", "area_effect_cloud", "wither_skull");
+        var seen = ConcurrentHashMap.newKeySet();
+        for (int i = 0; i < 500 && seen.size() < wanted.size() && a.closed == null; i++) {
+            if (i == 100) a.command("summon wither ~-10 ~ ~");
+            a.await(() -> false, 100);
+            synchronized (a.log) {
+                for (var packet : a.log) {
+                    if (packet instanceof ClientboundAddEntityPacket p) seen.add(BuiltInRegistries.ENTITY_TYPE.getKey(p.getType()).getPath());
+                }
+            }
+            seen.retainAll(wanted);
+        }
+        check(seen.size() == wanted.size(), "Seen: " + seen);
+        a.command("kill @e");
+        summary(a);
+    }
+
+    static ItemStack banner(ClientboundSetEquipmentPacket packet) {
+        return packet.getSlots().stream().filter(s -> s.getFirst() == EquipmentSlot.HEAD).map(s -> s.getSecond())
+            .filter(s -> s.has(DataComponents.BANNER_PATTERNS)).findFirst().orElse(null);
+    }
+
+    static ItemStack ominous(Client a) {
+        return net.minecraft.world.entity.raid.Raid.getOminousBannerInstance(a.registries.lookupOrThrow(Registries.BANNER_PATTERN));
     }
 
     /** Encrypted login against a mock of the login service on port `port + 1000`. */

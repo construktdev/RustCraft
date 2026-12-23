@@ -280,6 +280,8 @@ pub struct GameData {
     pub potions: Vec<Vec<Dose>>,
     /// Key in death messages and exhaustion per damage type by ID
     pub damage: Vec<(String, f32)>,
+    /// Offers of the merchants, such as `farmer/level_1`
+    pub trades: BTreeMap<String, raw::TradeSet>,
     pub worldgen: Worldgen,
     block_names: HashMap<Box<str>, u16>,
     item_names: HashMap<Box<str>, i32>,
@@ -443,6 +445,7 @@ impl GameData {
             effects: raw.effects,
             potions: raw.potions,
             damage: raw.damage,
+            trades: raw.trades,
             worldgen: raw.worldgen,
             block_names,
             item_names,

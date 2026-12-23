@@ -108,6 +108,7 @@ pub enum Usage {
     Cake,
     Candle,
     Composter,
+    Bell,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -341,6 +342,7 @@ fn classify(data: &GameData) -> Vec<Traits> {
                 "ender_chest" => Usage::EnderChest,
                 "cake" => Usage::Cake,
                 "composter" => Usage::Composter,
+                "bell" => Usage::Bell,
                 _ if rc_world::chunk::is_furnace(name) => Usage::Furnace,
                 _ if rc_world::chunk::container_size(name).is_some() => Usage::Container,
                 _ if pair == Pair::Bed => Usage::Bed,

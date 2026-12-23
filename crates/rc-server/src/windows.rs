@@ -6,10 +6,12 @@ use rc_world::chunk::{BlockEntity, Furnace};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::blocks::Usage;
+use crate::entity::Kind as Holder;
 use crate::inbound::Click;
-use crate::inventory::{ARMOR, Board, Kind, MAIN, OFFHAND, SLOTS, Window};
+use crate::inventory::{ARMOR, Board, Gear, Kind, MAIN, OFFHAND, SLOTS, Window};
 use crate::packets::{self, sound};
 use crate::player::{GameMode, Player};
+use crate::props::{Load, Prop};
 use crate::recipes::furnace_kind;
 use crate::server::Server;
 use crate::world::{Pid, World};
@@ -39,7 +41,8 @@ impl Server {
         let size = window.kind.size();
         let mut slots = Vec::with_capacity(size + 37);
         match window.kind {
-            Kind::Crafting => slots.extend_from_slice(&window.grid),
+            Kind::Crafting | Kind::Trade => slots.extend_from_slice(&window.grid),
+            _ if let Some(host) = window.host => slots.extend(self.luggage(host)?),
             _ if window.blocks.is_empty() => slots.extend_from_slice(&player.ender),
             _ => {
                 for pos in &window.blocks {
@@ -65,11 +68,14 @@ impl Server {
             return;
         };
         let size = window.kind.size();
+        let mut stowed = Vec::new();
         for (slot, (_, new)) in changed {
             if slot >= size {
                 player.items[MAIN + slot - size] = new;
-            } else if window.kind == Kind::Crafting {
+            } else if matches!(window.kind, Kind::Crafting | Kind::Trade) {
                 window.grid[slot] = new;
+            } else if let Some(host) = window.host {
+                stowed.push((host, slot, new));
             } else if window.blocks.is_empty() {
                 player.ender[slot] = new;
             } else {
@@ -88,6 +94,9 @@ impl Server {
                     _ => {}
                 }
             }
+        }
+        for (host, slot, item) in stowed {
+            self.stow(host, slot, item);
         }
     }
 
@@ -122,6 +131,7 @@ impl Server {
             return;
         };
         let kind = self.window_kind(pid);
+        let deal = self.deal(pid);
         let player = &mut self.players[pid];
         let mut drag = std::mem::take(&mut player.drag);
         let mut board = Board {
@@ -133,14 +143,18 @@ impl Server {
             creative: player.mode == GameMode::Creative,
             dropped: Vec::new(),
             smelted: 0,
+            deal,
         };
         board.click(click.slot, click.button, click.mode, &mut drag);
-        let Board { slots, cursor, dropped, smelted, .. } = board;
+        let Board { slots, cursor, dropped, smelted, deal, .. } = board;
         (player.cursor, player.drag) = (cursor, drag);
         let output = before.get(2).map_or(0, |item| item.id);
         self.store_slots(pid, &before, slots);
         for item in dropped {
             self.throw(pid, item);
+        }
+        for index in deal.made {
+            self.conclude(pid, index);
         }
         if let Kind::Furnace(kind) = kind
             && smelted > 0
@@ -149,6 +163,29 @@ impl Server {
             // Draw lots for the fraction, so that single pieces are right on average too.
             let extra = self.rng.f32() < experience.fract();
             self.give_experience(pid, experience as i32 + i32::from(extra));
+        }
+    }
+
+    /// The player chose an offer in the list of a merchant.
+    pub fn select_trade(&mut self, pid: Pid, index: i32) {
+        let (Ok(index), Kind::Trade) = (usize::try_from(index), self.window_kind(pid)) else { return };
+        let Some(before) = self.window_slots(pid) else { return };
+        let mut board = Board {
+            data: self.data,
+            recipes: &self.recipes,
+            kind: Kind::Trade,
+            slots: before.clone(),
+            cursor: ItemStack::EMPTY,
+            creative: false,
+            dropped: Vec::new(),
+            smelted: 0,
+            deal: self.deal(pid),
+        };
+        board.select(index);
+        let slots = board.slots;
+        self.store_slots(pid, &before, slots);
+        if let Some(window) = &mut self.players[pid].window {
+            window.choice = index;
         }
     }
 
@@ -223,7 +260,11 @@ impl Server {
 
     fn sync_open(&mut self, pid: Pid) {
         let source = self.players[pid].window.as_ref().map(|w| w.source);
+        let host = self.players[pid].window.as_ref().and_then(|w| w.host);
         let there = source.is_some_and(|(pos, block)| {
+            if let Some(host) = host {
+                return self.within_reach(pid, host);
+            }
             self.data.block_of[usize::from(self.world.block(pos))] == block && self.reaches(pid, pos)
         });
         let slots = self.window_slots(pid).filter(|_| there);
@@ -261,6 +302,64 @@ impl Server {
     }
 
     // ---- Opening and closing ---------------------------------------------------------------
+
+    /// Opens what an entity carries with it: minecarts and mounts.
+    pub fn open_entity(&mut self, pid: Pid, id: i32) {
+        if self.players[pid].mode == GameMode::Spectator || !self.within_reach(pid, id) {
+            return;
+        }
+        let Some(index) = self.entities.by_id(id) else { return };
+        if let Some(mut entity) = self.entities.take(index) {
+            self.unpack(&mut entity);
+            self.entities.put(index, entity);
+        }
+        let Some(entity) = self.entities.get(index) else { return };
+        let (kind, title) = match &entity.kind {
+            Holder::Prop(prop) => match &**prop {
+                Prop::Cart(cart) if cart.load == Load::Chest => (Kind::Chest(3), "entity.minecraft.chest_minecart"),
+                Prop::Cart(cart) if cart.load == Load::Hopper => (Kind::Hopper, "entity.minecraft.hopper_minecart"),
+                _ => return,
+            },
+            Holder::Mob(mob) => {
+                let gear = match mob.species.name {
+                    "horse" | "zombie_horse" => Gear::Horse,
+                    "llama" | "trader_llama" => Gear::Llama,
+                    "nautilus" | "zombie_nautilus" => Gear::Nautilus,
+                    "donkey" | "mule" | "skeleton_horse" | "camel" | "camel_husk" => Gear::None,
+                    _ => return,
+                };
+                (Kind::Mount { columns: (mob.bond.bags.len() / 3) as u8, gear }, "")
+            }
+            _ => return,
+        };
+        self.show_window(pid, kind, title, Some(id), Vec::new());
+    }
+
+    /// Shows a window whose content does not lie in a block.
+    pub fn show_window(&mut self, pid: Pid, kind: Kind, title: &str, host: Option<i32>, grid: Vec<ItemStack>) -> i32 {
+        self.close_window(pid, true);
+        let menu = self.data.registry_id("minecraft:menu", kind.menu()).unwrap_or(0);
+        let player = &mut self.players[pid];
+        player.windows = player.windows % 100 + 1;
+        let id = player.windows;
+        player.out.send(match (kind, host) {
+            (Kind::Mount { columns, .. }, Some(host)) => packets::mount_screen(id, i32::from(columns), host),
+            _ => packets::open_screen(id, menu, &Text::translate(title, Vec::new())),
+        });
+        player.window = Some(Window {
+            id,
+            kind,
+            source: (player.block(), 0),
+            blocks: Vec::new(),
+            host,
+            choice: 0,
+            grid,
+            shown: Vec::new(),
+            values: [-1; 4],
+        });
+        self.resend_window(pid);
+        id
+    }
 
     pub fn open_block(&mut self, pid: Pid, pos: BlockPos, state: u16) {
         if self.players[pid].mode == GameMode::Spectator {
@@ -323,7 +422,9 @@ impl Server {
         player.out.send(packets::open_screen(id, menu, &Text::translate(title, Vec::new())));
         let source = (pos, data.block_of[usize::from(state)]);
         let lids = if blocks.is_empty() { vec![pos] } else { blocks.clone() };
-        player.window = Some(Window { id, kind, source, blocks, grid, shown: Vec::new(), values: [-1; 4] });
+        let (host, choice) = (None, 0);
+        player.window =
+            Some(Window { id, kind, source, blocks, host, choice, grid, shown: Vec::new(), values: [-1; 4] });
         self.resend_window(pid);
         if container {
             self.show_lids(&lids, true);
@@ -332,7 +433,8 @@ impl Server {
 
     /// Number of players who have this container open.
     fn lid_viewers(&self, pos: BlockPos) -> usize {
-        let open = |p: &Player| p.window.as_ref().is_some_and(|w| w.source.0 == pos || w.blocks.contains(&pos));
+        let at = |w: &Window| w.host.is_none() && (w.source.0 == pos || w.blocks.contains(&pos));
+        let open = |p: &Player| p.window.as_ref().is_some_and(at);
         self.players.iter().filter(|(_, p)| open(p)).count()
     }
 
@@ -375,14 +477,16 @@ impl Server {
         let mut loose = vec![std::mem::take(&mut player.cursor)];
         loose.extend(player.items[1..ARMOR].iter_mut().map(std::mem::take));
         player.items[0] = ItemStack::EMPTY;
-        if let Some(window) = window.as_mut().filter(|w| w.kind == Kind::Crafting) {
-            loose.extend(window.grid.drain(..).skip(1));
+        match window.as_mut() {
+            Some(window) if window.kind == Kind::Crafting => loose.extend(window.grid.drain(..).skip(1)),
+            Some(window) if window.kind == Kind::Trade => loose.extend(window.grid.drain(..).take(2)),
+            _ => {}
         }
         player.drag = Default::default();
         loose.iter_mut().for_each(|item| _ = player.collect(item));
         loose.into_iter().filter(|i| !i.is_empty()).for_each(|item| self.throw(pid, item));
         if let Some(window) = window {
-            if window.kind != Kind::Crafting && !matches!(window.kind, Kind::Furnace(_)) {
+            if window.host.is_none() && window.kind != Kind::Crafting && !matches!(window.kind, Kind::Furnace(_)) {
                 let blocks = if window.blocks.is_empty() { vec![window.source.0] } else { window.blocks };
                 self.show_lids(&blocks, false);
             }

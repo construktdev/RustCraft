@@ -45,6 +45,13 @@ struct Ids {
     stored: i32,
     custom_name: i32,
     unbreakable: i32,
+    dye: i32,
+    stew: i32,
+    omen: i32,
+    patterns: i32,
+    title: i32,
+    tooltip: i32,
+    rarity: i32,
 }
 
 fn ids() -> &'static Ids {
@@ -58,6 +65,13 @@ fn ids() -> &'static Ids {
             stored: id("minecraft:stored_enchantments"),
             custom_name: id("minecraft:custom_name"),
             unbreakable: id("minecraft:unbreakable"),
+            dye: id("minecraft:dyed_color"),
+            stew: id("minecraft:suspicious_stew_effects"),
+            omen: id("minecraft:ominous_bottle_amplifier"),
+            patterns: id("minecraft:banner_patterns"),
+            title: id("minecraft:item_name"),
+            tooltip: id("minecraft:tooltip_display"),
+            rarity: id("minecraft:rarity"),
         }
     })
 }
@@ -195,6 +209,18 @@ impl ItemStack {
         for (id, level) in &drop.enchantments {
             stack.enchant(*id, *level);
         }
+        if let Some(color) = drop.color {
+            stack.set_component(ids().dye, Some(color.to_be_bytes().to_vec()));
+        }
+        if let Some((effect, ticks)) = drop.stew {
+            let mut out = vec![1];
+            out.varint(effect);
+            out.varint(ticks);
+            stack.set_component(ids().stew, Some(out));
+        }
+        if let Some(level) = drop.omen {
+            stack.set_omen(level);
+        }
         stack
     }
 
@@ -272,6 +298,31 @@ impl ItemStack {
         self.set_component(ids().damage, value);
     }
 
+    /// Potency of an ominous bottle, 0 to 4
+    pub fn omen(&self) -> i32 {
+        self.component(ids().omen).and_then(|raw| Reader::new(raw).varint().ok()).unwrap_or(0).clamp(0, 4)
+    }
+
+    pub fn set_omen(&mut self, level: i32) {
+        let mut out = Vec::new();
+        out.varint(level.clamp(0, 4));
+        self.set_component(ids().omen, Some(out));
+    }
+
+    /// Effects of a suspicious stew
+    pub fn stew(&self) -> Vec<Dose> {
+        let Some(raw) = self.component(ids().stew) else { return Vec::new() };
+        let mut r = Reader::new(raw);
+        let count = r.len(MAX_COMPONENTS).unwrap_or(0);
+        (0..count).map_while(|_| Some((r.varint().ok()?, r.varint().ok()?, 0))).collect()
+    }
+
+    /// Kind of an ordinary potion
+    pub fn potion_kind(&self) -> Option<i32> {
+        let mut r = Reader::new(self.component(ids().potion)?);
+        r.bool().ok()?.then(|| r.varint().ok())?
+    }
+
     pub fn is_unbreakable(&self) -> bool {
         self.component(ids().unbreakable).is_some()
     }
@@ -346,6 +397,35 @@ impl ItemStack {
         out.varint(kind);
         out.extend_from_slice(&[0, 0, 0]);
         self.set_component(ids().potion, Some(out));
+    }
+
+    /// Name given in an anvil
+    pub fn custom_name(&self) -> Option<Nbt> {
+        Nbt::read_network(&mut Reader::new(self.component(ids().custom_name)?)).ok().flatten()
+    }
+
+    /// Layers of a banner: pattern and color
+    pub fn set_patterns(&mut self, layers: &[(i32, i32)]) {
+        let mut out = Vec::new();
+        out.varint(layers.len() as i32);
+        for (pattern, color) in layers {
+            out.varint(pattern + 1);
+            out.varint(*color);
+        }
+        self.set_component(ids().patterns, Some(out));
+    }
+
+    /// Makes a banner a special one: its own name, uncommon, and the pattern is not listed.
+    pub fn set_title(&mut self, name: &Text) {
+        let mut out = Vec::new();
+        name.write(&mut out);
+        self.set_component(ids().title, Some(out));
+        let mut hidden = Vec::new();
+        hidden.boolean(false);
+        hidden.varint(1);
+        hidden.varint(ids().patterns);
+        self.set_component(ids().tooltip, Some(hidden));
+        self.set_component(ids().rarity, Some(vec![1]));
     }
 
     pub fn set_name(&mut self, name: &Text) {

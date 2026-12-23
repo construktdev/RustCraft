@@ -6,6 +6,7 @@ use rc_world::chunk::{BlockEntity, HEIGHT, MIN_Y};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::blocks::{Cut, Pair, Placing, Usage, face_of, opposite, step};
+use crate::effects::Effect;
 use crate::entity::Kind;
 use crate::inbound::{Act, Inbound};
 use crate::inventory::{HOTBAR, OFFHAND};
@@ -90,6 +91,10 @@ impl Server {
                     self.wake(pid);
                 }
                 self.players[pid].sneaking = sneaking;
+                self.players[pid].keys = keys;
+                if sneaking {
+                    self.get_off(pid);
+                }
             }
             Inbound::Sprint(on) => player.sprinting = on && (player.food > 6 || !player.mode.mortal()),
             Inbound::LeaveBed => self.wake(pid),
@@ -117,7 +122,11 @@ impl Server {
             // Everything else requires that the player is alive.
             _ if !player.alive() => self.refuse_dead(pid, &packet),
             Inbound::Attack(target) => self.attack(pid, target),
-            Inbound::Interact { target, offhand } => self.interact(pid, target, offhand),
+            Inbound::Interact { target, offhand, height } => self.interact(pid, target, offhand, height),
+            Inbound::MoveVehicle { pos, yaw, pitch, ground } => self.move_vehicle(pid, pos, [yaw, pitch], ground),
+            Inbound::Leap(force) => self.leap(pid, force),
+            Inbound::MountWindow => self.open_mount(pid),
+            Inbound::SelectTrade(index) => self.select_trade(pid, index),
             Inbound::Swing => {
                 player.last_attack = tick;
                 let packet = packets::swing(player.entity, false);
@@ -168,6 +177,10 @@ impl Server {
             }
             player.yaw = yaw % 360.0;
             player.pitch = pitch.clamp(-90.0, 90.0);
+        }
+        if player.vehicle.is_some() {
+            // The vehicle determines where its passengers are.
+            return;
         }
         let from = player.pos;
         let to = pos.unwrap_or(from);
@@ -329,6 +342,7 @@ impl Server {
 
     /// Teleports a player. Until it is confirmed, their movements do not count.
     pub fn teleport(&mut self, pid: Pid, pos: [f64; 3], yaw: f32, pitch: f32) {
+        self.unseat(pid);
         let tick = self.world.tick;
         let player = &mut self.players[pid];
         player.teleports = player.teleports.wrapping_add(1) & 0x3FFF_FFFF;
@@ -361,6 +375,7 @@ impl Server {
         rc_protocol::Write::varint(&mut packet, mode as i32);
         self.broadcast(&packet);
         if mode == GameMode::Spectator {
+            self.unseat(pid);
             self.close_window(pid, true);
         }
     }
@@ -672,13 +687,13 @@ impl Server {
             return;
         }
         let item = self.players[pid].hand(offhand).clone();
-        if item.is_empty() {
+        if !offhand && self.tie_to_fence(pid, pos) || item.is_empty() {
             return;
         }
         let player = &self.players[pid];
         let placing =
             Placing { clicked: pos, face, cursor, yaw: player.yaw, pitch: player.pitch, sneaking: player.sneaking };
-        if !self.tool_on_block(pid, offhand, &item, &placing) {
+        if !self.place_prop(pid, offhand, &item, &placing) && !self.tool_on_block(pid, offhand, &item, &placing) {
             self.place_block(pid, offhand, &item, &placing);
         }
     }
@@ -734,6 +749,7 @@ impl Server {
                 self.sound_for_others(pid, "block.candle.extinguish", pos, 1.0, 1.0);
             }
             Usage::Composter => return self.use_composter(pid, pos, state),
+            Usage::Bell => self.ring(pid, pos, state),
         }
         true
     }
@@ -996,6 +1012,8 @@ impl Server {
         for (pos, state) in &parts {
             self.world.place(*pos, *state);
         }
+        self.world.join_rails(pos);
+        self.awaken(pos);
         // The second half of a chest has to adapt.
         if let Some(partner) = self.world.chest_partner(pos) {
             let other = self.world.block(partner);
@@ -1108,6 +1126,9 @@ impl Server {
             }
             return;
         }
+        if self.spur(pid, offhand, name) {
+            return;
+        }
         if self.throw_item(pid, offhand, name) {
             self.start_cooldown(pid, item.id);
             return;
@@ -1196,6 +1217,15 @@ impl Server {
         self.start_cooldown(pid, item.id);
         self.stop_consuming(pid);
         self.apply_consumed(pid, &info.consumed, item.potion());
+        for dose in item.stew() {
+            self.add_effect(pid, Effect::new(dose), 1.0, None);
+        }
+        if info.short_name() == "ominous_bottle"
+            && let Some(omen) = self.data.effect_id("bad_omen")
+        {
+            self.add_effect(pid, Effect::new((omen, 120_000, item.omen() as u8)), 1.0, None);
+            self.sound("item.ominous_bottle.dispose", sound::PLAYERS, pos, 1.0, 1.0);
+        }
     }
 
     fn use_bucket(&mut self, pid: Pid, offhand: bool, name: &str) {

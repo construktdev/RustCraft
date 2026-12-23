@@ -8,14 +8,17 @@ use rc_world::chunk::MIN_Y;
 use rc_world::item::Potion;
 use rc_world::{ChunkPos, ItemStack};
 
+use crate::boss::{self, Bolt};
 use crate::combat::Mark;
 use crate::effects::Effect;
 use crate::entity::{Entity, Kind};
 use crate::inventory::{HOTBAR, MAIN, OFFHAND};
+use crate::mobs::distance;
 use crate::motion::Aabb;
 use crate::packets::{self, sound};
 use crate::play::Aim;
 use crate::player::{GameMode, Relay};
+use crate::props::Prop;
 use crate::server::Server;
 use crate::world::Pid;
 
@@ -33,6 +36,8 @@ pub struct Missile {
     pub item: ItemStack,
     /// Only arrows injure and get stuck.
     pub arrow: Option<Arrow>,
+    /// Skulls and fireballs fly straight ahead.
+    pub bolt: Option<Bolt>,
 }
 
 #[derive(Clone, Debug)]
@@ -165,12 +170,19 @@ impl Server {
             let spread = 0.017_227_5 * (self.rng.f64() - self.rng.f64());
             (aim[i] / length + spread) * speed + own[i]
         });
-        self.spawn(Kind::Missile(Box::new(Missile { owner, kind, item, arrow })), [x, y - 0.1, z], velocity);
+        self.spawn(
+            Kind::Missile(Box::new(Missile { owner, kind, item, arrow, bolt: None })),
+            [x, y - 0.1, z],
+            velocity,
+        );
     }
 
     /// Moves a projectile. `false` if it disappears.
     pub fn tick_missile(&mut self, index: usize, entity: &mut Entity) -> bool {
         let Kind::Missile(missile) = &mut entity.kind else { return false };
+        if let Some(bolt) = missile.bolt {
+            return self.tick_bolt(index, entity, bolt);
+        }
         if let Some(arrow) = &mut missile.arrow
             && let Some((block, since)) = arrow.stuck
         {
@@ -230,7 +242,7 @@ impl Server {
     }
 
     /// Who stands first on the path, and their distance.
-    fn struck(&self, from: [f64; 3], aim: [f64; 3], reach: f64, owner: i32, age: u32) -> Option<(Mark, f64)> {
+    pub fn struck(&self, from: [f64; 3], aim: [f64; 3], reach: f64, owner: i32, age: u32) -> Option<(Mark, f64)> {
         let to: [f64; 3] = std::array::from_fn(|i| from[i] + aim[i] * reach);
         let path =
             Aabb { min: std::array::from_fn(|i| from[i].min(to[i])), max: std::array::from_fn(|i| from[i].max(to[i])) };
@@ -242,8 +254,15 @@ impl Server {
             let entity = self.entities.get(index)?;
             Some((Mark::Mob(index), entity.id, entity.body()))
         });
+        let props = self.props_near(path.grown([0.3; 3])).filter_map(|index| {
+            let entity = self.entities.get(index)?;
+            let Kind::Prop(prop) = &entity.kind else { return None };
+            matches!(**prop, Prop::Cart(_) | Prop::Stand(_) | Prop::Frame(_) | Prop::Crystal(_))
+                .then(|| (Mark::Mob(index), entity.id, entity.body()))
+        });
         players
             .chain(mobs)
+            .chain(props)
             .filter(|(_, id, _)| age > 5 || *id != owner)
             .filter_map(|(mark, _, body)| Some((mark, body.grown([0.3; 3]).ray(from, aim, reach)?.0)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -262,13 +281,25 @@ impl Server {
     fn hit_mob(&mut self, entity: &mut Entity, victim: usize) -> bool {
         let Kind::Missile(missile) = &entity.kind else { return false };
         let missile = missile.clone();
+        if matches!(self.entities.get(victim).map(|e| &e.kind), Some(Kind::Prop(_))) {
+            if missile.arrow.is_none() {
+                self.shatter(entity, &missile);
+            }
+            self.hit_prop(victim, self.players.by_entity(missile.owner), 4.0);
+            return false;
+        }
         let Some(arrow) = &missile.arrow else {
             // Snowballs and eggs only push.
             self.hurt_mob(victim, "thrown", 0.0, Some(missile.owner));
             self.shatter(entity, &missile);
             return false;
         };
-        let damage = self.impact(entity, arrow);
+        let mut damage = self.impact(entity, arrow);
+        if let Some(other) = self.entities.get(victim)
+            && matches!(&other.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon")
+        {
+            damage = boss::softened(damage, distance(boss::head(other), entity.pos) < 3.0);
+        }
         if !self.hurt_mob(victim, "arrow", damage, Some(missile.owner)) {
             entity.velocity = entity.velocity.map(|v| v * -0.1);
             return entity.velocity.iter().any(|v| v.abs() > 0.02);

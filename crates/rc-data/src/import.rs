@@ -19,6 +19,7 @@ struct Context<'a> {
     registries: BTreeMap<String, HashMap<String, i32>>,
     item_tags: BTreeMap<String, Vec<i32>>,
     enchantment_tags: BTreeMap<String, Vec<i32>>,
+    potion_tags: BTreeMap<String, Vec<i32>>,
     /// Currently handling the loot of blocks.
     blocks: Cell<bool>,
 }
@@ -121,6 +122,7 @@ pub fn import(generated: &Path, extracted: &Path, version: (&str, i32, i32)) -> 
         registries: ids,
         item_tags: out.tags.get("minecraft:item").cloned().unwrap_or_default(),
         enchantment_tags: out.tags.get("minecraft:enchantment").cloned().unwrap_or_default(),
+        potion_tags: out.tags.get("minecraft:potion").cloned().unwrap_or_default(),
         blocks: Cell::new(false),
     };
 
@@ -129,6 +131,7 @@ pub fn import(generated: &Path, extracted: &Path, version: (&str, i32, i32)) -> 
     import_effects(&mut out, &context, &extract)?;
     import_recipes(&mut out, &context)?;
     import_loot(&mut out, &context)?;
+    import_trades(&mut out, &context)?;
     import_worldgen(&mut out, &context, &reports, &extract)?;
     import_enchantments(&mut out, &context)?;
     for (name, field) in object(&extract["fields"])? {
@@ -421,7 +424,16 @@ fn import_recipes(out: &mut RawData, context: &Context<'_>) -> Result<()> {
 
 fn import_loot(out: &mut RawData, context: &Context<'_>) -> Result<()> {
     // Only what the server actually evaluates
-    const FOLDERS: [&str; 6] = ["blocks/", "entities/", "chests/", "shearing/", "gameplay/fishing", "archaeology/"];
+    const FOLDERS: [&str; 8] = [
+        "blocks/",
+        "entities/",
+        "chests/",
+        "shearing/",
+        "gameplay/fishing",
+        "gameplay/hero_of_the_village/",
+        "gameplay/cat_morning_gift",
+        "archaeology/",
+    ];
     for (name, path) in json_files(&context.data.join("loot_table")) {
         if !FOLDERS.iter().any(|folder| name.starts_with(folder)) {
             continue;
@@ -440,6 +452,35 @@ fn import_loot(out: &mut RawData, context: &Context<'_>) -> Result<()> {
             })
             .collect();
         out.loot.insert(name, LootTable { pools, modifiers: context.modifiers(&table["modifier"]) });
+    }
+    Ok(())
+}
+
+/// Offers of villagers and wandering traders.
+fn import_trades(out: &mut RawData, context: &Context<'_>) -> Result<()> {
+    let folder = context.data.join("villager_trade");
+    let known: BTreeMap<String, Value> =
+        json_files(&folder).into_iter().map(|(name, path)| Ok((name, read_json(&path)?))).collect::<Result<_>>()?;
+    let ids: HashMap<String, i32> = known.keys().zip(0..).map(|(name, i)| (format!("minecraft:{name}"), i)).collect();
+    let trades: Vec<Option<Trade>> = known.values().map(|trade| context.trade(trade)).collect();
+    let tags: HashMap<String, Value> = json_files(&context.data.join("tags").join("villager_trade"))
+        .into_iter()
+        .map(|(name, path)| Ok((format!("minecraft:{name}"), read_json(&path)?)))
+        .collect::<Result<_>>()?;
+    for (name, path) in json_files(&context.data.join("trade_set")) {
+        let set = read_json(&path)?;
+        let mut members = Vec::new();
+        for entry in strings(&set["trades"]) {
+            match entry.strip_prefix('#') {
+                Some(tag) => resolve_tag(tag, &tags, &ids, &mut members, 0)?,
+                None => members.extend(ids.get(&entry)),
+            }
+        }
+        let trades = members.into_iter().filter_map(|i| trades[i as usize].clone()).collect();
+        out.trades.insert(name, TradeSet { amount: set["amount"].as_i64().unwrap_or(2) as i32, trades });
+    }
+    if out.trades.is_empty() {
+        return Err("The data generator returned no trades".to_owned());
     }
     Ok(())
 }
@@ -565,6 +606,9 @@ impl Context<'_> {
         if let Some(color) = get("components")["minecraft:sheep/color"].as_str() {
             return Condition::Look(color.to_owned());
         }
+        if get("type_specific/raider")["is_captain"].as_bool() == Some(true) {
+            return Condition::Captain;
+        }
         let size = &get("type_specific/cube_mob")["size"];
         if let Some(exact) = size.as_i64() {
             return Condition::Size(exact as i32, exact as i32);
@@ -574,6 +618,37 @@ impl Context<'_> {
             return Condition::Size(bound("min", 0), bound("max", 1000));
         }
         Condition::Never
+    }
+
+    /// `None` for offers whose goods the server does not know, namely explorer maps.
+    fn trade(&self, value: &Value) -> Option<Trade> {
+        let item = |value: &Value| {
+            let count = value["count"].as_i64().unwrap_or(1) as i32;
+            Some((self.id("minecraft:item", value["id"].as_str()?)?, count))
+        };
+        let changes = &value["given_item_modifier"];
+        let list: Vec<&Value> = changes.as_array().map_or_else(|| vec![changes], |list| list.iter().collect());
+        let has = |kind: &str| list.iter().any(|m| m["type"].as_str().map(short) == Some(kind));
+        if has("exploration_map") {
+            return None;
+        }
+        let surcharge = list.iter().any(|m| m["include_additional_cost_component"].as_bool() == Some(true));
+        let homes = &value["merchant_predicate"]["predicate"]["minecraft:predicates"]["minecraft:villager/variant"];
+        let water = value["wants"]["components"]["minecraft:potion_contents"].clone();
+        let water = water["potion"].as_str().or(water.as_str()).and_then(|name| self.id("minecraft:potion", name));
+        Some(Trade {
+            wants: item(&value["wants"])?,
+            potion: water,
+            also: item(&value["additional_wants"]),
+            gives: item(&value["gives"])?,
+            modifiers: self.modifiers(changes),
+            enchanted: has("filtered"),
+            surcharge: surcharge.then(|| self.enchantments(&value["double_trade_price_enchantments"])),
+            uses: value["max_uses"].as_i64().unwrap_or(4) as i32,
+            experience: value["xp"].as_i64().unwrap_or(1) as i32,
+            sway: value["reputation_discount"].as_f64().unwrap_or(0.0) as f32,
+            homes: strings(homes).iter().map(|name| short(name).to_owned()).collect(),
+        })
     }
 
     fn amount(&self, value: &Value) -> Amount {
@@ -704,6 +779,31 @@ impl Context<'_> {
                     });
                     out.push(Modifier::Enchant(known.collect()));
                 }
+                Some("set_random_potion") => {
+                    let mut kinds = Vec::new();
+                    for name in strings(&m["options"]) {
+                        match name.strip_prefix('#') {
+                            Some(tag) => kinds.extend(self.potion_tags.get(tag).into_iter().flatten()),
+                            None => kinds.extend(self.id("minecraft:potion", &name)),
+                        }
+                    }
+                    out.push(Modifier::PotionOne(kinds));
+                }
+                // One dye and up to two more
+                Some("set_random_dyes") => out.push(Modifier::Dye(Amount::Uniform(1.0, 3.0))),
+                Some("set_stew_effect") => {
+                    let effects = m["effects"].as_array().into_iter().flatten().filter_map(|e| {
+                        let seconds = match self.amount(&e["duration"]) {
+                            Amount::Constant(seconds) => seconds,
+                            Amount::Uniform(min, max) => (min + max) / 2.0,
+                            Amount::Binomial(n, p) => n as f32 * p,
+                        };
+                        let id = self.id("minecraft:mob_effect", e["type"].as_str()?)?;
+                        Some((id, (seconds * 20.0) as i32))
+                    });
+                    out.push(Modifier::Stew(effects.collect()));
+                }
+                Some("set_ominous_bottle_amplifier") => out.push(Modifier::Omen(self.amount(&m["amplifier"]))),
                 Some("limit_count") => {
                     let bound = |key: &str| m["limit"][key].as_i64().map(|v| v as i32);
                     out.push(Modifier::Limit(bound("min"), bound("max")));

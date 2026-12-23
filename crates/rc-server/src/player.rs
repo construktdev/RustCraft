@@ -186,6 +186,10 @@ pub struct Player {
     pub last_attacker: Option<(String, u64)>,
     pub sneaking: bool,
     pub sprinting: bool,
+    /// Entity this player sits on
+    pub vehicle: Option<i32>,
+    /// Movement keys held down: forward, back, left, right, jump, sneak, sprint
+    pub keys: u8,
     pub pose: Pose,
     pub sleeping: Option<(BlockPos, u64)>,
     pub respawn: Option<BlockPos>,
@@ -278,6 +282,8 @@ impl Player {
             last_attacker: None,
             sneaking: false,
             sprinting: false,
+            vehicle: None,
+            keys: 0,
             pose: Pose::Standing,
             sleeping: None,
             respawn: None,

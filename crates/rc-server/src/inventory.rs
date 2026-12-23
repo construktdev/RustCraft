@@ -7,6 +7,7 @@ use rc_data::GameData;
 use rc_protocol::BlockPos;
 use rc_world::ItemStack;
 
+use crate::folk::Offer;
 use crate::recipes::Recipes;
 
 /// Slots of the player inventory as counted by the inventory window: 0 result, 1-4 crafting, 5-8
@@ -30,6 +31,34 @@ pub enum Kind {
     Dispenser,
     Hopper,
     Shulker,
+    /// Saddle, body armor and this many columns of luggage
+    Mount {
+        columns: u8,
+        gear: Gear,
+    },
+    /// Two inputs and the goods of a merchant
+    Trade,
+}
+
+/// What an animal wears besides its saddle
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gear {
+    None,
+    Horse,
+    Llama,
+    Nautilus,
+}
+
+/// Offers of the merchant behind an open window
+#[derive(Clone, Debug, Default)]
+pub struct Deal {
+    pub offers: Vec<Offer>,
+    /// Offer the player selected in the list
+    pub choice: usize,
+    /// Offer whose goods are on display
+    pub active: Option<usize>,
+    /// Trades concluded by this click
+    pub made: Vec<usize>,
 }
 
 impl Kind {
@@ -43,12 +72,16 @@ impl Kind {
             Self::Dispenser => 9,
             Self::Hopper => 5,
             Self::Shulker => 27,
+            Self::Mount { columns, .. } => 2 + 3 * usize::from(columns),
+            Self::Trade => 3,
         }
     }
 
     pub fn menu(self) -> &'static str {
         match self {
-            Self::Own => "",
+            // The window of a mount has a packet of its own.
+            Self::Own | Self::Mount { .. } => "",
+            Self::Trade => "minecraft:merchant",
             Self::Crafting => "minecraft:crafting",
             Self::Chest(6) => "minecraft:generic_9x6",
             Self::Chest(_) => "minecraft:generic_9x3",
@@ -70,7 +103,11 @@ pub struct Window {
     pub source: (BlockPos, u16),
     /// Blocks with the content, two for double chests. Empty for the ender chest.
     pub blocks: Vec<BlockPos>,
-    /// Crafting grid including the result, only for crafting tables
+    /// Entity that holds the content instead of a block
+    pub host: Option<i32>,
+    /// Selected offer of a merchant
+    pub choice: usize,
+    /// What only lies here while the window is open: crafting grid or goods for a merchant
     pub grid: Vec<ItemStack>,
     pub shown: Vec<ItemStack>,
     pub values: [i32; 4],
@@ -97,6 +134,7 @@ pub struct Board<'a> {
     pub dropped: Vec<ItemStack>,
     /// Number of pieces taken from a furnace
     pub smelted: i32,
+    pub deal: Deal,
 }
 
 impl Board<'_> {
@@ -122,7 +160,7 @@ impl Board<'_> {
     }
 
     fn is_result(&self, slot: usize) -> bool {
-        slot == 0 && self.grid().is_some()
+        slot == 0 && self.grid().is_some() || slot == 2 && self.kind == Kind::Trade
     }
 
     fn is_output(&self, slot: usize) -> bool {
@@ -144,13 +182,27 @@ impl Board<'_> {
             Kind::Furnace(_) if slot == 1 => {
                 self.recipes.fuel(item.id) > 0 || self.data.item(item.id).short_name() == "bucket"
             }
+            Kind::Mount { gear, .. } if slot < 2 => {
+                let name = self.data.item(item.id).short_name();
+                match gear {
+                    Gear::Llama => slot == 1 && name.ends_with("_carpet"),
+                    _ if slot == 0 => name == "saddle",
+                    Gear::Horse => name.ends_with("_horse_armor"),
+                    Gear::Nautilus => name.ends_with("_nautilus_armor"),
+                    Gear::None => false,
+                }
+            }
             Kind::Shulker if slot < 27 => !self.data.item(item.id).name.ends_with("shulker_box"),
             _ => true,
         }
     }
 
     fn limit(&self, slot: usize, item: &ItemStack) -> i32 {
-        let single = self.kind == Kind::Own && (ARMOR..ARMOR + 4).contains(&slot);
+        let single = match self.kind {
+            Kind::Own => (ARMOR..ARMOR + 4).contains(&slot),
+            Kind::Mount { .. } => slot < 2,
+            _ => false,
+        };
         if single { 1 } else { item.max_stack() }
     }
 
@@ -162,7 +214,69 @@ impl Board<'_> {
             && self.slots[slot].enchantments().iter().any(|(n, _)| *n == "minecraft:binding_curse")
     }
 
+    /// Puts the goods on display that match what lies on the table.
+    fn display(&mut self) {
+        let Deal { offers, choice, active, .. } = &mut self.deal;
+        let (one, two) = (&self.slots[0], &self.slots[1]);
+        let fits = |offer: &Offer| offer.pays(one, two) || offer.pays(two, one);
+        *active = match offers.get(*choice).filter(|offer| fits(offer)) {
+            Some(_) => Some(*choice),
+            None if *choice == 0 => offers.iter().position(fits),
+            None => None,
+        };
+        *active = active.filter(|i| !offers[*i].sold_out());
+        self.slots[2] = active.map_or(ItemStack::EMPTY, |i| offers[i].gives.clone());
+    }
+
+    /// Takes the price of the displayed goods.
+    fn settle(&mut self) {
+        // Which offer is on display does not survive from one click to the next.
+        self.display();
+        let Some(index) = self.deal.active else { return };
+        let offer = &mut self.deal.offers[index];
+        let (first, second) = if offer.pays(&self.slots[0], &self.slots[1]) { (0, 1) } else { (1, 0) };
+        self.slots[first].split(offer.price());
+        self.slots[second].split(offer.also.map_or(0, |(_, count)| count));
+        offer.uses += 1;
+        self.deal.made.push(index);
+        self.refresh();
+    }
+
+    /// The player clicked an offer in the list: lays the price on the table.
+    pub fn select(&mut self, index: usize) {
+        if self.kind != Kind::Trade || index >= self.deal.offers.len() {
+            return;
+        }
+        self.deal.choice = index;
+        let (main, end) = (self.main(), self.offhand());
+        for slot in 0..2 {
+            let mut item = std::mem::take(&mut self.slots[slot]);
+            self.shift(&mut item, main..end, true);
+            self.slots[slot] = item;
+        }
+        if self.slots[0].is_empty() && self.slots[1].is_empty() {
+            let offer = self.deal.offers[index].clone();
+            for source in main..end {
+                let item = &self.slots[source];
+                let slot = if offer.takes(item) {
+                    0
+                } else if !item.is_empty() && offer.also.is_some_and(|(id, _)| id == item.id) {
+                    1
+                } else {
+                    continue;
+                };
+                let mut item = std::mem::take(&mut self.slots[source]);
+                self.slots[slot].absorb(&mut item, 64);
+                self.slots[source] = item;
+            }
+        }
+        self.refresh();
+    }
+
     pub fn refresh(&mut self) {
+        if self.kind == Kind::Trade {
+            self.display();
+        }
         if let Some((start, width)) = self.grid() {
             self.slots[0] = self.recipes.find(&self.slots[start..start + width * width], width);
         }
@@ -170,6 +284,10 @@ impl Board<'_> {
 
     /// Uses up the ingredients of a result that was taken.
     fn craft(&mut self) {
+        if self.kind == Kind::Trade {
+            self.settle();
+            return;
+        }
         let Some((start, width)) = self.grid() else { return };
         for slot in start..start + width * width {
             let item = self.slots[slot].split(1);
