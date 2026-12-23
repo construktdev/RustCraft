@@ -1,5 +1,7 @@
 # RustCraft
 
+<img src="https://cdn.construkter.de/rustcraft-dirt.png">
+
 A standalone, Minecraft-compatible server written in Rust, in the spirit of Paper: fast, configurable, and with the
 administration features you know from there. Players connect with the unmodified game, **Java Edition 26.3**
 (protocol 777).
