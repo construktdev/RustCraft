@@ -1,4 +1,4 @@
-//! Flaechige Bloecke, die ueber Oberflaechen kriechen: Leuchtflechte und Sculk.
+//! Flat blocks that creep over surfaces: glow lichen and sculk.
 
 use rc_data::{BlockSet, state_flags};
 use rc_protocol::BlockPos;
@@ -14,29 +14,29 @@ use super::values::{field, flag, float_or, int, text};
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Wie sich eine Flaeche zur naechsten ausbreitet.
+/// How a surface spreads to the next.
 #[derive(Clone, Copy)]
 enum Way {
-    /// Andere Seite desselben Blocks
+    /// Another side of the same block
     Corner,
-    /// Gleiche Seite des Nachbarn
+    /// Same side of the neighbor
     Straight,
-    /// Um die Kante herum
+    /// Around the edge
     Around,
 }
 
 const WAYS: [Way; 3] = [Way::Corner, Way::Straight, Way::Around];
 
-/// Ein flaechiger Block und die Regeln seiner Ausbreitung.
+/// A flat block and the rules of its spreading.
 #[derive(Clone, Copy)]
 struct Creeper {
     state: u16,
-    /// Sculk-Adern verdraengen mehr als Flechten und wachsen auch aus fremden Bloecken.
+    /// Sculk veins displace more than lichen and also grow out of foreign blocks.
     vein: bool,
 }
 
 impl Creeper {
-    /// Zustand, der `old` um die Seite `face` ergaenzt.
+    /// State that adds the side `face` to `old`.
     fn placed(self, region: &Region<'_>, old: u16, p: BlockPos, face: usize) -> Option<u16> {
         let (tables, data) = (region.tables, region.tables.data);
         let own = tables.is(old, self.state);
@@ -72,7 +72,7 @@ impl Creeper {
             && (tables.data.has(old, state_flags::REPLACEABLE) || usual)
     }
 
-    /// Breitet eine Flaeche von `face` in Richtung `towards` aus.
+    /// Spreads a surface from `face` in the direction `towards`.
     fn spread(
         self,
         region: &mut Region<'_>,
@@ -105,7 +105,7 @@ impl Creeper {
         false
     }
 
-    /// Breitet alle Flaechen in alle Richtungen aus.
+    /// Spreads all surfaces in all directions.
     fn spread_all(self, region: &mut Region<'_>, state: u16, p: BlockPos, ways: &[Way]) -> bool {
         let foreign = self.vein && !region.tables.is(state, self.state);
         let mut any = false;
@@ -126,7 +126,7 @@ fn shuffled(random: &mut Random) -> [usize; 6] {
 
 pub struct Growth {
     creeper: Creeper,
-    /// Seiten, an denen gesucht wird
+    /// Sides on which to search
     faces: Vec<usize>,
     chance: f32,
     grounds: BlockSet,
@@ -135,7 +135,7 @@ pub struct Growth {
 impl Growth {
     pub fn parse(library: &mut Library<'_>, json: &Value) -> Result<Self> {
         let name = text(json, "block")?;
-        let state = library.data.parse_state(name).ok_or_else(|| format!("Unbekannter Block {name}"))?;
+        let state = library.data.parse_state(name).ok_or_else(|| format!("Unknown block {name}"))?;
         let mut faces = Vec::new();
         if flag(json, "can_place_on_ceiling") {
             faces.push(UP);
@@ -185,7 +185,7 @@ impl Feature for Growth {
         for search in faces {
             let mut others: Vec<usize> = self.faces.iter().copied().filter(|face| *face != opposite(search)).collect();
             random.shuffle(&mut others);
-            // Das Spiel prueft hier trotz seiner Suchweite immer nur den direkten Nachbarn.
+            // Despite its search range, the game only ever checks the direct neighbor here.
             let near = p.step(search);
             let open = region.is_empty_or_water(near) || region.tables.is(region.get(near), self.creeper.state);
             if open && self.cling(region, random, near, &others) {
@@ -196,13 +196,13 @@ impl Feature for Growth {
     }
 }
 
-/// Ein Funke, der Boden in Sculk verwandelt, solange seine Ladung reicht.
+/// A charge that turns ground into sculk as long as its energy lasts.
 struct Spark {
     p: BlockPos,
     charge: i32,
     pause: i32,
     decay: i32,
-    /// Flaechen des Blocks, auf dem er zuletzt war
+    /// Surfaces of the block it was on last
     faces: Option<u8>,
 }
 
@@ -221,7 +221,7 @@ pub struct SculkPatch {
     growth_rounds: i32,
     spread_rounds: i32,
     replaceable: BlockSet,
-    /// Woran eine Ader weiterwachsen kann
+    /// What a vein can continue to grow on
     substrate: BlockSet,
     inhibitors: BlockSet,
     neighbours: Vec<BlockPos>,
@@ -255,7 +255,7 @@ impl SculkPatch {
         }
     }
 
-    /// Laesst Adern wachsen, bevor der Funke weiterzieht.
+    /// Lets veins grow before the charge moves on.
     fn creep(&self, region: &mut Region<'_>, spark: &Spark, state: u16, ground: Ground) -> bool {
         match (ground, spark.faces) {
             (Ground::Other, None) => self.vein.spread_all(region, state, spark.p, &[Way::Corner]),
@@ -277,7 +277,7 @@ impl SculkPatch {
         }
     }
 
-    /// Verbraucht Ladung und liefert, was uebrig bleibt.
+    /// Uses up energy and returns what is left.
     fn burn(
         &self,
         region: &mut Region<'_>,
@@ -336,7 +336,7 @@ impl SculkPatch {
         free && block_box(p.offset(-4, 0, -4), p.offset(4, 2, 4)).filter(inhibits).nth(2).is_none()
     }
 
-    /// Setzt einen Sensor oder selten einen Kreischer.
+    /// Places a sensor or, rarely, a shrieker.
     fn sprout(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos) {
         let (data, blocks) = (region.tables.data, region.tables.blocks);
         let state = match random.below(11) {
@@ -347,7 +347,7 @@ impl SculkPatch {
         region.set(p, if wet { data.with(state, "waterlogged", "true") } else { state });
     }
 
-    /// Verwandelt einen Block, an dem die Ader haengt, in Sculk.
+    /// Turns a block the vein is attached to into sculk.
     fn convert(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos) -> bool {
         let state = region.get(p);
         for face in shuffled(random) {
@@ -371,7 +371,7 @@ impl SculkPatch {
         false
     }
 
-    /// Entfernt Flaechen, hinter denen inzwischen Sculk liegt.
+    /// Removes surfaces that now have sculk behind them.
     fn discharge(&self, region: &mut Region<'_>, vein: u16, p: BlockPos) {
         let (data, blocks) = (region.tables.data, region.tables.blocks);
         let mut state = vein;
@@ -411,7 +411,7 @@ impl SculkPatch {
         target
     }
 
-    /// Ist der Weg in eine schraege Richtung auf wenigstens einer Seite frei?
+    /// Is the way in a diagonal direction free on at least one side?
     fn passes(region: &Region<'_>, p: BlockPos, by: BlockPos) -> bool {
         if by.x.abs() + by.y.abs() + by.z.abs() == 1 {
             return true;

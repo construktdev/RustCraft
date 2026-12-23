@@ -1,8 +1,8 @@
-//! Bewegliche Dinge ausser Spielern: Gegenstaende, fallende Bloecke, TNT und Geschosse.
+//! Moving things other than players: items, falling blocks, TNT and projectiles.
 
 use rc_data::state_flags;
 use rc_protocol::{BlockPos, Compound, Nbt, Uuid};
-use rc_world::chunk::MIN_Y;
+use rc_world::chunk::{LOOSE, MIN_Y};
 use rc_world::{ChunkPos, ItemStack};
 use rustc_hash::FxHashMap;
 
@@ -20,7 +20,7 @@ use crate::world::Pid;
 pub enum Kind {
     Item {
         stack: ItemStack,
-        /// Ticks bis zum Aufheben
+        /// Ticks until pickup
         delay: i32,
     },
     Falling {
@@ -43,13 +43,13 @@ pub struct Entity {
     pub pos: [f64; 3],
     pub velocity: [f64; 3],
     pub age: u32,
-    /// Blickrichtung, nur bei Geschossen von Bedeutung
+    /// View direction, only relevant for projectiles
     pub yaw: f32,
     pub pitch: f32,
     pub ground: bool,
     pub cell: ChunkPos,
     pub relay: Relay,
-    /// Liegt still und muss nur gelegentlich geprueft werden.
+    /// Lies still and only needs checking occasionally.
     resting: bool,
 }
 
@@ -57,7 +57,7 @@ pub struct Entity {
 pub struct Entities {
     slots: Vec<Option<Entity>>,
     free: Vec<usize>,
-    /// Platz zu jeder Netzwerkkennung
+    /// Slot for each network ID
     ids: FxHashMap<i32, usize>,
 }
 
@@ -76,8 +76,7 @@ impl Entities {
         self.ids.get(&id).copied()
     }
 
-    /// Nimmt eine Entitaet kurz heraus, um sie neben der Welt zu bearbeiten. [`Self::put`]
-    /// setzt sie zurueck.
+    /// Takes an entity out briefly to work on it alongside the world. [`Self::put`] puts it back.
     pub fn take(&mut self, index: usize) -> Option<Entity> {
         self.slots.get_mut(index)?.take()
     }
@@ -144,7 +143,7 @@ impl Entity {
         .finish()
     }
 
-    /// Dateiform. Geschosse ueberdauern das Entladen nicht.
+    /// File form. Projectiles do not survive unloading.
     fn to_nbt(&self) -> Option<Nbt> {
         let doubles = |v: [f64; 3]| v.into_iter().map(Nbt::Double).collect::<Vec<_>>();
         let tag = Compound::new()
@@ -168,13 +167,13 @@ impl Entity {
     }
 }
 
-/// Entitaeten eines Chunks in Dateiform.
+/// Entities of a chunk in file form.
 pub fn loose(tracker: &Tracker, entities: &Entities, pos: ChunkPos) -> Vec<Nbt> {
     tracker.entities(pos).iter().filter_map(|i| entities.get(*i)?.to_nbt()).collect()
 }
 
 impl Server {
-    /// Setzt eine Entitaet in die Welt. In nicht geladenen Chunks entsteht nichts.
+    /// Places an entity in the world. Nothing is created in chunks that are not loaded.
     pub fn spawn(&mut self, kind: Kind, pos: [f64; 3], velocity: [f64; 3]) -> Option<usize> {
         let yaw = if matches!(kind, Kind::Missile(_)) { heading(velocity).0 } else { 0.0 };
         self.spawn_turned(kind, pos, velocity, yaw)
@@ -221,7 +220,7 @@ impl Server {
         self.world.touch(entity.cell);
     }
 
-    /// Zu viele lose Gegenstaende in einem Chunk: die aeltesten verschwinden.
+    /// Too many loose items in a chunk: the oldest disappear.
     fn enforce_item_limit(&mut self, cell: ChunkPos) {
         let limit = self.config.settings.game.max_entity_items_per_chunk.max(1);
         if self.tracker.entities(cell).len() < limit {
@@ -234,7 +233,7 @@ impl Server {
         }
     }
 
-    /// Alles, was ein neuer Beobachter ueber eine Entitaet wissen muss.
+    /// Everything a new viewer needs to know about an entity.
     pub fn appearance(&self, body: Body) -> Vec<Buf> {
         match body {
             Body::Entity(index) => {
@@ -289,7 +288,7 @@ impl Server {
         }
     }
 
-    /// Laesst einen Stapel mit kleinem Schwung aus einem Block fallen.
+    /// Drops a stack out of a block with a little momentum.
     pub fn drop_at(&mut self, pos: BlockPos, stack: ItemStack) {
         if stack.is_empty() {
             return;
@@ -304,7 +303,7 @@ impl Server {
         self.spawn(Kind::Item { stack, delay: 10 }, at, velocity);
     }
 
-    /// Ein Spieler wirft etwas in Blickrichtung.
+    /// A player throws something in the view direction.
     pub fn throw(&mut self, pid: Pid, stack: ItemStack) {
         if stack.is_empty() {
             return;
@@ -326,7 +325,7 @@ impl Server {
         for index in 0..self.entities.slots.len() {
             let Some(entity) = &mut self.entities.slots[index] else { continue };
             entity.age += 1;
-            // Liegende Gegenstaende brauchen fast nie Rechenzeit.
+            // Items lying around almost never need computing time.
             if entity.resting && !(entity.age + entity.id as u32).is_multiple_of(20) {
                 if let Kind::Item { delay, .. } = &mut entity.kind {
                     *delay = (*delay - 1).max(0);
@@ -350,7 +349,7 @@ impl Server {
             let (id, age, cell) = (entity.id as u32, entity.age, entity.cell);
             self.entities.slots[index] = Some(entity);
             if keep {
-                // Lebewesen teilen ihre Schritte selbst mit.
+                // Living creatures report their steps themselves.
                 if !alive && (age == 1 || (age + id) % 20 == 0) {
                     self.relay_entity(index);
                 }
@@ -361,7 +360,7 @@ impl Server {
         }
     }
 
-    /// Bewegt eine Entitaet mit Schwerkraft und Reibung.
+    /// Moves an entity with gravity and friction.
     fn drift(&self, entity: &mut Entity, gravity: f64) {
         entity.velocity[1] -= gravity;
         let wanted = entity.velocity;
@@ -417,7 +416,7 @@ impl Server {
         let still = (0..3).all(|i| (entity.pos[i] - before[i]).abs() < 1e-4);
         let settled = entity.ground && still && fluid == 0;
         if settled && !entity.resting {
-            // Den genauen Endpunkt mitteilen, bevor es still wird.
+            // Report the exact end point before it goes quiet.
             entity.velocity = [0.0; 3];
             self.announce_rest(entity);
         }
@@ -443,7 +442,7 @@ impl Server {
         self.tracker.emit(entity.cell, &packets::motion(entity.id, [0.0; 3]));
     }
 
-    /// Legt gleiche Gegenstaende zusammen. `false`, wenn dieser im anderen aufging.
+    /// Merges identical items. `false` if this one was absorbed by the other.
     fn merge_items(&mut self, index: usize, entity: &mut Entity) -> bool {
         let Kind::Item { stack, delay } = &mut entity.kind else { return true };
         let max = stack.max_stack();
@@ -514,7 +513,7 @@ impl Server {
         crate::world::around(pos).iter().any(|p| self.data.fluid[usize::from(self.world.block(*p))] == 1)
     }
 
-    /// Betonpulver wird im Wasser zu Beton.
+    /// Concrete powder turns into concrete in water.
     pub fn harden_powder(&self, state: u16) -> u16 {
         let name = self.data.block(state).short_name().replace("_powder", "");
         self.data.parse_state(&name).unwrap_or(state)
@@ -535,14 +534,14 @@ impl Server {
         false
     }
 
-    /// Ordnet eine Entitaet nach einer Bewegung ihrem neuen Chunk zu.
+    /// Assigns an entity to its new chunk after a movement.
     pub fn rehome(&mut self, index: usize, entity: &mut Entity) {
         let cell = ChunkPos::at(entity.pos[0], entity.pos[2]);
         if cell == entity.cell {
             return;
         }
         if !self.world.is_loaded(cell) {
-            // Am Rand der geladenen Welt bleiben, sonst ginge der Gegenstand verloren.
+            // Stay at the edge of the loaded world, otherwise the item would be lost.
             let old = entity.relay.position();
             entity.pos = [old[0], entity.pos[1], old[2]];
             entity.velocity = [0.0, entity.velocity[1], 0.0];
@@ -556,7 +555,7 @@ impl Server {
         entity.cell = cell;
     }
 
-    /// Gleicht Ort und Schwung mit den Clients ab. Dazwischen rechnen sie selbst.
+    /// Synchronizes position and momentum with the clients. In between they compute on their own.
     fn relay_entity(&mut self, index: usize) {
         let Some(entity) = self.entities.get_mut(index) else { return };
         if matches!(entity.kind, Kind::Missile(_)) && !entity.resting {
@@ -577,7 +576,7 @@ impl Server {
         }
     }
 
-    /// Sammelt, was in Reichweite dieses Spielers liegt.
+    /// Collects what is within reach of this player.
     pub fn pick_up(&mut self, pid: Pid) {
         let player = &self.players[pid];
         if !player.present() {
@@ -622,11 +621,10 @@ impl Server {
         }
     }
 
-    /// Setzt gespeicherte Entitaeten eines geladenen Chunks wieder ein.
+    /// Restores the saved entities of a loaded chunk.
     pub fn restore_entities(&mut self, pos: ChunkPos) {
         let extra = self.world.live(pos).and_then(|live| live.chunk.extra.clone());
-        let Some(list) = extra.as_ref().and_then(|e| e.list(crate::world::LOOSE)) else { return };
-        eprintln!("x"); info!("restore {pos:?} {}", list.len());
+        let Some(list) = extra.as_ref().and_then(|e| e.list(LOOSE)) else { return };
         for tag in list.iter().filter_map(Nbt::as_compound) {
             let vector = |key: &str| -> Option<[f64; 3]> {
                 let values: Vec<f64> = tag.list(key)?.iter().filter_map(Nbt::as_f64).collect();
@@ -649,11 +647,19 @@ impl Server {
                 Some("minecraft:tnt") => Kind::Tnt { fuse: tag.int("fuse").unwrap_or(80).max(1) as i32, owner: None },
                 Some(name) => {
                     let Some(species) = species::by_name(name) else { continue };
-                    Kind::Mob(Box::new(Mob::restore(species, tag, &mut self.rng)))
+                    let mut mob = Mob::restore(species, tag, &mut self.rng);
+                    // Residents of new structures have no appearance yet.
+                    if tag.get("Look").is_none() {
+                        mob.look = match tag.compound("VillagerData") {
+                            Some(own) => species::villager_look(self.data, own),
+                            None => self.natural_look(species, crate::mobs::block_at(at)),
+                        };
+                        mob.head = self.rng.f32() * 360.0;
+                    }
+                    Kind::Mob(Box::new(mob))
                 }
                 None => continue,
             };
-info!("spawn {at:?} {}", self.world.is_loaded(pos));
             if let Some(index) = self.spawn(kind, at, vector("Motion").unwrap_or_default())
                 && let Some(entity) = self.entities.get_mut(index)
             {
@@ -662,7 +668,7 @@ info!("spawn {at:?} {}", self.world.is_loaded(pos));
         }
     }
 
-    /// Raeumt Entitaeten entladener Chunks ab. Sie sind mit dem Chunk gespeichert.
+    /// Clears away entities of unloaded chunks. They are saved with the chunk.
     pub fn forget_entities(&mut self, pos: ChunkPos) {
         for index in self.tracker.entities(pos).to_vec() {
             self.remove_entity(index);

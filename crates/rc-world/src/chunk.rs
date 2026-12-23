@@ -1,9 +1,8 @@
-//! Chunks: Bloecke, Biome, Licht und Hoehenkarten einer 16x16-Saeule.
+//! Chunks: blocks, biomes, light and height maps of a 16x16 column.
 //!
-//! Sektionen und Lichtfelder sind einzeln referenzgezaehlt. Hintergrundaufgaben wie
-//! Speichern oder Kodieren bekommen eine billige Kopie des ganzen Chunks und lesen
-//! sie ohne Sperren, waehrend der Spieltakt weiterarbeitet. Kopiert wird dabei erst
-//! bei einer Aenderung und nur die betroffene Sektion.
+//! Sections and light arrays are reference-counted individually. Background jobs such as saving or
+//! encoding receive a cheap copy of the whole chunk and read it without locks while the game loop
+//! keeps working. Copying only happens on a change, and only for the affected section.
 
 use std::sync::Arc;
 
@@ -19,7 +18,7 @@ pub const MIN_Y: i32 = -64;
 pub const HEIGHT: i32 = 384;
 pub const MAX_Y: i32 = MIN_Y + HEIGHT;
 pub const SECTIONS: usize = (HEIGHT / 16) as usize;
-/// Licht wird auch je eine Sektion unter und ueber der Welt gefuehrt.
+/// Light is also kept for one section below and one above the world.
 pub const LIGHT_SECTIONS: usize = SECTIONS + 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -43,7 +42,7 @@ impl ChunkPos {
         Self { x: x.floor() as i32 >> 4, z: z.floor() as i32 >> 4 }
     }
 
-    /// Abstand in Chunks, Diagonalen zaehlen einfach.
+    /// Distance in chunks, diagonals count once.
     #[inline]
     pub fn distance(self, other: Self) -> i32 {
         (self.x - other.x).abs().max((self.z - other.z).abs())
@@ -55,7 +54,7 @@ impl ChunkPos {
     }
 }
 
-/// Feldindex innerhalb einer Sektion, x laeuft am schnellsten.
+/// Cell index within a section, x runs fastest.
 #[inline]
 pub const fn index(x: i32, y: i32, z: i32) -> usize {
     ((y & 15) << 8 | (z & 15) << 4 | x & 15) as usize
@@ -65,10 +64,10 @@ pub const fn index(x: i32, y: i32, z: i32) -> usize {
 pub struct Section {
     pub blocks: BlockStorage,
     pub biomes: BiomeStorage,
-    /// Felder, die nicht Luft sind
+    /// Cells that are not air
     pub non_air: u16,
     pub fluids: u16,
-    /// Felder, die auf Zufallsticks reagieren
+    /// Cells that react to random ticks
     pub ticking: u16,
 }
 
@@ -114,7 +113,7 @@ impl Section {
     }
 }
 
-/// Licht einer Sektion, vier Bit je Feld.
+/// Light of a section, four bits per cell.
 #[derive(Clone, Debug, Default)]
 pub enum LightSection {
     #[default]
@@ -124,7 +123,7 @@ pub enum LightSection {
 }
 
 impl LightSection {
-    /// Waehlt fuer einheitliche Felder die kompakte Darstellung.
+    /// Chooses the compact representation for uniform arrays.
     pub fn from_array(data: Box<[u8; 2048]>) -> Self {
         match data[0] {
             0 if data.iter().all(|b| *b == 0) => Self::Dark,
@@ -176,7 +175,7 @@ pub struct Light {
     pub block: [LightSection; LIGHT_SECTIONS],
 }
 
-/// Hoehen als Abstand zum Weltboden: 0 = Spalte leer, sonst oberster Treffer + 1.
+/// Heights as the distance to the world floor: 0 = column empty, otherwise topmost hit + 1.
 #[derive(Clone, Debug)]
 pub struct Heightmaps {
     pub surface: [u16; 256],
@@ -190,19 +189,19 @@ impl Default for Heightmaps {
     }
 }
 
-/// Zusatzdaten zu einzelnen Bloecken.
+/// Additional data for individual blocks.
 #[derive(Clone, Debug)]
 pub enum BlockEntity {
     Container(Vec<ItemStack>),
     Furnace(Box<Furnace>),
     Sign(Box<Sign>),
-    /// Unbekannter Inhalt, wird unveraendert gespeichert und mitgesendet.
+    /// Unknown content, is saved and sent along unchanged.
     Other(Compound),
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Furnace {
-    /// Eingabe, Brennstoff, Ergebnis
+    /// Input, fuel, result
     pub items: [ItemStack; 3],
     pub burn_left: i32,
     pub burn_total: i32,
@@ -232,7 +231,8 @@ impl Sign {
 }
 
 impl BlockEntity {
-    /// Daten fuer den Client. Behaelterinhalte gehen ihn erst beim Oeffnen etwas an.
+    /// Data for the client. The contents of containers are none of its business until they are
+    /// opened.
     pub fn client_nbt(&self) -> Compound {
         match self {
             Self::Container(_) | Self::Furnace(_) => Compound::new(),
@@ -257,7 +257,7 @@ impl BlockEntity {
         }
     }
 
-    /// `name` ist der Blockname ohne Namensraum.
+    /// `name` is the block name without a namespace.
     pub fn from_nbt(name: &str, tag: Compound) -> Self {
         let items = |size| items_from_nbt(tag.list("Items").unwrap_or_default(), size);
         if let Some(size) = container_size(name) {
@@ -283,12 +283,12 @@ impl BlockEntity {
         Self::Other(tag)
     }
 
-    /// Anfangsinhalt eines frisch gesetzten Blocks.
+    /// Initial content of a freshly placed block.
     pub fn fresh(name: &str) -> Self {
         Self::from_nbt(name, Compound::new())
     }
 
-    /// Alle enthaltenen Gegenstaende, etwa zum Fallenlassen beim Abbau.
+    /// All contained items, for example to drop them when mined.
     pub fn take_items(&mut self) -> Vec<ItemStack> {
         let items = match self {
             Self::Container(items) => std::mem::take(items),
@@ -299,7 +299,7 @@ impl BlockEntity {
     }
 }
 
-/// Platzzahl der einfachen Behaelter.
+/// Number of slots of the simple containers.
 pub fn container_size(name: &str) -> Option<usize> {
     match name {
         "chest" | "trapped_chest" | "barrel" | "ender_chest" => Some(27),
@@ -314,6 +314,11 @@ pub fn is_furnace(name: &str) -> bool {
     matches!(name, "furnace" | "blast_furnace" | "smoker")
 }
 
+/// Key in [`Chunk::extra`] for entities
+pub const LOOSE: &str = "rustcraft_entities";
+/// Key in [`Chunk::extra`] for areas in which a structure determines new creatures
+pub const ZONES: &str = "rustcraft_zones";
+
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub pos: ChunkPos,
@@ -321,9 +326,9 @@ pub struct Chunk {
     pub light: Light,
     pub lit: bool,
     pub heights: Box<Heightmaps>,
-    /// Schluessel: siehe [`Chunk::entity_key`]
+    /// Key: see [`Chunk::entity_key`]
     pub block_entities: FxHashMap<u32, BlockEntity>,
-    /// Angaben anderer Server, die beim Speichern erhalten bleiben sollen.
+    /// Information from other servers that should be preserved when saving.
     pub extra: Option<Arc<Compound>>,
 }
 
@@ -345,7 +350,7 @@ impl Chunk {
         Self::new(pos, std::array::from_fn(|_| section.clone()))
     }
 
-    /// Schluessel eines Blocks innerhalb des Chunks.
+    /// Key of a block within the chunk.
     #[inline]
     pub const fn entity_key(pos: BlockPos) -> u32 {
         ((pos.y - MIN_Y) as u32) << 8 | ((pos.z & 15) << 4 | pos.x & 15) as u32
@@ -359,7 +364,7 @@ impl Chunk {
         )
     }
 
-    /// Zustand an Weltkoordinaten, ausserhalb der Bauhoehe Luft.
+    /// State at world coordinates, air outside the build height.
     #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> u16 {
         let section = (y - MIN_Y) >> 4;
@@ -374,7 +379,7 @@ impl Chunk {
         self.sections[section as usize].biomes.get(((y >> 2 & 3) << 4 | (z >> 2 & 3) << 2 | x >> 2 & 3) as usize)
     }
 
-    /// Setzt einen Block und haelt Zaehler und Hoehenkarten aktuell. Licht nicht.
+    /// Sets a block and keeps counters and height maps current. Not the light.
     pub fn set(&mut self, data: &GameData, x: i32, y: i32, z: i32, state: u16) -> u16 {
         let Some(section) = self.sections.get_mut(((y - MIN_Y) >> 4) as usize) else { return 0 };
         if section.blocks.get(index(x, y, z)) == state {
@@ -416,7 +421,7 @@ impl Chunk {
         0
     }
 
-    /// Berechnet alle Hoehenkarten neu, etwa nach dem Laden.
+    /// Recalculates all height maps, for example after loading.
     pub fn rebuild_heights(&mut self, data: &GameData) {
         *self.heights = Heightmaps::default();
         let Some(top) = self.sections.iter().rposition(|s| s.non_air > 0) else { return };
@@ -450,7 +455,7 @@ impl Chunk {
         }
     }
 
-    /// Weltkoordinate y direkt ueber dem obersten bewegungsblockierenden Block.
+    /// World coordinate y directly above the topmost motion-blocking block.
     pub fn top_y(&self, x: i32, z: i32) -> i32 {
         i32::from(self.heights.motion[((z & 15) << 4 | x & 15) as usize]) + MIN_Y
     }
@@ -470,7 +475,7 @@ impl Chunk {
         self.light.block.get((((y - MIN_Y) >> 4) + 1) as usize).map_or(0, |s| s.get(index(x, y, z)))
     }
 
-    /// Ungefaehrer Speicherbedarf in Bytes.
+    /// Approximate memory use in bytes.
     pub fn memory(&self) -> usize {
         let blocks: usize = self.sections.iter().map(|s| s.blocks.heap_size() + size_of::<Section>()).sum();
         let light = self.light.sky.iter().chain(&self.light.block);
@@ -504,8 +509,8 @@ fn is_motion_no_leaves(data: &GameData, state: u16) -> bool {
     data.has(state, state_flags::MOTION_BLOCKING_NO_LEAVES)
 }
 
-/// Verbirgt wertvolle Bloecke, die ringsum eingeschlossen sind. Der Client bekommt
-/// statt ihrer gewoehnlichen Stein und kann sie mit manipulierten Texturen nicht finden.
+/// Hides valuable blocks that are enclosed on all sides. The client receives ordinary stone instead
+/// and cannot find them with manipulated textures.
 #[derive(Clone, Debug)]
 pub struct AntiXray {
     hidden: Vec<bool>,
@@ -529,10 +534,10 @@ impl AntiXray {
     }
 }
 
-/// Die vier Nachbarn in der Reihenfolge -x, +x, -z, +z.
+/// The four neighbors in the order -x, +x, -z, +z.
 pub type Neighbors<'a> = [Option<&'a Chunk>; 4];
 
-/// Schreibt das vollstaendige Chunk-Paket samt Licht.
+/// Writes the complete chunk packet including light.
 pub fn encode_chunk(
     data: &GameData,
     chunk: &Chunk,
@@ -545,7 +550,7 @@ pub fn encode_chunk(
     out.put_i32(chunk.pos.x);
     out.put_i32(chunk.pos.z);
 
-    // Kennungen: 1 = Oberflaeche, 4 = bewegungsblockierend, 5 = dasselbe ohne Laub
+    // IDs: 1 = surface, 4 = motion blocking, 5 = the same without leaves
     out.varint(3);
     for (kind, map) in [(1, &chunk.heights.surface), (4, &chunk.heights.motion), (5, &chunk.heights.motion_no_leaves)] {
         out.varint(kind);
@@ -588,8 +593,8 @@ pub fn encode_chunk(
     encode_light(chunk, out);
 }
 
-/// Lichtdaten in der Form, die Chunk- und Lichtpaket gemeinsam haben. Sektionen
-/// weit ueber dem Gelaende entfallen, dort nimmt der Client volles Himmelslicht an.
+/// Light data in the form shared by the chunk and light packets. Sections far above the terrain are
+/// omitted, the client assumes full sky light there.
 pub fn encode_light(chunk: &Chunk, out: &mut Vec<u8>) {
     let top = chunk.sections.iter().rposition(|s| s.non_air > 0).map_or(0, |i| i + 2);
     let mut masks = [0u64; 4];
@@ -626,7 +631,7 @@ fn obfuscate(
     let base_y = MIN_Y + section as i32 * 16;
     let opaque = |state: u16| data.has(state, state_flags::FULL_OPAQUE);
     let beside = |neighbor: usize, x: i32, y: i32, z: i32| {
-        // Unbekannter Nachbar: lieber verbergen.
+        // Unknown neighbor: better to hide.
         neighbors[neighbor].is_none_or(|c| opaque(c.get(x, y, z)))
     };
     let replacement = if base_y < 0 { xray.deepslate } else { xray.stone };

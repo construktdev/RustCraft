@@ -1,6 +1,6 @@
-//! Startet den fertigen Server und spricht als Client mit ihm.
+//! Starts the finished server and talks to it as a client.
 //!
-//! Ohne Spieldaten (`rustcraft setup`) werden diese Tests uebersprungen.
+//! Without game data (`rustcraft setup`) these tests are skipped.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -20,10 +20,10 @@ type Outcome = Result<(), String>;
 fn data() -> Option<(&'static GameData, PathBuf)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
     if !path.exists() {
-        eprintln!("uebersprungen: {} fehlt", path.display());
+        eprintln!("skipped: {} is missing", path.display());
         return None;
     }
-    Some((rc_data::init(&path).expect("Spieldaten lesbar"), path))
+    Some((rc_data::init(&path).expect("Game data readable"), path))
 }
 
 struct Running {
@@ -38,11 +38,11 @@ struct Running {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("freier Anschluss").port()
+    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("free port").port()
 }
 
 impl Running {
-    /// Neuer Server in einem leeren Ordner.
+    /// New server in an empty folder.
     fn start(path: &Path, name: &str, properties: &str, settings: &str) -> Self {
         Self::start_program(Path::new(env!("CARGO_BIN_EXE_rustcraft")), path, name, properties, settings)
     }
@@ -50,15 +50,15 @@ impl Running {
     fn start_program(program: &Path, path: &Path, name: &str, properties: &str, settings: &str) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("plugins")).expect("Ordner");
+        std::fs::create_dir_all(dir.join("plugins")).expect("folder");
         let (port, rcon) = (free_port(), free_port());
         let base = format!(
             "server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nlevel-type=flat\nview-distance=4\n\
-             spawn-protection=0\nenable-rcon=true\nrcon.port={rcon}\nrcon.password=geheim\n{properties}\n"
+             spawn-protection=0\nenable-rcon=true\nrcon.port={rcon}\nrcon.password=secret\n{properties}\n"
         );
-        std::fs::write(dir.join("server.properties"), base).expect("schreiben");
+        std::fs::write(dir.join("server.properties"), base).expect("write");
         let network = "[network]\nconnection-throttle-ms = 0\n";
-        std::fs::write(dir.join("rustcraft.toml"), format!("{network}{settings}\n")).expect("schreiben");
+        std::fs::write(dir.join("rustcraft.toml"), format!("{network}{settings}\n")).expect("write");
         Self::launch(program.to_owned(), path.to_owned(), dir, format!("127.0.0.1:{port}"), format!("127.0.0.1:{rcon}"))
     }
 
@@ -72,41 +72,41 @@ impl Running {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("Server startet");
+            .expect("Server starts");
         let log = Arc::new(Mutex::new(String::new()));
-        let (sink, output) = (log.clone(), child.stdout.take().expect("Ausgabe"));
+        let (sink, output) = (log.clone(), child.stdout.take().expect("output"));
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
-                let mut log = sink.lock().expect("Protokoll");
+                let mut log = sink.lock().expect("log");
                 log.push_str(&line);
                 log.push('\n');
             }
         });
-        let input = child.stdin.take().expect("Eingabe");
+        let input = child.stdin.take().expect("input");
         let server = Self { child, input, log, program, dir, path, addr, rcon };
-        server.wait_for("Bereit auf");
+        server.wait_for("Ready on");
         server
     }
 
     fn wait_for(&self, text: &str) {
         let end = Instant::now() + Duration::from_secs(30);
-        while !self.log.lock().expect("Protokoll").contains(text) {
-            assert!(Instant::now() < end, "`{text}` fehlt im Protokoll:\n{}", self.log.lock().expect("Protokoll"));
+        while !self.log.lock().expect("log").contains(text) {
+            assert!(Instant::now() < end, "`{text}` is missing from the log:\n{}", self.log.lock().expect("log"));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
     fn say(&mut self, line: &str) {
-        writeln!(self.input, "{line}").expect("Konsole");
+        writeln!(self.input, "{line}").expect("Console");
     }
 
     fn stop(&mut self) {
         self.say("stop");
-        let status = self.child.wait().expect("Ende");
+        let status = self.child.wait().expect("end");
         assert!(status.success(), "{status}");
     }
 
-    /// Beendet den Server und startet ihn mit demselben Ordner neu.
+    /// Stops the server and restarts it with the same folder.
     fn restart(mut self) -> Self {
         self.stop();
         let (program, path, dir) = (self.program.clone(), self.path.clone(), self.dir.clone());
@@ -115,7 +115,7 @@ impl Running {
 
     async fn join(&self, data: &'static GameData, name: &str) -> Result<Client, String> {
         let mut client = Client::join(data, &self.addr, name, 4).await?;
-        client.until("Einstieg", |c, _| c.pos.is_some()).await?;
+        client.until("spawn", |c, _| c.pos.is_some()).await?;
         Ok(client)
     }
 }
@@ -125,7 +125,7 @@ impl Drop for Running {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if std::thread::panicking() {
-            eprintln!("--- Protokoll\n{}", self.log.lock().map(|l| l.clone()).unwrap_or_default());
+            eprintln!("--- Log\n{}", self.log.lock().map(|l| l.clone()).unwrap_or_default());
         }
     }
 }
@@ -135,12 +135,12 @@ async fn hears(client: &mut Client, text: &str) -> Outcome {
     client.until(text, |c, id| id == chat && c.text().is_some_and(|t| t.contains(text))).await
 }
 
-/// Wartet auf eine Blockaenderung an genau dieser Stelle.
+/// Waits for a block change at exactly this position.
 async fn sees(client: &mut Client, pos: BlockPos, block: &str) -> Outcome {
     let data = client.data;
     let mut wanted = Vec::new();
     wanted.position(pos);
-    wanted.varint(i32::from(data.parse_state(block).ok_or("unbekannter Block")?));
+    wanted.varint(i32::from(data.parse_state(block).ok_or("unknown block")?));
     client.until(block, |c, id| id == data.packets.play_out.block_update && c.body() == wanted).await
 }
 
@@ -153,10 +153,10 @@ fn check(outcome: Outcome) {
 #[tokio::test(flavor = "multi_thread")]
 async fn players_meet_talk_and_build() {
     let Some((data, path)) = data() else { return };
-    let mut server = Running::start(&path, "treffen", "gamemode=creative\nmotd=&aPruefstand", "");
+    let mut server = Running::start(&path, "meeting", "gamemode=creative\nmotd=&aTest bench", "");
     let run = async {
         let status = Client::status(data, &server.addr).await?;
-        assert!(status.contains("\"protocol\":777") && status.contains("Pruefstand"), "{status}");
+        assert!(status.contains("\"protocol\":777") && status.contains("Test bench"), "{status}");
 
         let mut anna = server.join(data, "Anna").await?;
         let mut chunks = 0;
@@ -167,15 +167,15 @@ async fn players_meet_talk_and_build() {
         })
         .await?;
         let mut ben = server.join(data, "Ben").await?;
-        hears(&mut anna, "Ben ist dem Spiel beigetreten").await?;
-        ben.say("Hallo &cAnna").await?;
-        hears(&mut anna, "<Ben> Hallo &cAnna").await?;
+        hears(&mut anna, "Ben joined the game").await?;
+        ben.say("Hello &cAnna").await?;
+        hears(&mut anna, "<Ben> Hello &cAnna").await?;
 
-        // Bauen: Ben setzt, Anna sieht es und umgekehrt.
+        // Building: Ben places, Anna sees it and vice versa.
         let [x, y, z] = ben.pos.unwrap_or_default().map(|v| v.floor() as i32);
         let ground = BlockPos::new(x + 2, y - 1, z);
         let above = BlockPos::new(x + 2, y, z);
-        ben.creative_slot(36, data.item_id("minecraft:stone").ok_or("Stein fehlt")?, 1)?;
+        ben.creative_slot(36, data.item_id("minecraft:stone").ok_or("Stone is missing")?, 1)?;
         ben.use_on(ground)?;
         ben.flush().await?;
         sees(&mut anna, above, "stone").await?;
@@ -183,23 +183,23 @@ async fn players_meet_talk_and_build() {
         anna.flush().await?;
         sees(&mut ben, above, "air").await?;
 
-        // Ohne Rechte gibt es keine Befehle.
+        // Without rights there are no commands.
         ben.command("gamemode survival").await?;
-        hears(&mut ben, "Berechtigung").await?;
+        hears(&mut ben, "permission").await?;
         Ok(())
     };
     check(run.await);
     server.say("op Ben");
-    server.wait_for("Ben ist nun Operator");
+    server.wait_for("Ben is now an operator");
     server.stop();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn worlds_and_players_survive_a_restart() {
     let Some((data, path)) = data() else { return };
-    let mut server = Running::start(&path, "neustart", "gamemode=creative", "");
+    let mut server = Running::start(&path, "restart", "gamemode=creative", "");
     server.say("op Anna");
-    server.wait_for("Anna ist nun Operator");
+    server.wait_for("Anna is now an operator");
     let gold = BlockPos::new(3, -60, 3);
     let place = [33.5, -60.0, -17.5];
     let run = async {
@@ -207,10 +207,10 @@ async fn worlds_and_players_survive_a_restart() {
         anna.command("setblock 3 -60 3 gold_block").await?;
         sees(&mut anna, gold, "gold_block").await?;
         anna.command("tp 33.5 -60 -17.5").await?;
-        anna.until("neuer Ort", |c, _| c.pos == Some(place)).await?;
+        anna.until("new place", |c, _| c.pos == Some(place)).await?;
         anna.command("give Anna diamond 5").await?;
         hears(&mut anna, "5x diamond").await?;
-        // In dieser Rinne braucht Lava 30 Ticks bis ins naechste Feld. Vorher endet der Server.
+        // In this channel lava needs 30 ticks to reach the next cell. The server stops before that.
         anna.command("setblock 37 -61 -17 air").await?;
         sees(&mut anna, BlockPos::new(37, -61, -17), "air").await?;
         anna.command("setblock 36 -61 -17 lava").await?;
@@ -218,17 +218,17 @@ async fn worlds_and_players_survive_a_restart() {
     };
     check(run.await);
 
-    // Ort, Rechte, Inventar und Welt stammen nun von der Festplatte.
+    // Position, rights, inventory and world now come from the disk.
     let server = server.restart();
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
         assert_eq!(anna.pos, Some(place));
-        // Die Lava fliesst weiter, ohne dass sie jemand anstoesst.
+        // The lava keeps flowing without anyone triggering it.
         sees(&mut anna, BlockPos::new(37, -61, -17), "lava[level=2]").await?;
         anna.command("setblock 3 -60 3 gold_block").await?;
-        hears(&mut anna, "Dort steht dieser Block bereits").await?;
+        hears(&mut anna, "That block is already there").await?;
         anna.command("clear Anna diamond").await?;
-        hears(&mut anna, "5 Gegenstaende entfernt").await
+        hears(&mut anna, "Removed 5 items").await
     };
     check(run.await);
 }
@@ -236,8 +236,10 @@ async fn worlds_and_players_survive_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tools_and_compost_change_blocks() {
     let Some((data, path)) = data() else { return };
-    let server = Running::start(&path, "werkzeuge", "gamemode=creative", "");
-    let mut rcon = Rcon::connect(&server.rcon, "geheim").expect("RCON");
+    let server = Running::start(&path, "tools", "gamemode=creative", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    // Grass turning to dirt in the same tick would bundle both changes into another packet.
+    rcon.run("gamerule random_tick_speed 0").expect("answer");
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
         let [x, y, z] = anna.pos.unwrap_or_default().map(|v| v.floor() as i32);
@@ -265,7 +267,7 @@ async fn tools_and_compost_change_blocks() {
             ("iron_hoe", plain(&["coarse_dirt", "dirt", "farmland"])),
             ("iron_hoe", plain(&["rooted_dirt", "dirt"])),
             ("iron_shovel", plain(&["grass_block", "dirt_path"])),
-            // Kuchen fuellt immer eine Stufe. Oben reift der Inhalt, danach gibt es Knochenmehl.
+            // Cake always fills one level. At the top the content matures, then there is bone meal.
             ("cake", compost.to_vec()),
         ] {
             anna.creative_slot(36, data.item_id(tool).ok_or(tool)?, 1)?;
@@ -284,27 +286,27 @@ async fn tools_and_compost_change_blocks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn boss_bar_shows_memory_and_tick_rate() {
-    /// Art der naechsten Aenderung an der Leiste und ihr Inhalt
+    /// Kind of the next change to the bar and its content
     async fn next(client: &mut Client, data: &GameData, action: u8) -> Result<Vec<u8>, String> {
         let wanted = |c: &Client, id: i32| id == data.packets.play_out.boss_event && c.body()[16] == action;
-        client.until("Leiste", wanted).await?;
+        client.until("bar", wanted).await?;
         Ok(client.body()[17..].to_vec())
     }
     let Some((data, path)) = data() else { return };
-    let server = Running::start(&path, "leiste", "", "[chat]\nboss-bar = \"RAM {ram} MB, TPS {tps}\"");
+    let server = Running::start(&path, "bar", "", "[chat]\nboss-bar = \"RAM {ram} MB, TPS {tps}\"");
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
         let shown = String::from_utf8_lossy(&next(&mut anna, data, 0).await?).into_owned();
         let memory = shown.split("RAM ").nth(1).and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok());
         assert!(memory.is_some_and(|mb| (5..4000).contains(&mb)) && shown.contains(" MB, TPS "), "{shown}");
         let fill = next(&mut anna, data, 2).await?;
-        let fill = f32::from_be_bytes(fill[..4].try_into().expect("Fuellung"));
+        let fill = f32::from_be_bytes(fill[..4].try_into().expect("fill"));
         assert!(fill > 0.0 && fill <= 1.0, "{fill}");
         assert!(String::from_utf8_lossy(&next(&mut anna, data, 3).await?).contains("TPS"));
 
         let settings = "[network]\nconnection-throttle-ms = 0\n[chat]\nboss-bar = \"\"\n";
         std::fs::write(server.dir.join("rustcraft.toml"), settings).map_err(|e| e.to_string())?;
-        Rcon::connect(&server.rcon, "geheim").and_then(|mut r| r.run("reload")).map_err(|e| e.to_string())?;
+        Rcon::connect(&server.rcon, "secret").and_then(|mut r| r.run("reload")).map_err(|e| e.to_string())?;
         next(&mut anna, data, 1).await.map(drop)
     };
     run.await.unwrap_or_else(|e: String| panic!("{e}"));
@@ -315,54 +317,54 @@ async fn example_scripts_work() {
     let Some((data, path)) = data() else { return };
     let server = Running::start(&path, "skripte", "gamemode=creative", "");
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
-    for entry in std::fs::read_dir(examples).expect("Beispiele").flatten() {
-        std::fs::copy(entry.path(), server.dir.join("plugins").join(entry.file_name())).expect("kopieren");
+    for entry in std::fs::read_dir(examples).expect("examples").flatten() {
+        std::fs::copy(entry.path(), server.dir.join("plugins").join(entry.file_name())).expect("copy");
     }
-    let mut rcon = Rcon::connect(&server.rcon, "geheim").expect("RCON");
-    rcon.run("reload").expect("neu laden");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    rcon.run("reload").expect("reload");
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
-        hears(&mut anna, "zum ersten Mal hier").await?;
-        anna.command("besuche").await?;
-        hears(&mut anna, "Du warst schon 1-mal hier").await?;
+        hears(&mut anna, "here for the first time").await?;
+        anna.command("visits").await?;
+        hears(&mut anna, "Your visits so far: 1").await?;
 
         anna.command("home").await?;
-        hears(&mut anna, "Setze zuerst").await?;
+        hears(&mut anna, "First set").await?;
         let home = anna.pos;
         anna.command("sethome").await?;
-        hears(&mut anna, "Zuhause gespeichert").await?;
+        hears(&mut anna, "Home saved").await?;
         rcon.run("tp Anna 60 -60 60").map_err(|e| e.to_string())?;
-        anna.until("weit weg", |c, _| c.pos == Some([60.5, -60.0, 60.5])).await?;
+        anna.until("far away", |c, _| c.pos == Some([60.5, -60.0, 60.5])).await?;
         anna.command("home").await?;
-        anna.until("daheim", |c, _| c.pos == home).await?;
+        anna.until("at home", |c, _| c.pos == home).await?;
 
-        // Das Schutzgebiet haelt Abbauende auf, bis sie Operator sind.
+        // The protected area stops miners until they are operators.
         let [x, y, z] = home.unwrap_or_default().map(|v| v.floor() as i32);
         let ground = BlockPos::new(x + 1, y - 1, z + 1);
         anna.dig(ground)?;
         anna.flush().await?;
-        hears(&mut anna, "Dieses Gebiet ist geschuetzt").await?;
+        hears(&mut anna, "This area is protected").await?;
         rcon.run("op Anna").map_err(|e| e.to_string())?;
         anna.dig(ground)?;
         anna.flush().await?;
         sees(&mut anna, ground, "air").await
     };
     check(run.await);
-    assert!(rcon.run("plugins").expect("Antwort").contains("schutzgebiet"));
+    assert!(rcon.run("plugins").expect("answer").contains("protected_area"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_plugins_hook_into_the_game() {
     let Some((data, path)) = data() else { return };
-    // `cargo test` baut die Beispiele neben das Programm.
+    // `cargo test` builds the examples next to the program.
     let programs = Path::new(env!("CARGO_BIN_EXE_rustcraft")).with_file_name("examples");
     let program = programs.join(format!("native_plugin{}", std::env::consts::EXE_SUFFIX));
     if !program.exists() {
-        eprintln!("Uebersprungen: {} fehlt", program.display());
+        eprintln!("Skipped: {} is missing", program.display());
         return;
     }
-    let server = Running::start_program(&program, &path, "erweiterung", "gamemode=creative", "");
-    let mut rcon = Rcon::connect(&server.rcon, "geheim").expect("RCON");
+    let server = Running::start_program(&program, &path, "extension", "gamemode=creative", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
         let home = anna.pos.unwrap_or_default();
@@ -371,16 +373,16 @@ async fn native_plugins_hook_into_the_game() {
         anna.dig(ground)?;
         anna.flush().await?;
         sees(&mut anna, ground, "air").await?;
-        anna.command("rangliste").await?;
+        anna.command("leaderboard").await?;
         hears(&mut anna, "1. Anna: 1").await?;
 
-        // Ein Schleimblock unter den Fuessen wird zum Sprungfeld.
+        // A slime block under the feet becomes a jump pad.
         rcon.run(&format!("setblock {x} {} {z} slime_block", y - 1)).map_err(|e| e.to_string())?;
         sees(&mut anna, BlockPos::new(x, y - 1, z), "slime_block").await?;
         anna.walk_to(home, 0.0, true)?;
         anna.flush().await?;
         let motion = data.packets.play_out.set_entity_motion;
-        anna.until("Absprung", |_, id| id == motion).await
+        anna.until("jump", |_, id| id == motion).await
     };
     check(run.await);
 }
@@ -388,21 +390,21 @@ async fn native_plugins_hook_into_the_game() {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_real_proxy_may_forward_players() {
     let Some((data, path)) = data() else { return };
-    let settings = "[proxy]\nvelocity = true\nvelocity-secret = \"streng geheim\"";
+    let settings = "[proxy]\nvelocity = true\nvelocity-secret = \"top secret\"";
     let server = Running::start(&path, "proxy", "", settings);
     let run = async {
         let refused = |result: Result<Client, String>| match result {
-            Ok(_) => Err("trotzdem eingelassen".to_owned()),
-            Err(e) if e.contains("nur ueber den Proxy") => Ok(()),
-            Err(e) => Err(format!("andere Ablehnung: {e}")),
+            Ok(_) => Err("let in anyway".to_owned()),
+            Err(e) if e.contains("only be reached through the proxy") => Ok(()),
+            Err(e) => Err(format!("different rejection: {e}")),
         };
         refused(Client::join(data, &server.addr, "Anna", 4).await)?;
-        refused(Client::join_as_proxy(data, &server.addr, "Anna", "203.0.113.7", "geraten!").await)?;
-        let mut anna = Client::join_as_proxy(data, &server.addr, "Anna", "203.0.113.7", "streng geheim").await?;
-        anna.until("Einstieg", |c, _| c.pos.is_some()).await
+        refused(Client::join_as_proxy(data, &server.addr, "Anna", "203.0.113.7", "guessed!").await)?;
+        let mut anna = Client::join_as_proxy(data, &server.addr, "Anna", "203.0.113.7", "top secret").await?;
+        anna.until("spawn", |c, _| c.pos.is_some()).await
     };
     check(run.await);
-    // Name, Kennung und Adresse stammen vom Proxy.
+    // Name, ID and address come from the proxy.
     server.wait_for("Anna[203.0.113.7:");
 }
 
@@ -410,37 +412,37 @@ async fn only_the_real_proxy_may_forward_players() {
 async fn remote_console_answers_and_locks_out() {
     let Some((data, path)) = data() else { return };
     let server = Running::start(&path, "rcon", "", "");
-    let mut rcon = Rcon::connect(&server.rcon, "geheim").expect("RCON");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
     let run = async {
         let _anna = server.join(data, "Anna").await?;
         let list = rcon.run("list").map_err(|e| e.to_string())?;
         assert!(list.contains("Anna"), "{list}");
-        // Lange Antworten kommen in mehreren Teilen an.
+        // Long answers arrive in several parts.
         let help = rcon.run("help").map_err(|e| e.to_string())?;
         assert!(help.contains("gamemode") && help.contains("whitelist"), "{help}");
-        assert!(rcon.run("quatsch").map_err(|e| e.to_string())?.contains("quatsch"));
+        assert!(rcon.run("gibberish").map_err(|e| e.to_string())?.contains("gibberish"));
         Ok(())
     };
     check(run.await);
-    assert!(Rcon::connect(&server.rcon, "falsch").is_err());
+    assert!(Rcon::connect(&server.rcon, "wrong").is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn players_come_in_over_ipv4_and_ipv6() {
     let Some((data, path)) = data() else { return };
     if TcpListener::bind("[::1]:0").is_err() {
-        eprintln!("uebersprungen: Dieser Rechner hat kein IPv6");
+        eprintln!("skipped: this machine has no IPv6");
         return;
     }
-    let server = Running::start(&path, "adressen", "server-ip=127.0.0.1, ::1", "");
+    let server = Running::start(&path, "addresses", "server-ip=127.0.0.1, ::1", "");
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
         let other = server.addr.replace("127.0.0.1", "[::1]");
         let mut ben = Client::join(data, &other, "Ben", 4).await?;
-        hears(&mut anna, "Ben ist dem Spiel beigetreten").await?;
-        ben.until("Einstieg", |c, _| c.pos.is_some()).await?;
-        ben.send(PlayIn::ChatCommand, |out| out.string("me winkt")).await?;
-        hears(&mut anna, "Ben winkt").await
+        hears(&mut anna, "Ben joined the game").await?;
+        ben.until("spawn", |c, _| c.pos.is_some()).await?;
+        ben.send(PlayIn::ChatCommand, |out| out.string("me waves")).await?;
+        hears(&mut anna, "Ben waves").await
     };
     check(run.await);
 }
@@ -448,34 +450,34 @@ async fn players_come_in_over_ipv4_and_ipv6() {
 #[tokio::test(flavor = "multi_thread")]
 async fn abuse_is_cut_off() {
     let Some((data, path)) = data() else { return };
-    let server = Running::start(&path, "missbrauch", "", "max-packets-per-second = 200\nmax-connections-per-ip = 2");
+    let server = Running::start(&path, "abuse", "", "max-packets-per-second = 200\nmax-connections-per-ip = 2");
     let run = async {
-        // Eine Paketflut trennt der Server, andere Spieler merken nichts davon.
+        // The server disconnects a packet flood, other players notice nothing of it.
         let mut anna = server.join(data, "Anna").await?;
-        let mut flood = server.join(data, "Flut").await?;
+        let mut flood = server.join(data, "Flood").await?;
         for _ in 0..5000 {
             flood.queue(PlayIn::Punch, |_| {})?;
         }
         let _ = flood.flush().await;
-        let ended = flood.until("nie", |_, _| false).await;
-        assert!(ended.is_err_and(|e| !e.contains("vergeblich")), "Flut wurde nicht getrennt");
-        hears(&mut anna, "Flut hat das Spiel verlassen").await?;
+        let ended = flood.until("never", |_, _| false).await;
+        assert!(ended.is_err_and(|e| !e.contains("in vain")), "Flood was not disconnected");
+        hears(&mut anna, "Flood left the game").await?;
 
-        // Unlesbare Pakete ebenfalls.
-        let mut junk = server.join(data, "Unfug").await?;
+        // Unreadable packets as well.
+        let mut junk = server.join(data, "Nonsense").await?;
         junk.send(PlayIn::UseItemOn, |out| out.extend_from_slice(&[9; 3])).await?;
-        assert!(junk.until("nie", |_, _| false).await.is_err_and(|e| !e.contains("vergeblich")));
-        hears(&mut anna, "Unfug hat das Spiel verlassen").await?;
+        assert!(junk.until("never", |_, _| false).await.is_err_and(|e| !e.contains("in vain")));
+        hears(&mut anna, "Nonsense left the game").await?;
 
-        // Doppelte Namen: die neue Verbindung ersetzt die alte.
+        // Duplicate names: the new connection replaces the old one.
         let _again = server.join(data, "Anna").await?;
-        assert!(anna.until("nie", |_, _| false).await.is_err_and(|e| !e.contains("vergeblich")));
+        assert!(anna.until("never", |_, _| false).await.is_err_and(|e| !e.contains("in vain")));
         Ok(())
     };
     check(run.await);
 }
 
-/// Kennung und Ort einer Entitaet dieser Art, falls das letzte Paket sie vorstellt.
+/// ID and position of an entity of this kind, if the last packet introduces it.
 fn appeared(client: &Client, id: i32, kind: &str) -> Option<(i32, [f64; 3])> {
     if id != client.data.packets.play_out.add_entity {
         return None;
@@ -498,14 +500,14 @@ async fn meets(client: &mut Client, kind: &str) -> Result<(i32, [f64; 3]), Strin
             found.is_some()
         })
         .await?;
-    found.ok_or_else(|| "verloren".to_owned())
+    found.ok_or_else(|| "lost".to_owned())
 }
 
-/// Wartet auf ein Ereignis dieser Entitaet, etwa 3 fuer ihren Tod.
+/// Waits for an event of this entity, such as 3 for its death.
 async fn event(client: &mut Client, entity: i32, wanted: u8) -> Outcome {
     let kind = client.data.packets.play_out.entity_event;
     client
-        .until(&format!("Ereignis {wanted}"), |c, id| {
+        .until(&format!("Event {wanted}"), |c, id| {
             let mut r = Reader::new(c.body());
             id == kind && r.i32().is_ok_and(|e| e == entity) && r.u8().is_ok_and(|e| e == wanted)
         })
@@ -526,8 +528,8 @@ async fn zombies_hunt_players_and_leave_experience() {
         let [x, y, z] = anna.pos.unwrap_or_default();
         server.say(&format!("summon zombie {:.1} {y} {z:.1}", x + 6.0));
         let (zombie, _) = meets(&mut anna, "zombie").await?;
-        // Er kommt von allein und schlaegt zu.
-        anna.until("Schaden durch den Zombie", |c, id| {
+        // It comes on its own and strikes.
+        anna.until("Damage by the zombie", |c, id| {
             let mut r = Reader::new(c.body());
             id == ids.damage_event
                 && r.varint().is_ok_and(|e| e == c.entity)
@@ -541,8 +543,8 @@ async fn zombies_hunt_players_and_leave_experience() {
             anna.send(PlayIn::Attack, |out| out.varint(zombie)).await?;
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
-        // Die Erfahrung kommt kurz vor dem Umfallen an.
-        anna.until("Erfahrung", |_, id| id == ids.set_experience).await?;
+        // The experience arrives shortly before it falls over.
+        anna.until("experience", |_, id| id == ids.set_experience).await?;
         event(&mut anna, zombie, 3).await?;
         Ok(())
     };
@@ -553,7 +555,7 @@ async fn zombies_hunt_players_and_leave_experience() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cows_breed_and_survive_a_restart() {
     let Some((data, path)) = data() else { return };
-    let mut server = Running::start(&path, "kuehe", QUIET, "");
+    let mut server = Running::start(&path, "cows", QUIET, "");
     server.say("gamerule spawn_mobs false");
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
@@ -579,10 +581,8 @@ async fn cows_breed_and_survive_a_restart() {
     };
     check(run.await);
     let mut server = server.restart();
-    server.say("gamerule");
     let run = async {
         let mut anna = server.join(data, "Anna").await?;
-        server.say("kill cow");
         for _ in 0..3 {
             meets(&mut anna, "cow").await?;
         }
@@ -595,7 +595,7 @@ async fn cows_breed_and_survive_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn creepers_explode_and_monsters_come_at_night() {
     let Some((data, path)) = data() else { return };
-    let mut server = Running::start(&path, "nacht", QUIET, "");
+    let mut server = Running::start(&path, "night", QUIET, "");
     server.say("gamerule spawn_mobs false");
     server.say("time set midnight");
     let run = async {
@@ -607,7 +607,7 @@ async fn creepers_explode_and_monsters_come_at_night() {
         let blast = data.packets.play_out.explode;
         anna.until("Explosion", |_, id| id == blast).await?;
         server.say("gamerule spawn_mobs true");
-        // In der Nacht erscheint bald etwas, aber nie in unmittelbarer Naehe.
+        // At night something soon appears, but never in the immediate vicinity.
         let mut far = None;
         let hostile = ["zombie", "skeleton", "creeper", "spider", "enderman", "witch", "slime", "zombie_villager"];
         anna.until("Monster", |c, id| {
@@ -617,7 +617,7 @@ async fn creepers_explode_and_monsters_come_at_night() {
         .await?;
         let pos = far.map(|(_, pos)| pos).unwrap_or_default();
         let away = ((pos[0] - x).powi(2) + (pos[2] - z).powi(2)).sqrt();
-        assert!(away > 20.0, "zu nah: {away}");
+        assert!(away > 20.0, "too close: {away}");
         Ok(())
     };
     check(run.await);

@@ -1,7 +1,7 @@
-//! Weltkern von RustCraft: Chunks, Licht, Gelaende und Speicherung.
+//! World core of RustCraft: chunks, light, terrain and storage.
 //!
-//! Dieses Crate kennt weder Spieler noch Netzwerkverbindungen. Alles hier laesst sich
-//! auf Hintergrundfaeden ausfuehren und einzeln testen.
+//! This crate knows neither players nor network connections. Everything here can be executed on
+//! background threads and tested individually.
 
 pub mod chunk;
 pub mod generator;

@@ -1,4 +1,4 @@
-//! Zustand der Welt als Ganzes: Zeit, Wetter, Einstiegspunkt und Spielregeln.
+//! State of the world as a whole: time, weather, spawn point and game rules.
 
 use rc_data::{GameData, Rng, short};
 use rc_protocol::{BlockPos, Compound, Nbt};
@@ -28,9 +28,9 @@ macro_rules! rules {
             pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
                 match name {
                     $(stringify!($name) => {
-                        self.$name = value.parse().map_err(|_| format!("`{value}` ist kein gueltiger Wert fuer {name}"))?;
+                        self.$name = value.parse().map_err(|_| format!("`{value}` is not a valid value for {name}"))?;
                     })*
-                    _ => return Err(format!("Unbekannte Spielregel `{name}`")),
+                    _ => return Err(format!("Unknown game rule `{name}`")),
                 }
                 Ok(())
             }
@@ -50,19 +50,19 @@ rules! {
     pvp: bool = true,
     tnt_explodes: bool = true,
     show_death_messages: bool = true,
-    /// Anteil schlafender Spieler, ab dem die Nacht endet
+    /// Share of sleeping players at which the night ends
     players_sleeping_percentage: u32 = 100,
     random_tick_speed: u32 = 3,
     spawn_mobs: bool = true,
     spawn_monsters: bool = true,
-    /// Ob Wesen Beute und Erfahrung hinterlassen
+    /// Whether creatures leave loot and experience
     mob_drops: bool = true,
-    /// Ob Wesen Bloecke veraendern, etwa durch Explosionen
+    /// Whether creatures change blocks, for example through explosions
     mob_griefing: bool = true,
 }
 
 impl Rules {
-    /// Uebersetzt die frueheren Namen wie `keepInventory` in die heutigen.
+    /// Translates the former names such as `keepInventory` into today's.
     pub fn canonical(name: &str) -> String {
         let name = short(name);
         match name {
@@ -86,8 +86,7 @@ impl Rules {
         .into()
     }
 
-    /// Liest die Eintraege aus `game_rules.dat`. Regeln, die RustCraft nicht kennt,
-    /// uebergeht es.
+    /// Reads the entries from `game_rules.dat`. Rules RustCraft does not know are skipped.
     fn read(&mut self, saved: &Compound) {
         for (name, value) in &saved.0 {
             let text = match value {
@@ -112,14 +111,14 @@ impl Rules {
 
 pub const DAY: i64 = 24_000;
 const OVERWORLD: &str = "minecraft:overworld";
-/// Flachwelt ohne eigene Angaben
+/// Flat world without specifications of its own
 pub const DEFAULT_LAYERS: &str = "bedrock,2*dirt,grass_block";
 
 pub struct Level {
     pub seed: i64,
-    /// Alter der Welt in Ticks
+    /// Age of the world in ticks
     pub age: i64,
-    /// Stand der Tagesuhr, laeuft ueber Tage hinweg weiter
+    /// State of the day clock, keeps running across days
     pub clock: i64,
     pub raining: bool,
     pub thundering: bool,
@@ -128,15 +127,17 @@ pub struct Level {
     pub weather_timer: i32,
     pub spawn: BlockPos,
     pub spawn_yaw: f32,
-    /// 0 friedlich bis 3 schwer
+    /// 0 peaceful to 3 hard
     pub difficulty: i32,
     pub hardcore: bool,
     pub rules: Rules,
-    /// `terrain` oder `flat:<Schichten>`
+    /// `terrain` or `flat:<layers>`
     pub generator: String,
-    /// Die Welt hat ein anderes Programm angelegt.
+    /// Do villages, mines and other structures appear in new chunks?
+    pub structures: bool,
+    /// The world was created by another program.
     pub foreign: bool,
-    /// Der Stand beim Laden. Was RustCraft davon nicht kennt, schreibt es unveraendert zurueck.
+    /// The state when loading. What RustCraft does not know of it, it writes back unchanged.
     kept: Records,
 }
 
@@ -147,8 +148,8 @@ pub fn parse_difficulty(text: &str) -> Option<i32> {
     (index < 4).then_some(index as i32)
 }
 
-/// Schichten einer Flachwelt in der Schreibweise von [`rc_world::generator::Generator::flat`].
-/// `None`, wenn die Oberwelt Gelaende hat.
+/// Layers of a flat world in the notation of [`rc_world::generator::Generator::flat`]. `None` if
+/// the Overworld has terrain.
 fn flat_layers(settings: &Compound) -> Option<String> {
     let generator = settings.compound("dimensions")?.compound(OVERWORLD)?.compound("generator")?;
     if short(generator.string("type")?) != "flat" {
@@ -161,8 +162,8 @@ fn flat_layers(settings: &Compound) -> Option<String> {
     Some(format!("{};{}", layers.join(","), settings.string("biome").unwrap_or("plains")))
 }
 
-/// Beschreibt die Dimensionen so, dass auch das Spiel selbst die Welt oeffnen kann.
-fn generator_settings(generator: &str, seed: i64) -> Compound {
+/// Describes the dimensions in such a way that the game itself can open the world too.
+fn generator_settings(generator: &str, seed: i64, structures: bool) -> Compound {
     let noise = |settings: &str, source: Compound| {
         Compound::new().with("type", "minecraft:noise").with("settings", settings).with("biome_source", source)
     };
@@ -196,7 +197,7 @@ fn generator_settings(generator: &str, seed: i64) -> Compound {
         .with(end, dimension(end, noise("minecraft:end", Compound::new().with("type", end))));
     Compound::new()
         .with("seed", seed)
-        .with("generate_structures", true)
+        .with("generate_structures", structures)
         .with("bonus_chest", false)
         .with("dimensions", dimensions)
 }
@@ -218,24 +219,25 @@ impl Level {
             hardcore: false,
             rules: Rules::default(),
             generator,
+            structures: true,
             foreign: false,
             kept: Records::default(),
         }
     }
 
-    /// Uebernimmt eine gespeicherte Welt, auch eine, die das Spiel selbst angelegt hat.
+    /// Takes over a saved world, including one that the game itself created.
     pub fn load(data: &GameData, records: Records) -> Result<Self, String> {
         let version = i64::from(data.data_version);
         let mut kept = records;
         let level = &kept.level;
         if level.int("DataVersion").is_some_and(|v| v > version) {
-            let name = level.compound("Version").and_then(|v| v.string("Name")).unwrap_or("unbekannt");
-            return Err(format!("Die Welt stammt aus der neueren Version {name} und bleibt deshalb unberuehrt"));
+            let name = level.compound("Version").and_then(|v| v.string("Name")).unwrap_or("unknown");
+            return Err(format!("The world comes from the newer version {name} and is therefore left untouched"));
         }
         fn body(file: &Compound) -> Option<&Compound> {
             file.compound("data")
         }
-        let settings = body(&kept.generator).ok_or("data/minecraft/world_gen_settings.dat fehlt")?;
+        let settings = body(&kept.generator).ok_or("data/minecraft/world_gen_settings.dat is missing")?;
         let own = level.compound("RustCraft").and_then(|own| own.string("generator"));
         let generator = own.map(str::to_owned).unwrap_or_else(|| match flat_layers(settings) {
             Some(layers) => format!("flat:{layers}"),
@@ -253,7 +255,7 @@ impl Level {
         let clock = body(&kept.clocks).and_then(|c| c.compound(OVERWORLD)?.int("total_ticks"));
         let difficulty = level.compound("difficulty_settings");
         let mut out = Self {
-            seed: settings.int("seed").ok_or("In data/minecraft/world_gen_settings.dat fehlt der Startwert")?,
+            seed: settings.int("seed").ok_or("The seed is missing from data/minecraft/world_gen_settings.dat")?,
             age: level.int("Time").unwrap_or(0),
             clock: clock.unwrap_or(0),
             raining: weather("raining") != 0,
@@ -261,17 +263,18 @@ impl Level {
             rain: 0.0,
             thunder: 0.0,
             weather_timer: weather(timer).clamp(1, 1_000_000_000) as i32,
-            spawn: place.ok_or("In level.dat fehlt der Einstiegspunkt")?,
+            spawn: place.ok_or("The spawn point is missing from level.dat")?,
             spawn_yaw: spawn.and_then(|s| s.double("yaw")).unwrap_or(0.0) as f32,
             difficulty: difficulty.and_then(|d| parse_difficulty(d.string("difficulty")?)).unwrap_or(2),
             hardcore: difficulty.and_then(|d| d.int("hardcore")) == Some(1),
             rules,
             generator,
+            structures: settings.int("generate_structures") != Some(0),
             foreign: own.is_none(),
             kept: Records::default(),
         };
-        // Aus aelteren Versionen nur das Bekannte: Beim Speichern gilt alles als heutig,
-        // und das Spiel wuerde Veraltetes darin nicht mehr umstellen.
+        // From older versions only what is known: on saving everything counts as current, and the
+        // game would no longer convert outdated parts of it.
         for file in [&mut kept.level, &mut kept.rules, &mut kept.weather, &mut kept.clocks] {
             if file.int("DataVersion") != Some(version) {
                 *file = Compound::new();
@@ -303,7 +306,7 @@ impl Level {
             .cloned()
             .unwrap_or_else(|| Compound::new().with("partial_tick", 0.0f32).with("rate", 1.0f32).with("paused", false));
         out.clocks = file(clocks.with(OVERWORLD, clock.with("total_ticks", self.clock)));
-        out.generator = file(generator_settings(&self.generator, self.seed));
+        out.generator = file(generator_settings(&self.generator, self.seed, self.structures));
 
         let level = &mut out.level;
         let version = Nbt::from(data.data_version);
@@ -357,7 +360,7 @@ impl Level {
         self.clock.rem_euclid(DAY) < 12_542 || self.clock.rem_euclid(DAY) >= 23_460
     }
 
-    /// Laesst Zeit und Wetter fortschreiten. `true`, wenn sich das Wetter sichtbar aendert.
+    /// Advances time and weather. `true` if the weather visibly changes.
     pub fn advance(&mut self, rng: &mut Rng) -> bool {
         self.age += 1;
         if self.rules.advance_time {
@@ -391,7 +394,7 @@ mod tests {
         rules.set("keep_inventory", "true").unwrap();
         rules.set("random_tick_speed", "30").unwrap();
         assert!(rules.keep_inventory && rules.get("random_tick_speed").as_deref() == Some("30"));
-        assert!(rules.set("pvp", "vielleicht").is_err() && rules.set("gibt_es_nicht", "1").is_err());
+        assert!(rules.set("pvp", "maybe").is_err() && rules.set("not_a_rule", "1").is_err());
         assert!(Rules::NAMES.iter().all(|n| rules.get(n).is_some() && Rules::canonical(n) == *n));
         assert_eq!(Rules::canonical("playersSleepingPercentage"), "players_sleeping_percentage");
     }

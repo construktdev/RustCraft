@@ -1,4 +1,4 @@
-//! Tiere und Monster: Verhalten, Bewegung, Kampf und Umgang mit Spielern.
+//! Animals and monsters: behavior, movement, combat and interaction with players.
 
 use rc_data::loot::{self, LootContext};
 use rc_data::{Rng, data};
@@ -19,65 +19,65 @@ use crate::server::Server;
 use crate::species::{self, Attack, CREATURE, GROUPS, Gait, MISC, Species, Temper};
 use crate::world::Pid;
 
-/// Klanggruppen fuer Monster und Tiere
+/// Sound categories for monsters and animals
 const HOSTILE: i32 = 5;
 const NEUTRAL: i32 = 6;
-/// Sekundengenaue Fristen in Ticks
+/// Timers with one-second accuracy, in ticks
 const CHILDHOOD: i32 = 24_000;
 const PAUSE: i32 = 6_000;
 const LOVE: i32 = 600;
-/// Umfallen und Verschwinden
+/// Falling over and disappearing
 const DYING: i32 = 20;
-/// So lange schuetzt ein Treffer vor weiteren.
+/// A hit protects from further ones for this long.
 const PROTECTED: u32 = 10;
-/// So lange zaehlt ein Spieler nach seinem letzten Treffer als Sieger.
+/// A player counts as the victor for this long after their last hit.
 const CREDIT: u64 = 100;
-/// Anschwellen eines Creepers bis zum Knall
+/// Swelling of a creeper until the bang
 const FUSE: i32 = 30;
-/// Ohne Spieler in dieser Entfernung ruht das Verhalten.
+/// Without players within this distance the behavior rests.
 const AWAKE: f64 = 72.0;
 
 #[derive(Clone)]
 pub struct Mob {
     pub species: &'static Species,
     pub health: f32,
-    /// Unter 0 ein Jungtier, ueber 0 die Pause bis zur naechsten Paarung
+    /// Below 0 a young animal, above 0 the pause until the next mating
     pub growth: i32,
     pub love: i32,
     pub fire: i32,
     pub air: i32,
-    /// Verschwindet nie von selbst.
+    /// Never disappears on its own.
     pub kept: bool,
-    /// Aussehen, bei Schafen die Wollfarbe
+    /// Appearance, for sheep the wool color
     pub look: i32,
     pub sheared: bool,
     pub size: i32,
-    /// Ticks bis zum naechsten Ei
+    /// Ticks until the next egg
     pub egg: i32,
     pub held: ItemStack,
 
-    /// Seit so vielen Ticks tot, 0 = lebt
+    /// Dead for this many ticks, 0 = alive
     pub dying: i32,
     hurt_at: Option<u32>,
     last_damage: f32,
-    /// Letzter Spieler, der es verletzt hat
+    /// Last player who injured it
     credit: Option<(String, u64)>,
     pub target: Option<i32>,
-    /// So lange bleibt ein friedliches Wesen wuetend.
+    /// A peaceful creature stays angry for this long.
     anger: i32,
     cooldown: i32,
     swell: i32,
     swelling: bool,
     path: Vec<BlockPos>,
-    /// Ziel im Wasser oder in der Luft
+    /// Target in the water or in the air
     goal: Option<[f64; 3]>,
     pace: f64,
-    /// Fruehestens dann einen neuen Weg suchen
+    /// Look for a new path at this time at the earliest
     repath: u32,
     panic: i32,
     mating: i32,
     pub head: f32,
-    /// Blickziel und wie lange noch
+    /// What it looks at and for how much longer
     gaze: Option<([f64; 3], i32)>,
     idle: i32,
     voice: i32,
@@ -85,17 +85,17 @@ pub struct Mob {
     blocked: bool,
     stuck: i32,
     hop: i32,
-    /// Das Aussehen hat sich geaendert.
+    /// The appearance has changed.
     dirty: bool,
 }
 
 impl std::fmt::Debug for Mob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({} Leben)", self.species.name, self.health)
+        write!(f, "{} ({} health)", self.species.name, self.health)
     }
 }
 
-/// Ein lebendes Ziel, Spieler oder Mob
+/// A living target, player or mob
 #[derive(Clone, Copy)]
 struct Creature {
     id: i32,
@@ -106,7 +106,7 @@ struct Creature {
     index: Option<usize>,
 }
 
-/// Verursacher eines Schadens, der kein Spieler ist
+/// Cause of damage that is not a player
 #[derive(Clone, Copy)]
 pub struct Foe {
     pub id: i32,
@@ -122,7 +122,7 @@ pub fn block_at(pos: [f64; 3]) -> BlockPos {
     BlockPos::new(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32)
 }
 
-/// Dreht `from` hoechstens um `limit` Grad nach `to`.
+/// Turns `from` towards `to` by at most `limit` degrees.
 fn turn(from: f32, to: f32, limit: f32) -> f32 {
     let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
     from + delta.clamp(-limit, limit)
@@ -225,7 +225,7 @@ impl Mob {
 
     fn speed(&self) -> f64 {
         let base = if self.species.gait == Gait::Hop { 0.2 + 0.1 * f64::from(self.size) } else { self.species.speed };
-        // Kleine Zombies rennen.
+        // Small zombies run.
         let quick = self.baby() && self.species.monster();
         base * self.pace * if quick { 1.5 } else { 1.0 }
     }
@@ -244,15 +244,16 @@ impl Mob {
         self.path.is_empty() && self.goal.is_none()
     }
 
-    /// Alles, was Clients ueber das Aussehen wissen muessen.
+    /// Everything clients need to know about the appearance.
     pub fn metadata(&self, id: i32) -> Buf {
         let data = data();
-        let place = |name: &str| data.field(name).map(|(index, _)| index);
+        // A value in the wrong form would disconnect the client, so better none at all.
+        let place = |name: &str, form: i32| data.field(name).filter(|(_, f)| *f == form).map(|(index, _)| index);
         let mut meta = Meta::new(id).byte(0, u8::from(self.fire > 0));
-        if let Some(index) = place("LivingEntity.DATA_HEALTH_ID") {
+        if let Some(index) = place("LivingEntity.DATA_HEALTH_ID", 3) {
             meta = meta.float(index, self.health.max(0.0));
         }
-        if let Some(index) = place("Mob.DATA_MOB_FLAGS_ID") {
+        if let Some(index) = place("Mob.DATA_MOB_FLAGS_ID", 0) {
             meta = meta.byte(index, u8::from(self.target.is_some()) << 2);
         }
         if let Some(index) = self.species.baby {
@@ -263,27 +264,33 @@ impl Mob {
         }
         match self.species.name {
             "sheep" => {
-                if let Some(index) = place("Sheep.DATA_WOOL_ID") {
+                if let Some(index) = place("Sheep.DATA_WOOL_ID", 0) {
                     meta = meta.byte(index, self.look as u8 & 15 | u8::from(self.sheared) << 4);
                 }
             }
+            "villager" | "zombie_villager" => {
+                let owner = if self.species.name == "villager" { "Villager" } else { "ZombieVillager" };
+                if let Some((index, form)) = data.field(&format!("{owner}.DATA_VILLAGER_DATA")) {
+                    meta = meta.villager(index, form, [self.look & 0xFF, self.look >> 8 & 0xFF, 1]);
+                }
+            }
             "creeper" => {
-                if let Some(index) = place("Creeper.DATA_SWELL_DIR") {
+                if let Some(index) = place("Creeper.DATA_SWELL_DIR", 1) {
                     meta = meta.varint(index, if self.swelling { 1 } else { -1 });
                 }
             }
             "enderman" => {
-                if let Some(index) = place("Enderman.DATA_CREEPY") {
+                if let Some(index) = place("Enderman.DATA_CREEPY", 8) {
                     meta = meta.boolean(index, self.target.is_some());
                 }
             }
             "spider" | "cave_spider" => {
-                if let Some(index) = place("Spider.DATA_FLAGS_ID") {
+                if let Some(index) = place("Spider.DATA_FLAGS_ID", 0) {
                     meta = meta.byte(index, u8::from(self.blocked));
                 }
             }
             _ if self.species.gait == Gait::Hop => {
-                if let Some(index) = place("AbstractCubeMob.ID_SIZE") {
+                if let Some(index) = place("AbstractCubeMob.ID_SIZE", 1) {
                     meta = meta.varint(index, self.size);
                 }
             }
@@ -323,9 +330,9 @@ impl Mob {
 }
 
 impl Server {
-    // ---- Entstehen -------------------------------------------------------------------
+    // ---- Spawning --------------------------------------------------------------------
 
-    /// Setzt ein Wesen mit zufaelligem, zur Gegend passendem Aussehen in die Welt.
+    /// Places a creature in the world with a random appearance that fits the area.
     pub fn spawn_mob(&mut self, species: &'static Species, pos: [f64; 3], set: impl FnOnce(&mut Mob)) -> Option<usize> {
         let mut mob = Mob::new(species, &mut self.rng);
         mob.look = self.natural_look(species, block_at(pos));
@@ -353,7 +360,7 @@ impl Server {
         self.data.tag("minecraft:worldgen/biome", &tag).contains(&i32::from(biome))
     }
 
-    fn natural_look(&mut self, species: &Species, pos: BlockPos) -> i32 {
+    pub fn natural_look(&mut self, species: &Species, pos: BlockPos) -> i32 {
         let pick = |registry: &str, name: &str| {
             data().registry_id(&format!("minecraft:{registry}"), &format!("minecraft:{name}")).unwrap_or(0)
         };
@@ -416,7 +423,7 @@ impl Server {
         }
     }
 
-    // ---- Wer ist wo ------------------------------------------------------------------
+    // ---- Who is where ----------------------------------------------------------------
 
     fn creature(&self, id: i32) -> Option<Creature> {
         if let Some(index) = self.entities.by_id(id) {
@@ -427,7 +434,7 @@ impl Server {
         Some(Creature { id, pos: player.pos, body: player.body(), eyes: player.eyes(), player: Some(pid), index: None })
     }
 
-    /// Das Wesen hinter einem Schaden, falls es noch da ist.
+    /// The creature behind some damage, if it is still there.
     pub fn foe(&self, id: i32) -> Option<Foe> {
         let entity = self.entities.get(self.entities.by_id(id)?)?;
         let Kind::Mob(mob) = &entity.kind else { return None };
@@ -447,7 +454,7 @@ impl Server {
         })
     }
 
-    /// Lebende Wesen, deren Koerper diesen Bereich beruehrt.
+    /// Living creatures whose body touches this area.
     pub fn mobs_near(&self, area: Aabb) -> Vec<usize> {
         let (low, high) =
             (ChunkPos::at(area.min[0] - 2.0, area.min[2] - 2.0), ChunkPos::at(area.max[0] + 2.0, area.max[2] + 2.0));
@@ -499,7 +506,7 @@ impl Server {
         }
     }
 
-    /// Helligkeit fuer Monster und Tiere: Himmelslicht nach Tageszeit und Blocklicht
+    /// Brightness for monsters and animals: sky light by time of day, and block light
     pub fn brightness(&self, pos: BlockPos) -> (i32, i32) {
         if pos.y > MAX_Y {
             return (15, 0);
@@ -510,7 +517,7 @@ impl Server {
         })
     }
 
-    /// So viel Himmelslicht schluckt die Nacht oder ein Unwetter.
+    /// The night or a storm swallows this much sky light.
     pub fn darkness(&self) -> i32 {
         let time = self.level.clock.rem_euclid(crate::level::DAY) as f64 / crate::level::DAY as f64;
         let sun = ((time - 0.25) * std::f64::consts::TAU).cos() * 2.0 + 0.5;
@@ -519,9 +526,9 @@ impl Server {
         ((1.0 - sun.clamp(0.0, 1.0) * clear) * 11.0) as i32
     }
 
-    // ---- Der Tick eines Wesens -------------------------------------------------------
+    // ---- The tick of a creature ------------------------------------------------------
 
-    /// `false`, wenn es verschwindet.
+    /// `false` if it disappears.
     pub fn tick_mob(&mut self, index: usize, entity: &mut Entity) -> bool {
         let resting = Kind::Item { stack: ItemStack::EMPTY, delay: 0 };
         let Kind::Mob(mut mob) = std::mem::replace(&mut entity.kind, resting) else { return false };
@@ -589,7 +596,7 @@ impl Server {
         true
     }
 
-    /// Verschwindet dieses Wesen, weil kein Spieler in der Naehe ist?
+    /// Does this creature disappear because no player is nearby?
     fn fades(&mut self, mob: &Mob, nearest: Option<f64>) -> bool {
         let species = mob.species;
         if self.level.difficulty == 0 && species.monster() {
@@ -602,11 +609,11 @@ impl Server {
         near > GROUPS[species.group].2 || mob.idle > 600 && near > 32.0 && self.rng.below(40) == 0
     }
 
-    /// Wachstum, Eier, Wolle.
+    /// Growth, eggs, wool.
     fn age(&mut self, entity: &mut Entity, mob: &mut Mob) {
         if mob.growth != 0 {
             let grown = mob.growth == -1;
-            // Kleine Zombies bleiben klein.
+            // Small zombies stay small.
             if !(mob.baby() && mob.species.monster()) {
                 mob.growth -= mob.growth.signum();
             }
@@ -652,7 +659,7 @@ impl Server {
         }
     }
 
-    /// Feuer, Lava, Wasser, Sonne und enge Stellen.
+    /// Fire, lava, water, sun and tight spots.
     fn endure(&mut self, entity: &mut Entity, mob: &mut Mob) {
         let species = mob.species;
         let (mut wet, mut lava, mut danger) = (false, false, Hazard::None);
@@ -735,9 +742,9 @@ impl Server {
         }
     }
 
-    // ---- Verhalten -------------------------------------------------------------------
+    // ---- Behavior --------------------------------------------------------------------
 
-    /// Entscheidet, was als Naechstes geschieht. `false`, wenn es sich dabei aufloest.
+    /// Decides what happens next. `false` if it dissolves in the process.
     fn think(&mut self, index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
         let clock = entity.age.wrapping_add(entity.id as u32);
         if clock.is_multiple_of(10) {
@@ -827,7 +834,7 @@ impl Server {
         }
         let mut found = None;
         let seeks = match species.name {
-            // Spinnen jagen nur im Dunkeln.
+            // Spiders only hunt in the dark.
             "spider" | "cave_spider" => {
                 let (sky, block) = self.brightness(block_at(eyes));
                 (sky - self.darkness()).max(block) < 12
@@ -865,7 +872,7 @@ impl Server {
         }
     }
 
-    /// Ein Spieler, der diesem Enderman in die Augen sieht.
+    /// A player who looks this enderman in the eyes.
     fn starer(&self, eyes: [f64; 3]) -> Option<i32> {
         let stares = |p: &crate::player::Player| {
             let head = &p.items[crate::inventory::ARMOR];
@@ -885,7 +892,7 @@ impl Server {
             if *name == "player" {
                 let calm = |p: &crate::player::Player| p.mode.mortal() && !(p.sneaking && mob.species.name == "fox");
                 let (pid, _) = self.nearest_player(entity.pos, *range, calm)?;
-                // Futter in der Hand nimmt die Scheu.
+                // Food in the hand takes away their shyness.
                 let trusted = mob.species.food.contains(&self.players[pid].hand(false).id);
                 return (!trusted).then(|| self.players[pid].pos);
             }
@@ -893,7 +900,7 @@ impl Server {
         })
     }
 
-    /// Zufaelliger Ort in der Naehe, auf Wunsch von `threat` weg.
+    /// Random place nearby, away from `threat` if desired.
     fn stroll_goal(&mut self, pos: [f64; 3], range: i32, threat: Option<[f64; 3]>) -> [f64; 3] {
         let mut best = (f64::NEG_INFINITY, pos);
         for _ in 0..6 {
@@ -904,7 +911,7 @@ impl Server {
                 !self.data.collision(self.world.block(*p)).is_empty()
                     || self.data.fluid[usize::from(self.world.block(*p))] != 0
             });
-            // Land ist einem lieber als Wasser.
+            // Land is preferred over water.
             let dry = floor.is_some_and(|p| self.data.fluid[usize::from(self.world.block(p))] == 0);
             let score = threat.map_or(self.rng.f64(), |t| distance(goal, t)) + if dry { 4.0 } else { 0.0 };
             if score > best.0 {
@@ -914,7 +921,7 @@ impl Server {
         best.1
     }
 
-    /// Macht sich auf den Weg. Neue Wege sucht es nur gelegentlich.
+    /// Sets off. It only looks for new paths occasionally.
     fn go(&mut self, entity: &Entity, mob: &mut Mob, to: [f64; 3], pace: f64) {
         mob.pace = pace;
         let wet = self.data.fluid[usize::from(self.world.block(block_at(entity.pos)))] == 1;
@@ -942,7 +949,7 @@ impl Server {
         let from = block_at([entity.pos[0], entity.pos[1] + 0.1, entity.pos[2]]);
         let Some(from) = self.world.footing(&self.tables, &walker, from) else { return };
         let mut goal = block_at([to[0], to[1] + 0.1, to[2]]);
-        // Ein Ziel in der Luft meint den Boden darunter.
+        // A target in the air means the ground below it.
         for _ in 0..8 {
             if !self.data.collision(self.world.block(goal.offset(0, -1, 0))).is_empty() {
                 break;
@@ -951,14 +958,14 @@ impl Server {
         }
         mob.path = self.world.route(&self.tables, &walker, from, goal);
         if mob.path.last().is_none_or(|end| *end != goal) {
-            // Unerreichbare Ziele kosten am meisten, also seltener nachsehen.
+            // Unreachable targets cost the most, so check less often.
             mob.repath += 20;
         }
         mob.path.reverse();
         mob.stuck = 0;
     }
 
-    /// Sucht einen Partner. `true`, solange es beschaeftigt ist.
+    /// Looks for a partner. `true` as long as it is busy.
     fn court(&mut self, _index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
         let name = mob.species.name;
         let fits = |other: &Mob| {
@@ -999,7 +1006,7 @@ impl Server {
         true
     }
 
-    // ---- Angriff ---------------------------------------------------------------------
+    // ---- Attack ----------------------------------------------------------------------
 
     fn fight(&mut self, entity: &mut Entity, mob: &mut Mob, foe: Creature) -> bool {
         let eyes = mob.eyes(entity.pos);
@@ -1033,7 +1040,7 @@ impl Server {
             Attack::Bow if visible && away < 15.0 => {
                 mob.halt();
                 if away < 5.0 {
-                    // Haelt Abstand, statt sich verpruegeln zu lassen.
+                    // Keeps its distance instead of getting beaten up.
                     let back = std::array::from_fn(|i| entity.pos[i] * 2.0 - foe.pos[i]);
                     self.go(entity, mob, back, 1.0);
                 }
@@ -1115,14 +1122,14 @@ impl Server {
             player.fire = player.fire.max(80);
         }
         if species.name == "bee" {
-            // Der Stachel bleibt stecken, die Biene stirbt bald darauf.
+            // The stinger stays in, the bee dies soon afterwards.
             mob.health = mob.health.min(1.0);
             mob.target = None;
             mob.dirty = true;
         }
     }
 
-    /// Schaden an Spielern haengt von der Schwierigkeit ab.
+    /// Damage to players depends on the difficulty.
     pub fn scaled(&self, damage: f32) -> f32 {
         match self.level.difficulty {
             0 => 0.0,
@@ -1184,7 +1191,7 @@ impl Server {
         self.mob_sound("entity.witch.throw", mob, entity.pos);
     }
 
-    /// Schickt ein Geschoss in Richtung `aim`, Tempo und Streuung in `force`.
+    /// Sends a projectile in the direction `aim`, speed and spread in `force`.
     fn hurl(
         &mut self,
         owner: i32,
@@ -1204,7 +1211,7 @@ impl Server {
         self.spawn(Kind::Missile(Box::new(Missile { owner, kind, item, arrow })), from, velocity);
     }
 
-    /// Versetzt einen Enderman an einen zufaelligen freien Ort.
+    /// Teleports an enderman to a random free place.
     fn vanish(&mut self, entity: &mut Entity, toward: Option<[f64; 3]>) -> bool {
         let from = entity.pos;
         let (center, reach) = toward.map_or((from, 32.0), |to| (to, 8.0));
@@ -1238,9 +1245,9 @@ impl Server {
         false
     }
 
-    // ---- Bewegung --------------------------------------------------------------------
+    // ---- Movement --------------------------------------------------------------------
 
-    /// Naechster Schritt auf dem Weg: Richtung und ob es dafuer springen muss.
+    /// Next step on the path: direction and whether it has to jump for it.
     fn steer(&mut self, entity: &mut Entity, mob: &mut Mob) -> Option<([f64; 3], bool)> {
         if let Some(goal) = mob.goal {
             let near = distance(goal, entity.pos) < 1.0;
@@ -1263,7 +1270,7 @@ impl Server {
             }
             mob.stuck += 1;
             if mob.stuck > 60 {
-                // Hier geht es nicht weiter.
+                // There is no way forward here.
                 mob.halt();
                 return None;
             }
@@ -1328,7 +1335,7 @@ impl Server {
             entity.velocity[1] = 0.2;
             mob.fall = 0.0;
         }
-        // Reibung und Schwerkraft fuer den naechsten Tick
+        // Friction and gravity for the next tick
         let slip = if fluid != 0 {
             if fluid == 1 { 0.8 } else { 0.5 }
         } else if entity.ground {
@@ -1349,7 +1356,7 @@ impl Server {
         }
     }
 
-    /// Schwimmen und Fliegen: gleitet auf das Ziel zu.
+    /// Swimming and flying: glides towards the target.
     fn glide(&self, entity: &mut Entity, mob: &Mob, goal: Option<[f64; 3]>) {
         let cruise = match mob.species.name {
             "dolphin" | "phantom" => 0.35,
@@ -1366,7 +1373,7 @@ impl Server {
         }
         let swimming = mob.species.gait != Gait::Fly;
         if swimming && wanted[1] > 0.0 {
-            // Nicht aus dem Wasser springen.
+            // Do not jump out of the water.
             let above = self.world.block(block_at([entity.pos[0], entity.pos[1] + 0.8, entity.pos[2]]));
             if self.data.fluid[usize::from(above)] != 1 {
                 wanted[1] = if mob.species.gait == Gait::Both { wanted[1] } else { -0.02 };
@@ -1379,7 +1386,7 @@ impl Server {
         entity.pitch = (-entity.velocity[1].atan2(flat.max(0.02)).to_degrees() as f32).clamp(-60.0, 60.0);
     }
 
-    /// Laufen und Huepfen: Kraft in Blickrichtung, solange es vorangeht.
+    /// Running and hopping: force in the view direction as long as there is progress.
     fn push_off(&mut self, entity: &mut Entity, mob: &mut Mob, step: Option<([f64; 3], bool)>, fluid: u8) {
         let speed = mob.speed();
         let mut forward = step.is_some();
@@ -1401,7 +1408,7 @@ impl Server {
             }
         }
         if fluid != 0 && mob.alive() && self.rng.below(5) > 0 {
-            // Haelt sich ueber Wasser.
+            // Keeps itself above water.
             entity.velocity[1] += 0.04;
         } else if jump && entity.ground {
             entity.velocity[1] = 0.42;
@@ -1426,7 +1433,7 @@ impl Server {
         entity.velocity[2] += yaw.cos() * push;
     }
 
-    /// Wesen schieben einander auseinander.
+    /// Creatures push each other apart.
     fn jostle(&mut self, index: usize, entity: &mut Entity, mob: &Mob) {
         let area = mob.body(entity.pos);
         let mut others: Vec<[f64; 3]> = Vec::new();
@@ -1486,7 +1493,7 @@ impl Server {
             entity.pitch = turn(entity.pitch, pitch, 15.0).clamp(-40.0, 40.0);
         }
         if mob.resting() && !floating {
-            // Der Koerper folgt dem Kopf, wenn der sich zu weit dreht.
+            // The body follows the head when it turns too far.
             let apart = turn(0.0, mob.head - entity.yaw, 180.0);
             if apart.abs() > 50.0 {
                 entity.yaw = turn(entity.yaw, mob.head, 10.0);
@@ -1519,7 +1526,7 @@ impl Server {
         }
     }
 
-    /// Teilt Ort und Blick mit, alle drei Ticks genuegt.
+    /// Reports position and view, every three ticks is enough.
     fn relay_mob(&mut self, entity: &mut Entity) {
         if !(entity.age + entity.id as u32).is_multiple_of(3) {
             return;
@@ -1537,9 +1544,9 @@ impl Server {
         entity.relay = next;
     }
 
-    // ---- Schaden und Tod -------------------------------------------------------------
+    // ---- Damage and death ------------------------------------------------------------
 
-    /// Verletzt ein Wesen. `source` ist die Entitaet des Angreifers.
+    /// Injures a creature. `source` is the attacker's entity.
     pub fn hurt_mob(&mut self, index: usize, kind: &str, amount: f32, source: Option<i32>) -> bool {
         let Some(mut entity) = self.entities.take(index) else { return false };
         let resting = Kind::Item { stack: ItemStack::EMPTY, delay: 0 };
@@ -1572,7 +1579,7 @@ impl Server {
             return false;
         }
         if species.teleports && is("is_projectile") {
-            // Pfeilen weicht ein Enderman aus.
+            // An enderman dodges arrows.
             self.vanish(entity, None);
             return false;
         }
@@ -1613,7 +1620,7 @@ impl Server {
         true
     }
 
-    /// Flucht, Gegenwehr oder Hilfe von Artgenossen.
+    /// Flight, defense or help from its own kind.
     fn react(&mut self, entity: &mut Entity, mob: &mut Mob, attacker: Option<Creature>) {
         let species = mob.species;
         let Some(attacker) = attacker else {
@@ -1667,7 +1674,7 @@ impl Server {
         self.tracker.emit(entity.cell, &packets::motion(entity.id, entity.velocity));
     }
 
-    /// Zusaetzlicher Rueckstoss, etwa von verzauberten Waffen.
+    /// Additional knockback, for example from enchanted weapons.
     pub fn push_mob(&mut self, index: usize, direction: [f64; 2], strength: f64) {
         let Some(mut entity) = self.entities.take(index) else { return };
         if let Kind::Mob(mob) = entity.kind.clone() {
@@ -1685,11 +1692,11 @@ impl Server {
         }
     }
 
-    /// Wirkung eines Wurftranks mit sofortiger Folge.
+    /// Effect of a splash potion with an instant consequence.
     pub fn splash_mob(&mut self, index: usize, effect: &str, level: u8, share: f64, source: Option<i32>) {
         let Some(Kind::Mob(mob)) = self.entities.get_mut(index).map(|e| &mut e.kind) else { return };
         let strength = f64::from(1 << u32::from(level.min(4)));
-        // Untote vertragen es umgekehrt.
+        // For the undead it is the other way round.
         match (effect, mob.species.undead) {
             ("instant_health", false) | ("instant_damage", true) => {
                 mob.health = (mob.health + (4.0 * strength * share) as f32).min(mob.max_health());
@@ -1777,7 +1784,7 @@ impl Server {
         self.spawn(Kind::Item { stack, delay: 10 }, pos, velocity);
     }
 
-    /// Grosse Schleime zerfallen in kleine.
+    /// Large slimes split into small ones.
     fn divide(&mut self, entity: &Entity, mob: &Mob) {
         if mob.species.gait != Gait::Hop || mob.size <= 1 {
             return;
@@ -1794,9 +1801,9 @@ impl Server {
         }
     }
 
-    // ---- Rechtsklick -----------------------------------------------------------------
+    // ---- Right-click -----------------------------------------------------------------
 
-    /// Ein Spieler benutzt etwas an einem Wesen.
+    /// A player uses something on a creature.
     pub fn interact(&mut self, pid: Pid, target: i32, offhand: bool) {
         let Some(index) = self.entities.by_id(target) else { return };
         let Some(creature) = self.mob_creature(index) else { return };
@@ -1825,7 +1832,7 @@ impl Server {
         }
         if species.food.contains(&item.id) && (species.group == CREATURE || species.name == "axolotl") {
             if mob.baby() {
-                // Futter laesst Jungtiere um ein Zehntel der Restzeit altern.
+                // Food ages young animals by a tenth of the remaining time.
                 mob.growth = (mob.growth - mob.growth / 10).min(-1);
             } else if mob.growth == 0 && mob.love == 0 {
                 mob.love = LOVE;
@@ -1930,5 +1937,69 @@ impl Server {
             self.players[pid].collect(&mut full);
             self.throw(pid, full);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known() -> bool {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
+        path.exists() && rc_data::init(&path).is_ok()
+    }
+
+    #[test]
+    fn species_carry_the_values_of_the_game() {
+        if !known() {
+            return;
+        }
+        let zombie = species::by_name("zombie").unwrap();
+        assert_eq!((zombie.health, zombie.damage, zombie.armor), (20.0, 3.0, 2.0));
+        assert!((zombie.speed - 0.23).abs() < 1e-6 && zombie.sight == 35.0);
+        assert!(zombie.burns_in_sun && zombie.undead && zombie.loot.is_some() && zombie.baby.is_some());
+        let cow = species::by_name("minecraft:cow").unwrap();
+        assert_eq!((cow.group, cow.temper, cow.health), (CREATURE, Temper::Timid, 10.0));
+        assert!(cow.variant.is_some() && !cow.food.is_empty() && !cow.burns_in_sun);
+        assert!(species::by_name("spider").unwrap().arthropod);
+        assert!(species::by_name("chicken").unwrap().safe_fall.is_none());
+        assert!(species::by_name("player").is_none() && species::by_name("ender_dragon").is_none());
+        assert!(species::names().count() > 70);
+    }
+
+    #[test]
+    fn appearance_uses_the_forms_clients_expect() {
+        if !known() {
+            return;
+        }
+        for (name, form) in [
+            ("LivingEntity.DATA_HEALTH_ID", 3),
+            ("Mob.DATA_MOB_FLAGS_ID", 0),
+            ("Sheep.DATA_WOOL_ID", 0),
+            ("Creeper.DATA_SWELL_DIR", 1),
+            ("Enderman.DATA_CREEPY", 8),
+            ("Spider.DATA_FLAGS_ID", 0),
+            ("AbstractCubeMob.ID_SIZE", 1),
+            ("AgeableMob.DATA_BABY_ID", 8),
+            ("Zombie.DATA_BABY_ID", 8),
+        ] {
+            assert_eq!(data().field(name).map(|(_, f)| f), Some(form), "{name}");
+        }
+        let looks = ["cow", "pig", "chicken", "frog", "wolf", "cat", "axolotl", "parrot", "rabbit", "llama", "fox"];
+        for name in looks.iter().chain(&["horse", "tropical_fish"]) {
+            assert!(species::by_name(name).unwrap().variant.is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn wounds_and_age_survive_storage() {
+        if !known() {
+            return;
+        }
+        let mut rng = Rng::new(1);
+        let mut sheep = Mob::new(species::by_name("sheep").unwrap(), &mut rng);
+        (sheep.health, sheep.growth, sheep.look, sheep.sheared, sheep.kept) = (3.5, -200, 14, true, true);
+        let copy = Mob::restore(sheep.species, &sheep.store(Compound::new()), &mut rng);
+        assert_eq!((copy.health, copy.growth, copy.look, copy.sheared, copy.kept), (3.5, -200, 14, true, true));
     }
 }

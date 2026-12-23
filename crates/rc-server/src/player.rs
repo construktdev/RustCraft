@@ -1,4 +1,4 @@
-//! Zustand eines Spielers und sein Spielstand.
+//! State of a player and their saved data.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,7 +38,7 @@ impl GameMode {
         [Self::Survival, Self::Creative, Self::Adventure, Self::Spectator].get(usize::try_from(id).ok()?).copied()
     }
 
-    /// Name, Anfangsbuchstaben (`c`, `sp`) oder Kennzahl.
+    /// Name, first letters (`c`, `sp`) or number.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.to_ascii_lowercase();
         let index = match text.as_str() {
@@ -97,10 +97,10 @@ impl Pose {
     }
 }
 
-/// Zuletzt an andere Spieler uebermittelter Ort. Spaetere Pakete nennen nur Differenzen.
+/// Position last transmitted to other players. Later packets only state differences.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Relay {
-    /// In 1/4096 Block
+    /// In 1/4096 block
     pub pos: [i64; 3],
     pub yaw: u8,
     pub pitch: u8,
@@ -111,7 +111,7 @@ pub struct Relay {
 impl Relay {
     pub fn new(pos: [f64; 3], yaw: f32, pitch: f32, ground: bool) -> Self {
         let yaw = rc_protocol::buf::angle_byte(yaw);
-        // Gerundet wie im Client, damit beide dieselbe Ausgangsposition verwenden.
+        // Rounded as in the client, so that both use the same starting position.
         let pos = pos.map(|v| (v * 4096.0 + 0.5).floor() as i64);
         Self { pos, yaw, pitch: rc_protocol::buf::angle_byte(pitch), head: yaw, ground }
     }
@@ -126,11 +126,11 @@ pub struct Digging {
     pub pos: BlockPos,
     pub start: u64,
     pub stage: u8,
-    /// Der Client ist schon fertig, der Server rechnet noch.
+    /// The client is already finished, the server is still calculating.
     pub finished: bool,
 }
 
-/// Essen oder Trinken bis zum genannten Tick.
+/// Eating or drinking until the given tick.
 #[derive(Clone, Copy, Debug)]
 pub struct Consuming {
     pub offhand: bool,
@@ -143,23 +143,23 @@ pub struct Player {
     pub link: Arc<Link>,
     pub out: Outbox,
     pub settings: ClientSettings,
-    /// Rechtestufe 0 bis 4
+    /// Permission level 0 to 4
     pub level: u8,
     pub joined: u64,
 
     pub pos: [f64; 3],
-    /// Ort im vorigen Tick
+    /// Position in the previous tick
     pub before: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
     pub ground: bool,
-    /// Unbestaetigte Versetzung, bis dahin gelten Bewegungen des Clients nicht.
+    /// Unconfirmed teleport, until then movements of the client do not count
     pub teleport: Option<(i32, u64)>,
     pub teleports: i32,
-    /// Guthaben an waagerechter Strecke gegen zu schnelle Clients
+    /// Allowance of horizontal distance against clients that are too fast
     pub budget: f64,
     pub airborne: u32,
-    /// Stoss, der am Tickende verschickt wird
+    /// Push that is sent at the end of the tick
     pub impulse: Option<[f64; 3]>,
 
     pub mode: GameMode,
@@ -169,7 +169,7 @@ pub struct Player {
     pub saturation: f32,
     pub exhaustion: f32,
     pub food_timer: i32,
-    /// Zusaetzliche Herzen, die Schaden zuerst abfangen
+    /// Extra hearts that absorb damage first
     pub absorption: f32,
     pub effects: Effects,
     pub air: i32,
@@ -178,7 +178,7 @@ pub struct Player {
     pub xp_level: i32,
     pub xp_progress: f32,
     pub xp_total: i32,
-    /// Tick des Todes
+    /// Tick of death
     pub dead: Option<u64>,
     pub last_hurt: u64,
     pub last_damage: f32,
@@ -189,14 +189,14 @@ pub struct Player {
     pub pose: Pose,
     pub sleeping: Option<(BlockPos, u64)>,
     pub respawn: Option<BlockPos>,
-    /// Der Spielstand beim Laden. Was RustCraft davon nicht kennt, schreibt es unveraendert zurueck.
+    /// The saved data when loading. What RustCraft does not know of it, it writes back unchanged.
     kept: Compound,
     pub consuming: Option<Consuming>,
-    /// Schild oben seit diesem Tick, `true` = in der Nebenhand
+    /// Shield raised since this tick, `true` = in the off hand
     pub blocking: Option<(u64, bool)>,
-    /// Bogen gespannt seit diesem Tick, `true` = in der Nebenhand
+    /// Bow drawn since this tick, `true` = in the off hand
     pub drawing: Option<(u64, bool)>,
-    /// Gesperrte Gegenstaende und bis wann
+    /// Items on cooldown and until when
     pub cooldowns: Vec<(i32, u64)>,
     pub digging: Option<Digging>,
     pub ack: Option<i32>,
@@ -208,13 +208,13 @@ pub struct Player {
     pub drag: Drag,
     pub window: Option<Window>,
     pub windows: i32,
-    /// Inventar und Mauszeiger, wie der Client sie zuletzt kannte
+    /// Inventory and cursor as the client last knew them
     pub shown: Vec<ItemStack>,
     pub shown_cursor: ItemStack,
     pub state: i32,
 
     pub view: View,
-    /// Chunk, in dem andere diesen Spieler sehen, `None` = unsichtbar
+    /// Chunk in which others see this player, `None` = invisible
     pub cell: Option<ChunkPos>,
     pub own: Vec<(usize, usize)>,
     pub relay: Relay,
@@ -229,7 +229,7 @@ pub struct Player {
     pub ping: i32,
     pub keep_alive: Option<(i64, Instant)>,
     pub last_keep_alive: Instant,
-    /// Sieht die Leiste mit den Serverwerten
+    /// Sees the bar with the server values
     pub boss_bar: bool,
     pub active: u64,
     pub chat_credit: f32,
@@ -340,7 +340,7 @@ impl Player {
         Aabb::standing(self.pos, WIDTH, self.pose.height())
     }
 
-    /// Blickrichtung als Einheitsvektor.
+    /// View direction as a unit vector.
     pub fn direction(&self) -> [f64; 3] {
         let (yaw, pitch) = (f64::from(self.yaw).to_radians(), f64::from(self.pitch).to_radians());
         [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()]
@@ -358,7 +358,7 @@ impl Player {
         self.dead.is_none()
     }
 
-    /// Nimmt am Spiel teil: lebt und kann Dinge beruehren.
+    /// Takes part in the game: alive and able to touch things.
     pub fn present(&self) -> bool {
         self.dead.is_none() && self.mode != GameMode::Spectator
     }
@@ -384,7 +384,7 @@ impl Player {
         item.enchantments().iter().find(|(n, _)| rc_data::short(n) == name).map_or(0, |(_, level)| *level)
     }
 
-    /// Sichtbare Kennzeichen: Feuer, Schleichen, Sprinten, Schwimmen, unsichtbar, leuchtend.
+    /// Visible flags: fire, sneaking, sprinting, swimming, invisible, glowing.
     pub fn visible_flags(&self) -> u8 {
         u8::from(self.fire > 0)
             | u8::from(self.sneaking) << 1
@@ -394,7 +394,7 @@ impl Player {
             | u8::from(self.effects.level("glowing") > 0) << 6
     }
 
-    /// Alles, was andere ueber das Aussehen wissen muessen.
+    /// Everything others need to know about the appearance.
     pub fn metadata(&self) -> Buf {
         let mut meta = Meta::new(self.entity);
         if self.absorption > 0.0 {
@@ -412,7 +412,7 @@ impl Player {
             .finish()
     }
 
-    /// Ausruestung in der Reihenfolge des Pakets: Haende, Fuesse, Beine, Brust, Kopf.
+    /// Equipment in the order of the packet: hands, feet, legs, chest, head.
     pub fn equipment(&self) -> [&ItemStack; 6] {
         [
             self.hand(false),
@@ -434,11 +434,11 @@ impl Player {
         packets::abilities(flags, 0.05, 0.1)
     }
 
-    /// Legt so viel wie moeglich ins Inventar und laesst den Rest in `item`.
+    /// Puts as much as possible into the inventory and leaves the rest in `item`.
     pub fn collect(&mut self, item: &mut ItemStack) -> bool {
         let before = item.count;
         let limit = item.max_stack();
-        // Haende zuerst, dann angefangene Stapel, dann freie Plaetze.
+        // Hands first, then partial stacks, then free slots.
         let held = HOTBAR + self.held;
         let order = || [held, OFFHAND].into_iter().chain(HOTBAR..HOTBAR + 9).chain(MAIN..HOTBAR);
         for slot in order() {
@@ -455,7 +455,7 @@ impl Player {
     }
 
     pub fn to_nbt(&self, data: &GameData) -> Compound {
-        // Plaetze in der Datei: 0-8 Schnellleiste, 9-35 Rucksack.
+        // Slots in the file: 0-8 hotbar, 9-35 backpack.
         let mut inventory = vec![ItemStack::EMPTY; 36];
         inventory[..9].clone_from_slice(&self.items[HOTBAR..HOTBAR + 9]);
         inventory[9..].clone_from_slice(&self.items[MAIN..HOTBAR]);
@@ -509,10 +509,10 @@ impl Player {
         out
     }
 
-    /// Uebernimmt einen Spielstand. `false`, wenn er aus einer anderen Dimension stammt
-    /// und der Ort daher nicht gilt.
+    /// Takes over saved data. `false` if it comes from another dimension and the position is
+    /// therefore not valid.
     pub fn load_nbt(&mut self, data: &GameData, tag: &Compound) -> bool {
-        // Aus aelteren Versionen nur das Bekannte, denn gespeichert gilt alles als heutig.
+        // From older versions only what is known, because once saved everything counts as current.
         if tag.int("DataVersion") == Some(i64::from(data.data_version)) {
             self.kept = tag.clone();
             self.kept.0.retain(|(key, _)| !matches!(key.as_str(), "DeathTime" | "HurtTime"));
@@ -572,11 +572,11 @@ impl Player {
     }
 }
 
-/// Namen im Spielstand und Plaetze im Inventar
+/// Names in the saved data and slots in the inventory
 const EQUIPMENT: [(&str, usize); 5] =
     [("head", ARMOR), ("chest", ARMOR + 1), ("legs", ARMOR + 2), ("feet", ARMOR + 3), ("offhand", OFFHAND)];
 
-/// Alle Spieler auf dem Server. Eine [`Pid`] bleibt gueltig, solange jemand online ist.
+/// All players on the server. A [`Pid`] stays valid as long as someone is online.
 #[derive(Default)]
 pub struct Players {
     slots: Vec<Option<Box<Player>>>,
@@ -633,7 +633,7 @@ impl Players {
         self.entities.get(&entity).copied()
     }
 
-    /// Genauer Name zuerst, sonst ein eindeutiger Anfang.
+    /// Exact name first, otherwise an unambiguous beginning.
     pub fn by_name(&self, name: &str) -> Option<Pid> {
         if let Some((pid, _)) = self.iter().find(|(_, p)| p.name().eq_ignore_ascii_case(name)) {
             return Some(pid);
@@ -652,12 +652,12 @@ impl std::ops::Index<Pid> for Players {
     type Output = Player;
 
     fn index(&self, pid: Pid) -> &Player {
-        self.slots[pid].as_deref().expect("Spieler ist nicht mehr da")
+        self.slots[pid].as_deref().expect("Player is no longer there")
     }
 }
 
 impl std::ops::IndexMut<Pid> for Players {
     fn index_mut(&mut self, pid: Pid) -> &mut Player {
-        self.slots[pid].as_deref_mut().expect("Spieler ist nicht mehr da")
+        self.slots[pid].as_deref_mut().expect("Player is no longer there")
     }
 }

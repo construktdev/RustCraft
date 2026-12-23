@@ -1,4 +1,4 @@
-//! Merkmale im Gestein: Erze, Seen, Geoden, Verliese, Fossilien und Quellen.
+//! Features in the rock: ores, lakes, geodes, dungeons, fossils and springs.
 
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -17,16 +17,16 @@ use super::random::Random;
 use super::region::Region;
 use super::shape::{ALL, DOWN, EAST, FACES, HORIZONTAL, NORTH, SOUTH, UP, WEST, clockwise, face_of, opposite};
 use super::template::{Match, Processor, Settings, Template, Turn};
-use super::values::{Ints, field, float, int, int_or, list, text};
+use super::values::{Ints, field, float, int, int_or, list};
 use super::{MAX_Y, MIN_Y, block_state};
 
 type Result<T> = std::result::Result<T, String>;
 
 pub struct Ore {
-    /// Ersetzbare Bloecke und wozu sie werden
+    /// Replaceable blocks and what they become
     targets: Vec<(Match, u16)>,
     size: usize,
-    /// Wie oft ein Block an der Luft wegfaellt
+    /// How often a block exposed to air is dropped
     discard: f32,
 }
 
@@ -43,7 +43,7 @@ impl Ore {
         })
     }
 
-    /// Kugeln entlang der Ader, ohne die, die ganz in einer anderen liegen.
+    /// Spheres along the vein, without those lying entirely inside another.
     fn blobs(&self, random: &mut Random, from: [f64; 3], to: [f64; 3]) -> Vec<([f64; 3], f64)> {
         let size = self.size as f32;
         let mut blobs: Vec<([f64; 3], f64)> = (0..self.size)
@@ -144,7 +144,7 @@ impl Feature for Ore {
     }
 }
 
-/// Flache Scheiben aus Sand, Kies oder Lehm.
+/// Flat disks of sand, gravel or clay.
 pub struct Disk {
     states: Provider,
     target: Test,
@@ -189,7 +189,7 @@ impl Feature for Disk {
     }
 }
 
-/// Unterirdische oder offene Seen.
+/// Underground or open lakes.
 pub struct Lake {
     fluid: Provider,
     barrier: Provider,
@@ -211,7 +211,7 @@ impl Lake {
     }
 }
 
-/// 16 x 8 x 16 Felder, y laeuft am schnellsten, dann z.
+/// 16 x 8 x 16 cells, y runs fastest, then z.
 struct Basin(Vec<bool>);
 
 impl Basin {
@@ -247,7 +247,7 @@ impl Basin {
         (0..16).contains(&x) && (0..8).contains(&y) && (0..16).contains(&z) && self.0[Self::index(x, y, z)]
     }
 
-    /// Trockene Felder, die an den See grenzen.
+    /// Dry cells that border the lake.
     fn shore(&self) -> impl Iterator<Item = (i32, i32, i32)> {
         Self::cells().filter(|(x, y, z)| {
             let near = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)];
@@ -308,9 +308,9 @@ impl Feature for Lake {
     }
 }
 
-/// Hohlkugeln voller Amethyst.
+/// Hollow spheres full of amethyst.
 pub struct Geode {
-    /// Luft, Kristall, Kristall mit Knospen, Kalzit, Basalt
+    /// Air, crystal, crystal with buds, calcite, basalt
     filling: Provider,
     inner: Provider,
     alternate: Provider,
@@ -472,12 +472,13 @@ impl Feature for Geode {
     }
 }
 
-/// Dreht eine Truhe von der Wand weg.
+/// Turns a chest away from the wall.
 pub fn turn_chest(region: &Region<'_>, p: BlockPos, chest: u16) -> u16 {
     let data = region.tables.data;
     let wall = |face: usize| region.has(p.step(face), state_flags::FULL_OPAQUE);
     let mut walls = HORIZONTAL.into_iter().filter(|face| wall(*face));
-    // Eine Truhe daneben laesst die Ausrichtung, wie sie ist, solange davor hoechstens eine Wand steht.
+    // A chest next to it leaves the orientation as it is, as long as there is at most one wall in
+    // front of it.
     let mut seen = 0;
     for face in HORIZONTAL {
         if region.tables.is(region.get(p.step(face)), region.tables.blocks.chest) {
@@ -500,7 +501,7 @@ pub fn turn_chest(region: &Region<'_>, p: BlockPos, chest: u16) -> u16 {
     data.with(chest, "facing", FACES[facing])
 }
 
-/// Inhalt einer Truhe, der erst beim Fertigstellen ausgewuerfelt wird.
+/// Content of a chest that is only rolled on completion.
 pub fn sealed(id: &str, table: &str, seed: i64) -> Compound {
     Compound::new()
         .with("id", Nbt::String(format!("minecraft:{id}")))
@@ -662,7 +663,7 @@ impl Feature for Fossil {
     }
 }
 
-/// Einzelne Quelle in einer Felswand.
+/// Single spring in a rock face.
 pub struct Spring {
     fluid: u16,
     needs_floor: bool,
@@ -683,13 +684,13 @@ impl Spring {
     }
 }
 
-/// Der Block zu einem Fluessigkeitszustand. Eine fallende Quelle bleibt eine Quelle.
+/// The block for a fluid state. A falling source stays a source.
 fn fluid_block(library: &Library<'_>, json: &Value) -> Result<u16> {
     let blocks = library.tables.blocks;
     match rc_data::short(json["id"].as_str().or_else(|| json.as_str()).unwrap_or_default()) {
         "water" => Ok(blocks.water),
         "lava" => Ok(blocks.lava),
-        other => Err(format!("Unbekannte Fluessigkeit {other}")),
+        other => Err(format!("Unknown fluid {other}")),
     }
 }
 
@@ -711,7 +712,7 @@ impl Feature for Spring {
     }
 }
 
-/// Bemooste Felsbrocken.
+/// Mossy boulders.
 pub struct Blob {
     state: u16,
     ground: Test,
@@ -750,7 +751,7 @@ impl Feature for Blob {
     }
 }
 
-/// Magmabloecke am Grund ueberfluteter Hoehlen.
+/// Magma blocks on the floor of flooded caves.
 pub struct Magma {
     search: i32,
     radius: i32,

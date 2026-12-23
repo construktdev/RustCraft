@@ -1,15 +1,15 @@
-//! Verhalten der Blockarten: wie sie gesetzt werden, woran sie Halt finden und mit
-//! wem sie sich verbinden. Die Einordnung folgt aus Eigenschaften und Tags der
-//! Spieldaten, neue Bloecke derselben Bauart funktionieren dadurch ohne Zutun.
+//! Behavior of the block types: how they are placed, what supports them and what they connect to.
+//! The classification follows from properties and tags of the game data, so new blocks of the same
+//! class work without further effort.
 
 use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::BlockPos;
 
 use crate::world::World;
 
-/// Richtungen in der Reihenfolge der Blockseiten.
+/// Directions in the order of the block faces.
 pub const FACES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
-/// Himmelsrichtungen im Uhrzeigersinn ab Sueden, passend zum Blickwinkel.
+/// Compass directions clockwise from south, matching the yaw.
 const BY_YAW: [usize; 4] = [3, 4, 2, 5];
 
 pub const fn opposite(face: usize) -> usize {
@@ -25,7 +25,7 @@ pub fn face_of(name: &str) -> usize {
     FACES.iter().position(|f| *f == name).unwrap_or(2)
 }
 
-/// Waagerechte Drehung um 90 Grad, von oben gesehen im Uhrzeigersinn.
+/// Horizontal rotation by 90 degrees, clockwise when seen from above.
 fn clockwise(face: usize) -> usize {
     match face {
         2 => 5,
@@ -43,17 +43,17 @@ pub fn horizontal(yaw: f32) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Support {
     None,
-    /// Boden aus einer bestimmten Menge
+    /// Ground from a certain set
     Soil(Soil),
-    /// Geschlossene Oberseite darunter
+    /// Closed top face below
     Floor,
-    /// Irgendein Block darunter
+    /// Any block below
     Below,
-    /// Haelt sich an der Seite entgegen `facing`
+    /// Attached to the side opposite `facing`
     Wall,
-    /// Knoepfe, Hebel: Seite nach `face` und `facing`
+    /// Buttons, levers: side by `face` and `facing`
     Face,
-    /// Laternen: stehend oder haengend
+    /// Lanterns: standing or hanging
     Hanging,
     Cactus,
     Cane,
@@ -69,6 +69,9 @@ pub enum Soil {
     Dry,
     NetherWart,
     Mushroom,
+    Azalea,
+    BigDripleaf,
+    SmallDripleaf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,11 +91,11 @@ pub enum Pair {
     Bed,
 }
 
-/// Was ein Rechtsklick bewirkt.
+/// What a right-click does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Usage {
     None,
-    /// Tueren, Falltueren, Gatter von Hand
+    /// Doors, trapdoors, gates by hand
     Toggle,
     Lever,
     Button,
@@ -110,13 +113,13 @@ pub enum Usage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Growth {
     None,
-    /// Alter bis zum Hoechstwert
+    /// Age up to the maximum
     Crop,
     Sapling,
     Tall {
         max: i32,
     },
-    /// Gras und Myzel breiten sich aus
+    /// Grass and mycelium spread
     Spreading,
     Leaves,
     Farmland,
@@ -124,7 +127,7 @@ pub enum Growth {
     SnowLayer,
 }
 
-/// Was Bloecke Spielern antun, die sie beruehren.
+/// What blocks do to players who touch them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hazard {
     None,
@@ -144,21 +147,21 @@ pub struct Traits {
     pub growth: Growth,
     pub hazard: Hazard,
     pub falls: bool,
-    /// Wird von Fluessigkeiten weggespuelt
+    /// Washed away by fluids
     pub washes: bool,
     pub waterloggable: bool,
     pub leaves: bool,
     pub climbable: bool,
 }
 
-/// Arbeitsschritte einer Axt
+/// Uses of an axe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cut {
-    /// Rinde entfernen
+    /// Strip bark
     Strip,
-    /// Eine Stufe Patina abkratzen
+    /// Scrape off one level of patina
     Scrape,
-    /// Wachs entfernen
+    /// Remove wax
     Unwax,
 }
 
@@ -167,6 +170,9 @@ pub struct Tables {
     vegetation: BlockSet,
     crops: BlockSet,
     dry: BlockSet,
+    azalea: BlockSet,
+    big_dripleaf: BlockSet,
+    small_dripleaf: BlockSet,
     cactus: BlockSet,
     cane: BlockSet,
     leaf_anchor: BlockSet,
@@ -174,13 +180,13 @@ pub struct Tables {
     pub farmland_from: BlockSet,
     pub path_from: BlockSet,
     pub logs: BlockSet,
-    /// Was eine Axt aus einem Block macht
+    /// What an axe turns a block into
     pub cuts: Vec<Option<(u16, Cut)>>,
-    /// Gewachste Form eines Blocks
+    /// Waxed form of a block
     pub waxed: Vec<Option<u16>>,
 }
 
-/// Name des Blocks, den eine Axt hinterlaesst. Nicht jeder davon existiert.
+/// Name of the block an axe leaves behind. Not every one of them exists.
 fn cut(name: &str) -> (String, Cut) {
     if let Some(rest) = name.strip_prefix("waxed_") {
         return (rest.to_owned(), Cut::Unwax);
@@ -198,6 +204,8 @@ fn cut(name: &str) -> (String, Cut) {
 impl Tables {
     pub fn new(data: &GameData) -> Self {
         let set = |name: &str| data.block_set(name);
+        let [azalea, big_dripleaf, small_dripleaf] =
+            ["supports_azalea", "supports_big_dripleaf", "supports_small_dripleaf"].map(set);
         let sets = [
             "supports_vegetation",
             "supports_crops",
@@ -220,6 +228,9 @@ impl Tables {
             vegetation,
             crops,
             dry,
+            azalea,
+            big_dripleaf,
+            small_dripleaf,
             cactus,
             cane,
             leaf_anchor,
@@ -277,7 +288,11 @@ fn classify(data: &GameData) -> Vec<Traits> {
                 | "torchflower_crop"
                 | "pitcher_crop" => Support::Soil(Soil::Crops),
                 "short_grass" | "fern" | "sweet_berry_bush" | "pink_petals" | "wildflowers" | "bush"
-                | "firefly_bush" | "leaf_litter" => Support::Soil(Soil::Vegetation),
+                | "firefly_bush" => Support::Soil(Soil::Vegetation),
+                "azalea" | "flowering_azalea" => Support::Soil(Soil::Azalea),
+                "big_dripleaf" | "big_dripleaf_stem" => Support::Soil(Soil::BigDripleaf),
+                "small_dripleaf" => Support::Soil(Soil::SmallDripleaf),
+                "leaf_litter" => Support::Floor,
                 "tall_seagrass" => Support::Seagrass,
                 _ if crops.contains(id) => Support::Soil(Soil::Crops),
                 _ if pair == Pair::Plant => Support::Soil(Soil::Vegetation),
@@ -315,7 +330,7 @@ fn classify(data: &GameData) -> Vec<Traits> {
             };
             let usage = match name {
                 _ if name.ends_with("_door") || name.ends_with("trapdoor") => {
-                    // Eisentueren oeffnen nur mit Redstone.
+                    // Iron doors only open with redstone.
                     let by_hand = wooden_doors.contains(id) || !name.starts_with("iron_");
                     if by_hand { Usage::Toggle } else { Usage::None }
                 }
@@ -364,7 +379,10 @@ fn classify(data: &GameData) -> Vec<Traits> {
                 hazard,
                 falls,
                 washes: washed.contains(id)
-                    || support != Support::None && data.collision(state).is_empty() && !name.ends_with("sign"),
+                    || support != Support::None
+                        && data.collision(state).is_empty()
+                        && !block.has("waterlogged")
+                        && !name.ends_with("sign"),
                 waterloggable: block.has("waterlogged"),
                 leaves: leaves.contains(id),
                 climbable: climbable.contains(id),
@@ -373,7 +391,7 @@ fn classify(data: &GameData) -> Vec<Traits> {
         .collect()
 }
 
-/// Umstaende, unter denen ein Block gesetzt wird.
+/// Circumstances under which a block is placed.
 #[derive(Clone, Copy, Debug)]
 pub struct Placing {
     pub clicked: BlockPos,
@@ -393,13 +411,13 @@ impl World {
         self.data.block_of[usize::from(self.block(pos))]
     }
 
-    /// Haelt der Block bei `pos` etwas, das von aussen an seiner Seite `face` haengt?
+    /// Does the block at `pos` hold something attached from outside to its face `face`?
     fn holds(&self, tables: &Tables, pos: BlockPos, face: usize) -> bool {
         let state = self.block(pos);
         self.data.is_sturdy(state, face) && !tables.of(self.data, state).leaves
     }
 
-    /// Ort und Zustaende, die ein Item aus `block` hier ergibt. `None`, wenn es nicht passt.
+    /// Position and states that an item for `block` results in here. `None` if it does not fit.
     pub fn placement(
         &self,
         tables: &Tables,
@@ -411,7 +429,7 @@ impl World {
         let clicked = self.get(placing.clicked)?;
         let clicked_block = data.block_of[usize::from(clicked)];
 
-        // Stapelbares im selben Feld: Stufen, Schnee, Kerzen, Blueten
+        // Stackable in the same cell: slabs, snow, candles, petals
         if clicked_block == block
             && let Some(state) = self.stack_onto(clicked, placing)
         {
@@ -435,7 +453,7 @@ impl World {
 
         let wall_state = wall_block.map(|b| data.blocks[usize::from(b)].default_state);
         let base = data.blocks[usize::from(block)].default_state;
-        // Fackeln und Schilder: an Waenden die Wandform, sonst stehend.
+        // Torches and signs: the wall form on walls, otherwise standing.
         let candidates = match wall_state {
             Some(wall) if face >= 2 => [Some(wall), Some(base)],
             Some(_) if face == 0 => [None, None],
@@ -474,7 +492,7 @@ impl World {
         None
     }
 
-    /// Erhoeht mehrteilige Bloecke um eine Stufe, sofern moeglich.
+    /// Raises multi-part blocks by one level if possible.
     fn stack_onto(&self, state: u16, placing: &Placing) -> Option<u16> {
         let data = self.data;
         if let Some(kind) = data.prop(state, "type")
@@ -497,7 +515,7 @@ impl World {
         None
     }
 
-    /// Ausrichtung nach Blick, angeklickter Seite und Trefferpunkt.
+    /// Orientation by view, clicked face and hit point.
     fn orient(&self, tables: &Tables, base: u16, pos: BlockPos, face: usize, placing: &Placing) -> u16 {
         let data = self.data;
         let block = data.block(base);
@@ -582,7 +600,7 @@ impl World {
         state
     }
 
-    /// Tueren schlagen zur geschlossenen Seite hin an und bilden Fluegeltueren.
+    /// Doors hinge towards the closed side and form double doors.
     fn door_hinge(&self, tables: &Tables, pos: BlockPos, look: usize, door: u16, placing: &Placing) -> &'static str {
         let (right, left) = (clockwise(look), opposite(clockwise(look)));
         let is_door = |side: usize| {
@@ -601,7 +619,7 @@ impl World {
             n if n > 0 => "right",
             n if n < 0 => "left",
             _ => {
-                // Unentschieden: die angeklickte Haelfte gibt den Ausschlag.
+                // Undecided: the clicked half tips the scales.
                 let [x, _, z] = placing.cursor;
                 let right_half = match look {
                     2 => x > 0.5,
@@ -632,7 +650,7 @@ impl World {
         state
     }
 
-    /// Position der anderen Haelfte einer Doppeltruhe.
+    /// Position of the other half of a double chest.
     pub fn chest_partner(&self, pos: BlockPos) -> Option<BlockPos> {
         let state = self.block(pos);
         let facing = face_of(self.data.prop(state, "facing")?);
@@ -644,7 +662,7 @@ impl World {
         .filter(|other| self.block_id_at(*other) == self.block_id_at(pos))
     }
 
-    /// Findet dieser Block an dieser Stelle Halt?
+    /// Does this block find support at this position?
     pub fn supported(&self, tables: &Tables, pos: BlockPos, state: u16) -> bool {
         let data = self.data;
         let below = pos.offset(0, -1, 0);
@@ -664,6 +682,15 @@ impl World {
                 Soil::Crops => tables.crops.contains(ground),
                 Soil::Dry => tables.dry.contains(ground),
                 Soil::NetherWart => data.blocks[usize::from(ground)].short_name() == "soul_sand",
+                Soil::Azalea => tables.azalea.contains(ground),
+                Soil::BigDripleaf => {
+                    let name = data.blocks[usize::from(ground)].short_name();
+                    tables.big_dripleaf.contains(ground) || name == "big_dripleaf" || name == "big_dripleaf_stem"
+                }
+                Soil::SmallDripleaf => {
+                    let wet = self.waterlogged(state) || data.fluid[usize::from(self.block(pos))] == 1;
+                    tables.small_dripleaf.contains(ground) || wet && tables.vegetation.contains(ground)
+                }
                 Soil::Mushroom => data.is_full_cube(self.block(below)),
             },
             Support::Floor => self.holds(tables, below, 1),
@@ -725,7 +752,7 @@ impl World {
         self.data.prop(state, "waterlogged") == Some("true")
     }
 
-    /// Passt Zaeune, Mauern, Scheiben und Treppen an ihre Nachbarn an.
+    /// Adapts fences, walls, panes and stairs to their neighbors.
     pub fn connected(&self, tables: &Tables, pos: BlockPos, state: u16) -> u16 {
         let data = self.data;
         let kind = tables.of(data, state).connect;
@@ -766,7 +793,7 @@ impl World {
         let traits = tables.of(data, state);
         let block = data.block_of[usize::from(state)];
         if tables.gates.contains(block) && kind != Connect::Pane {
-            // Gatter schliessen nur quer zu ihrer Blickrichtung an.
+            // Gates only connect across their facing direction.
             let facing = face_of(data.prop(state, "facing").unwrap_or("north"));
             return facing / 2 != face / 2;
         }
@@ -793,7 +820,7 @@ impl World {
             matching.then(|| face_of(data.prop(other, "facing").unwrap_or("north")))
         };
         let left = opposite(clockwise(facing));
-        // Eine gleich ausgerichtete Treppe daneben haelt die Kante gerade.
+        // A stair next to it with the same orientation keeps the edge straight.
         let free = |face: usize| stairs(face) != Some(facing);
         if let Some(behind) = stairs(facing)
             && behind / 2 != facing / 2
@@ -810,7 +837,7 @@ impl World {
         "straight"
     }
 
-    /// Abstand von Laub zum naechsten Stamm, 7 = zu weit.
+    /// Distance of leaves to the nearest log, 7 = too far.
     pub fn leaf_distance(&self, tables: &Tables, pos: BlockPos) -> i32 {
         let near = |face| {
             let at = step(pos, face);

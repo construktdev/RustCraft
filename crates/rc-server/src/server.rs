@@ -1,4 +1,4 @@
-//! Der Spieltakt: 20-mal je Sekunde Eingaben, Spieler, Welt und Ausgabe.
+//! The game loop: input, players, world and output 20 times per second.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -30,19 +30,19 @@ use crate::player::{GameMode, Player, Players, Relay};
 use crate::plugins::Plugins;
 use crate::pool::{Pool, Priority};
 use crate::recipes::Recipes;
-use crate::spawning::{Census, Habitat};
+use crate::spawning::{Census, Habitat, Lairs};
 use crate::tracker::{Body, Tracker};
 use crate::view::{View, square};
 use crate::world::{Effect, Pid, World};
 
 pub const TICK: Duration = Duration::from_millis(50);
-/// Mehr Beitritte je Tick wuerden den Takt spuerbar bremsen.
+/// More joins per tick would noticeably slow down the loop.
 const JOINS_PER_TICK: usize = 12;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
 pub const OVERWORLD: &str = "minecraft:overworld";
 
-/// Haeufig gebrauchte Kennungen aus den Registries.
+/// Frequently used IDs from the registries.
 pub struct Ids {
     pub player: i32,
     pub item: i32,
@@ -55,7 +55,7 @@ pub struct Ids {
 impl Ids {
     fn new(data: &GameData) -> Result<Self, String> {
         let find = |registry: &str, name: &str| {
-            data.registry_id(registry, name).ok_or_else(|| format!("{registry}: {name} fehlt in den Spieldaten"))
+            data.registry_id(registry, name).ok_or_else(|| format!("{registry}: {name} is missing from the game data"))
         };
         let entity = |name| find("minecraft:entity_type", name);
         Ok(Self {
@@ -69,33 +69,33 @@ impl Ids {
     }
 }
 
-/// Kennung der Leiste mit den Serverwerten. Sie muss nur je Client eindeutig sein.
+/// ID of the bar with the server values. It only has to be unique per client.
 const BOSS_BAR: Uuid = Uuid(0x5275_7374_4372_6166_7442_6f73_7342_6172);
 
-/// Laufzeitmessung fuer `/tps` und `/mspt`.
+/// Timing for `/tps` and `/mspt`.
 pub struct Stats {
-    /// Dauer der letzten Ticks
+    /// Duration of the last ticks
     ticks: VecDeque<Duration>,
-    /// Dauer von je 20 Ticks samt Wartezeit
+    /// Duration of 20 ticks each, including waiting time
     seconds: VecDeque<Duration>,
     mark: Instant,
     count: u32,
     pub started: Instant,
-    /// Gleitendes Mittel je Abschnitt des Ticks in Millisekunden
+    /// Moving average per section of the tick in milliseconds
     phases: [f64; PHASES.len()],
 }
 
-/// Abschnitte eines Ticks in der Reihenfolge, in der sie laufen.
+/// Sections of a tick in the order in which they run.
 const PHASES: [&str; 9] = [
-    "Beitritte und Chunks",
-    "Erweiterungen",
-    "Eingaben",
-    "Spieler",
-    "Welt",
-    "Entitaeten",
-    "Bewegung und Bloecke senden",
-    "Sicht und Chunks senden",
-    "Fenster und Versand",
+    "Joins and chunks",
+    "Extensions",
+    "Input",
+    "player",
+    "World",
+    "Entities",
+    "Sending movement and blocks",
+    "Sending view and chunks",
+    "Windows and dispatch",
 ];
 
 impl Stats {
@@ -111,7 +111,7 @@ impl Stats {
         }
     }
 
-    /// Verbucht die Zeit seit `mark` und beginnt den naechsten Abschnitt.
+    /// Records the time since `mark` and begins the next section.
     fn lap(&mut self, phase: usize, mark: &mut Instant) {
         let now = Instant::now();
         let spent = now.duration_since(std::mem::replace(mark, now)).as_secs_f64() * 1000.0;
@@ -138,14 +138,14 @@ impl Stats {
         }
     }
 
-    /// Ticks je Sekunde im Schnitt der letzten `seconds` Sekunden.
+    /// Ticks per second averaged over the last `seconds` seconds.
     pub fn tps(&self, seconds: usize) -> f64 {
         let recent = self.seconds.iter().rev().take(seconds);
         let (count, total) = recent.fold((0u32, Duration::ZERO), |(n, sum), d| (n + 1, sum + *d));
         if count == 0 { 20.0 } else { (f64::from(count) * 20.0 / total.as_secs_f64()).min(20.0) }
     }
 
-    /// Mittel, 95. Perzentil und Hoechstwert der letzten `ticks` Ticks in Millisekunden.
+    /// Mean, 95th percentile and maximum of the last `ticks` ticks in milliseconds.
     pub fn mspt(&self, ticks: usize) -> (f64, f64, f64) {
         let mut recent: Vec<f64> = self.ticks.iter().rev().take(ticks).map(|d| d.as_secs_f64() * 1000.0).collect();
         if recent.is_empty() {
@@ -157,7 +157,7 @@ impl Stats {
     }
 }
 
-/// Schreibt Spielstaende im Hintergrund, je Spieler immer den neuesten zuletzt.
+/// Writes player data in the background, for each player always the newest last.
 pub struct Saves {
     storage: Arc<Storage>,
     pending: Mutex<FxHashMap<Uuid, Compound>>,
@@ -172,17 +172,16 @@ impl Saves {
     }
 
     fn write(&self, id: Uuid) {
-        // Erst sperren, dann den Stand holen: ein aelterer Auftrag kann so nie den
-        // neueren ueberschreiben.
+        // Lock first, then fetch the data: that way an older job can never overwrite the newer one.
         let _guard = self.shards[(id.0 % 16) as usize].lock();
         let Some(state) = self.pending.lock().remove(&id) else { return };
         if let Err(e) = self.storage.save_player(id, state) {
-            crate::error!("Spielstand {id} nicht gespeichert: {e}");
+            crate::error!("Player data {id} not saved: {e}");
         }
     }
 }
 
-/// Wechsel einer Entitaet in einen anderen Chunk, nach dem Versand abzuarbeiten.
+/// Move of an entity into another chunk, to be processed after sending.
 pub struct Move {
     body: Body,
     id: i32,
@@ -190,7 +189,7 @@ pub struct Move {
     to: ChunkPos,
 }
 
-/// Begrenzt den Aufwand fuer Wegfindung je Tick.
+/// Limits the effort for pathfinding per tick.
 const MAX_ROUTES: u32 = 12;
 
 pub struct Server {
@@ -206,8 +205,9 @@ pub struct Server {
     pub players: Players,
     pub entities: Entities,
     pub habitats: Vec<Habitat>,
+    pub lairs: Lairs,
     pub census: Census,
-    /// So viele Wege duerfen Wesen in diesem Tick noch suchen.
+    /// Creatures may still search for this many paths in this tick.
     pub routes: u32,
     pub tracker: Tracker,
     pub moves: Vec<Move>,
@@ -219,12 +219,12 @@ pub struct Server {
     pub furnaces: FxHashSet<BlockPos>,
     pub stop: Option<String>,
     pub dir: PathBuf,
-    /// Skripte zu Beginn des naechsten Ticks neu laden
+    /// Reload scripts at the beginning of the next tick
     pub reload_plugins: bool,
-    /// Gerade laeuft ein Haken einer Erweiterung.
+    /// A hook of an extension is currently running.
     pub plugins_busy: bool,
     joining: VecDeque<Box<Join>>,
-    /// Spielstaende kuerzlich Gegangener. Neuer als alles, was noch von der Platte kommt.
+    /// Saved data of players who left recently. Newer than anything still coming from the disk.
     recent: FxHashMap<Uuid, (u64, Compound)>,
     saves: Arc<Saves>,
     simulated: Vec<ChunkPos>,
@@ -267,6 +267,7 @@ impl Server {
             players: Players::default(),
             entities: Entities::default(),
             habitats: Habitat::load(parts.data),
+            lairs: Lairs::load(parts.data),
             census: Census::default(),
             routes: 0,
             tracker: Tracker::new(threshold),
@@ -289,14 +290,14 @@ impl Server {
         };
         server.world.tick = server.level.age.unsigned_abs();
         server.tree = (0..=4).map(|level| server.command_tree(level)).collect();
-        // Die Umgebung des Einstiegspunkts bleibt dauerhaft geladen.
+        // The surroundings of the spawn point stay loaded permanently.
         let radius = server.config.settings.performance.pregenerate_spawn_radius;
         let center = ChunkPos::of(server.level.spawn);
         square(center, radius.clamp(0, 32)).for_each(|pos| server.world.retain(pos));
         Ok(server)
     }
 
-    /// Chunks, in denen gerade etwas geschieht.
+    /// Chunks in which something is currently happening.
     pub fn simulated(&mut self) -> &mut Vec<ChunkPos> {
         &mut self.simulated
     }
@@ -306,7 +307,7 @@ impl Server {
         self.next_entity
     }
 
-    /// Bereitet die Umgebung des Einstiegspunkts vor, bevor Spieler kommen.
+    /// Prepares the surroundings of the spawn point before players arrive.
     pub fn prepare(&mut self) {
         let radius = self.config.settings.performance.pregenerate_spawn_radius.clamp(0, 32);
         let center = ChunkPos::of(self.level.spawn);
@@ -322,14 +323,14 @@ impl Server {
             }
         }
         self.settle_chunks();
-        info!("Einstiegsbereich bereit: {total} Chunks in {:.2} s", start.elapsed().as_secs_f64());
+        info!("Spawn area ready: {total} chunks in {:.2} s", start.elapsed().as_secs_f64());
     }
 
     pub fn run(&mut self) {
         let mut next = Instant::now();
         (self.stats.mark, self.stats.count) = (next, 0);
-        // Ein eigener Faden weckt auf die Millisekunde genau. Das Warten auf den
-        // Ereigniskanal allein waere unter Windows nur auf etwa 15 ms genau.
+        // A dedicated thread wakes up with millisecond accuracy. Waiting on the event channel alone
+        // would only be accurate to about 15 ms on Windows.
         let (wake, woken) = bounded::<()>(1);
         let running = Arc::new(AtomicBool::new(true));
         let ticker = std::thread::spawn({
@@ -349,7 +350,7 @@ impl Server {
             let start = Instant::now();
             if start.saturating_duration_since(next) > Duration::from_secs(3) {
                 let behind = start.duration_since(next).as_millis() / 50;
-                warning!("Der Server kommt nicht hinterher und ueberspringt {behind} Ticks");
+                warning!("The server cannot keep up and skips {behind} ticks");
                 next = start;
             }
             self.tick();
@@ -379,7 +380,7 @@ impl Server {
             Event::Console(line) => self.execute(&mut Source::Console, &line),
             Event::Remote { command, reply } => self.execute(&mut Source::Remote(reply), &command),
             Event::Task(task) => task(self),
-            Event::Stop => self.stop = Some("Server wird beendet".into()),
+            Event::Stop => self.stop = Some("Stopping the server".into()),
         }
     }
 
@@ -387,7 +388,7 @@ impl Server {
         let start = Instant::now();
         while let Ok(event) = self.events.try_recv() {
             self.handle(event);
-            // Bei Ueberlast nicht den ganzen Tick mit Ergebnissen verbringen.
+            // Under overload, do not spend the whole tick on results.
             if start.elapsed() > TICK / 4 {
                 break;
             }
@@ -442,7 +443,7 @@ impl Server {
         self.stats.lap(8, &mut mark);
     }
 
-    /// Setzt die gesammelten Folgen von Blockaenderungen um.
+    /// Carries out the collected consequences of block changes.
     fn apply_effects(&mut self) {
         for effect in std::mem::take(&mut self.world.effects) {
             match effect {
@@ -462,7 +463,7 @@ impl Server {
         }
     }
 
-    /// Nimmt neu geladene Chunks in Betrieb und raeumt hinter entladenen auf.
+    /// Puts newly loaded chunks into operation and cleans up after unloaded ones.
     fn settle_chunks(&mut self) {
         for pos in std::mem::take(&mut self.world.arrived) {
             self.restore_entities(pos);
@@ -491,8 +492,8 @@ impl Server {
         if tick.is_multiple_of(20) || self.simulated.is_empty() {
             self.world.simulated(&mut self.simulated);
         }
-        // Je Tick ein Viertel der Chunks mit vierfacher Zahl an Versuchen: gleiche
-        // Wachstumsrate bei deutlich weniger Speicherzugriffen.
+        // A quarter of the chunks per tick with four times the number of attempts: the same growth
+        // rate with far fewer memory accesses.
         let quarter = (tick % 4) as usize;
         let chunks: Vec<ChunkPos> = self.simulated.iter().skip(quarter).step_by(4).copied().collect();
         let picks = self.level.rules.random_tick_speed.min(4096) * 4;
@@ -523,7 +524,7 @@ impl Server {
         packets::time(self.level.age, self.ids.clock, self.level.clock, rate)
     }
 
-    /// Schickt Blockaenderungen an alle, die den Chunk haben.
+    /// Sends block changes to everyone who has the chunk.
     fn publish_blocks(&mut self) {
         let threshold = self.config.compression_threshold;
         for (pos, updates) in self.world.collect_changes() {
@@ -539,7 +540,7 @@ impl Server {
         }
     }
 
-    /// Meldet Bewegung und Aussehen aller Spieler an ihre Beobachter.
+    /// Reports movement and appearance of all players to their viewers.
     fn relay_players(&mut self) {
         let tick = self.world.tick;
         for pid in self.players.ids() {
@@ -561,7 +562,7 @@ impl Server {
                 player.worn[usize::from(*i)] = worn[usize::from(*i)].clone();
             }
             let alone = self.tracker.watchers(cell).len() <= 1;
-            // Jeder zweite Tick genuegt, der Client gleitet zwischen den Punkten.
+            // Every second tick is enough, the client glides between the points.
             let due = (tick + pid as u64).is_multiple_of(2);
             if alone {
                 player.relay = next;
@@ -594,14 +595,14 @@ impl Server {
         }
     }
 
-    /// Pakete, die eine Bewegung von `last` nach `next` beschreiben.
+    /// Packets that describe a movement from `last` to `next`.
     pub fn move_packets(&self, entity: i32, last: &Relay, next: &Relay, yaw: f32, pitch: f32) -> Vec<Buf> {
         let ids = &self.data.packets.play_out;
         let delta: [i64; 3] = std::array::from_fn(|i| next.pos[i] - last.pos[i]);
         let turned = (next.yaw, next.pitch) != (last.yaw, last.pitch);
         let mut out = Vec::with_capacity(2);
         if delta.iter().any(|d| d.abs() > 32_000) {
-            // Zu weit fuer eine Differenz: vollstaendiger Ort
+            // Too far for a difference: complete position
             out.push(self.sync_packet(entity, next.position(), yaw, pitch, next.ground));
         } else if delta != [0; 3] {
             let mut packet = Buf::new();
@@ -650,10 +651,10 @@ impl Server {
         out.freeze()
     }
 
-    /// Bringt nach allen Bewegungen in Ordnung, wer wen sieht.
+    /// After all movements, sorts out who sees whom.
     fn update_sight(&mut self) {
-        // Erst wandern die Sichtbaren, danach die Beobachter. Vor dem zweiten Schritt
-        // kennt dadurch jeder Client genau die Mitglieder seiner alten Umgebung.
+        // First the visible ones move, then the viewers. Before the second step every client
+        // therefore knows exactly the members of its old surroundings.
         for step in std::mem::take(&mut self.moves) {
             let exists = match step.body {
                 Body::Entity(index) => self.entities.get(index).is_some_and(|e| e.id == step.id),
@@ -726,7 +727,7 @@ impl Server {
         }
     }
 
-    /// Meldet einen Wechsel an alle, fuer die etwas erscheint oder verschwindet.
+    /// Reports a move to everyone for whom something appears or disappears.
     fn transfer(&mut self, body: Body, id: i32, from: Option<ChunkPos>, to: Option<ChunkPos>) {
         let seen = |tracker: &Tracker, pos: Option<ChunkPos>| -> Vec<Pid> {
             pos.map_or_else(Vec::new, |pos| tracker.watchers(pos).to_vec())
@@ -759,7 +760,7 @@ impl Server {
     }
 
     fn stream_chunks(&mut self) {
-        // Reihum anfangen, damit bei Gedraenge nicht immer dieselben zuerst dran sind.
+        // Start in rotation, so that in a crowd it is not always the same ones who go first.
         let ids = self.players.ids();
         let start = if ids.is_empty() { 0 } else { self.world.tick as usize % ids.len() };
         for pid in ids[start..].iter().chain(&ids[..start]) {
@@ -805,7 +806,7 @@ impl Server {
         let mut out = Vec::new();
         for (pid, player) in self.players.iter_mut() {
             match player.keep_alive {
-                Some((_, sent)) if now.duration_since(sent) > TIMEOUT => out.push((pid, "Zeitueberschreitung")),
+                Some((_, sent)) if now.duration_since(sent) > TIMEOUT => out.push((pid, "Timed out")),
                 None if now.duration_since(player.last_keep_alive) > KEEP_ALIVE => {
                     let id = rand::random::<i64>();
                     player.keep_alive = Some((id, now));
@@ -815,13 +816,13 @@ impl Server {
                 _ => {}
             }
             if idle > 0 && tick - player.active > idle && player.level == 0 {
-                out.push((pid, "Du warst zu lange untaetig"));
+                out.push((pid, "You were idle for too long"));
             }
         }
         for (pid, reason) in out {
             self.kick(pid, &Text::new(reason));
         }
-        // Alle 30 Sekunden die Verbindungsqualitaet in der Spielerliste auffrischen.
+        // Refresh the connection quality in the player list every 30 seconds.
         if tick % 600 == 0 && !self.players.is_empty() {
             let mut packet = packets::info_update(0x10, self.players.len());
             for (_, player) in self.players.iter() {
@@ -832,7 +833,7 @@ impl Server {
         }
     }
 
-    /// Setzt die Messwerte des Servers in einen Text aus den Einstellungen ein.
+    /// Inserts the server's measurements into a text from the settings.
     fn fill_figures(&self, text: &str) -> String {
         let memory = memory_stats::memory_stats().map_or(0, |stats| stats.physical_mem);
         text.replace("{online}", &self.players.len().to_string())
@@ -842,14 +843,14 @@ impl Server {
             .replace("{ram}", &(memory >> 20).to_string())
     }
 
-    /// Leiste mit den Serverwerten. Fuellung und Farbe folgen der Tickrate.
+    /// Bar with the server values. Fill and color follow the tick rate.
     fn update_boss_bar(&mut self) {
         if self.players.is_empty() {
             return;
         }
         let text = &self.config.settings.chat.boss_bar;
         if text.is_empty() {
-            // Erst nach einem `/reload` kann noch jemand eine Leiste sehen.
+            // Someone can still see a bar only after a `/reload`.
             for (_, player) in self.players.iter_mut().filter(|(_, p)| p.boss_bar) {
                 player.boss_bar = false;
                 player.out.send(packets::boss_bar_hide(BOSS_BAR));
@@ -887,7 +888,7 @@ impl Server {
         let threshold = self.config.compression_threshold;
         let build = |ping: i32| link::shared(threshold, &packets::tab_list(&fill(&header, ping), &fill(&footer, ping)));
         if personal {
-            // Gleiche Pings ergeben dasselbe Paket.
+            // Equal pings result in the same packet.
             let mut cache: FxHashMap<i32, bytes::Bytes> = FxHashMap::default();
             let pings: Vec<(Pid, i32)> = self.players.iter().map(|(pid, p)| (pid, p.ping)).collect();
             let frames: Vec<_> = pings
@@ -905,9 +906,9 @@ impl Server {
         }
     }
 
-    // ---- Nachrichten --------------------------------------------------------------
+    // ---- Messages -----------------------------------------------------------------
 
-    /// Schickt ein Paket an alle Spieler.
+    /// Sends a packet to all players.
     pub fn broadcast(&mut self, payload: &[u8]) {
         let frame = link::shared(self.config.compression_threshold, payload);
         for (_, player) in self.players.iter_mut() {
@@ -915,7 +916,7 @@ impl Server {
         }
     }
 
-    /// Nachricht an alle und ins Protokoll.
+    /// Message to everyone and to the log.
     pub fn announce(&mut self, text: &Text) {
         info!("{}", text.ansi());
         self.broadcast(&packets::system_chat(text, false));
@@ -930,11 +931,11 @@ impl Server {
 
     pub fn sound_id(&self, name: &str) -> Option<i32> {
         let id = self.data.registry_id("minecraft:sound_event", &format!("minecraft:{name}"));
-        debug_assert!(id.is_some(), "unbekannter Klang {name}");
+        debug_assert!(id.is_some(), "unknown sound {name}");
         id
     }
 
-    /// Klang eines Blocks fuer alle in der Naehe.
+    /// Sound of a block for everyone nearby.
     pub fn block_sound(&mut self, pos: BlockPos, id: i32, volume: f32, pitch: f32) {
         let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
         let seed = self.rng.next_u64() as i64;
@@ -942,7 +943,7 @@ impl Server {
         self.tracker.emit(ChunkPos::of(pos), &packet);
     }
 
-    // ---- Kommen und Gehen -----------------------------------------------------------
+    // ---- Coming and going -----------------------------------------------------------
 
     fn join(&mut self, join: Join) {
         if join.link.is_closed() {
@@ -952,10 +953,10 @@ impl Server {
         let same = |p: &Player| p.profile.id == id || p.name().eq_ignore_ascii_case(&join.profile.name);
         let double: Vec<Pid> = self.players.iter().filter(|(_, p)| same(p)).map(|(pid, _)| pid).collect();
         for old in double {
-            self.kick(old, &Text::new("Du hast dich von einem anderen Ort aus angemeldet"));
+            self.kick(old, &Text::new("You logged in from another location"));
         }
         let level = self.access.read().level(id);
-        // Was gerade erst gespeichert wurde, ist neuer als der Stand von der Platte.
+        // What has only just been saved is newer than the data from the disk.
         let saved = self.recent.remove(&id).map(|(_, state)| state).or_else(|| join.saved.clone());
         let entity = self.next_entity_id();
         let mut player = Player::new(entity, &join, level, self.config.compression_threshold, self.world.tick);
@@ -964,7 +965,7 @@ impl Server {
             player.mode = GameMode::parse(&self.config.game_mode).unwrap_or(GameMode::Survival);
         }
         if player.health <= 0.0 {
-            // Wer tot gegangen ist, beginnt am Einstiegspunkt.
+            // Whoever left dead starts at the spawn point.
             (player.health, player.food, player.saturation, player.fire) = (20.0, 20, 5.0, 0);
         } else if placed {
             player.ground = true;
@@ -974,11 +975,11 @@ impl Server {
             player.yaw = self.level.spawn_yaw;
         }
         player.flying &= player.mode.may_fly();
-        let ip = if self.config.log_ips { player.link.addr.to_string() } else { "<IP verborgen>".into() };
+        let ip = if self.config.log_ips { player.link.addr.to_string() } else { "<IP hidden>".into() };
         let at = player.block();
         let pid = self.players.insert(player);
         self.welcome(pid);
-        info!("{}[{ip}] ist beigetreten ({at}, Entitaet {entity})", join.profile.name);
+        info!("{}[{ip}] joined ({at}, entity {entity})", join.profile.name);
         let message = self.config.settings.chat.join_message.replace("{name}", &join.profile.name);
         if !message.is_empty() {
             self.broadcast(&packets::system_chat(&Text::legacy(&message), false));
@@ -986,7 +987,7 @@ impl Server {
         self.with_plugins(|plugin, server| plugin.on_join(server, pid));
     }
 
-    /// Alle Pakete, die ein Client zum Einstieg braucht.
+    /// All packets a client needs to enter the game.
     fn welcome(&mut self, pid: Pid) {
         let radius = self.config.view_distance;
         let mut login = Vec::with_capacity(128);
@@ -1019,7 +1020,7 @@ impl Server {
         let out = &mut player.out;
         out.send(abilities);
         out.send(packets::held_slot(player.held));
-        // Stufe 0 bis 4 schaltet im Client etwa den Spielmoduswechsler frei.
+        // Levels 0 to 4 unlock the game mode switcher in the client, for example.
         out.send(packets::entity_event(player.entity, 24 + player.level.min(4)));
         out.send(packets::spawn_point(OVERWORLD, spawn, yaw));
         out.send(time);
@@ -1053,7 +1054,7 @@ impl Server {
         out.varint(63);
     }
 
-    /// Setzt den Client nach dem Tod oder fuer einen Neubeginn zurueck.
+    /// Resets the client after death or for a fresh start.
     pub fn send_respawn(&mut self, pid: Pid) {
         let mut packet = Vec::with_capacity(64);
         packet.varint(self.data.packets.play_out.respawn);
@@ -1064,7 +1065,7 @@ impl Server {
         player.out.send(packets::game_event(game::AWAIT_CHUNKS, 0.0));
     }
 
-    /// Macht den Neuen mit allen bekannt und umgekehrt.
+    /// Introduces the new player to everyone and vice versa.
     fn introduce(&mut self, pid: Pid) {
         const FIELDS: u8 = 1 | 4 | 8 | 0x10 | 0x80;
         let entry = |player: &Player, out: &mut Buf| {
@@ -1090,7 +1091,7 @@ impl Server {
         }
     }
 
-    /// Uebertraegt Inventar, Werte und Eigenschaften vollstaendig.
+    /// Transmits inventory, values and attributes completely.
     pub fn refresh_player(&mut self, pid: Pid) {
         self.resend_window(pid);
         self.update_attributes(pid);
@@ -1103,7 +1104,7 @@ impl Server {
         player.out.send(metadata);
     }
 
-    /// Trennt einen Spieler mit einer Begruendung.
+    /// Disconnects a player with a reason.
     pub fn kick(&mut self, pid: Pid, reason: &Text) {
         if let Some(player) = self.players.get_mut(pid) {
             player.out.send(packets::disconnect(reason));
@@ -1113,7 +1114,7 @@ impl Server {
         self.leave(pid);
     }
 
-    /// Entfernt einen Spieler und sichert seinen Stand.
+    /// Removes a player and saves their data.
     pub fn leave(&mut self, pid: Pid) {
         if self.players.get(pid).is_none() {
             return;
@@ -1136,9 +1137,9 @@ impl Server {
         let view = std::mem::take(&mut self.players[pid].view);
         self.release_view(pid, view);
         let Some(player) = self.players.remove(pid) else { return };
-        let reason = player.link.reason.lock().clone().unwrap_or_else(|| "Verbindung getrennt".into());
+        let reason = player.link.reason.lock().clone().unwrap_or_else(|| "Connection closed".into());
         player.link.fail(&reason);
-        info!("{} ist gegangen: {}", player.name(), crate::log::clean(&reason));
+        info!("{} left: {}", player.name(), crate::log::clean(&reason));
         self.broadcast(&packets::info_remove(&[id]));
         let message = self.config.settings.chat.quit_message.replace("{name}", player.name());
         if !message.is_empty() && self.stop.is_none() {
@@ -1168,12 +1169,12 @@ impl Server {
         let storage = self.storage.clone();
         self.world.pool.spawn(Priority::Low, move || {
             if let Err(e) = storage.save_records(state) {
-                crate::error!("Angaben zur Welt nicht gespeichert: {e}");
+                crate::error!("World information not saved: {e}");
             }
         });
     }
 
-    /// Beauftragt das Speichern von allem Geaenderten.
+    /// Queues the saving of everything that changed.
     pub fn save_all(&mut self) -> usize {
         self.players.ids().into_iter().for_each(|pid| {
             self.save_player(pid);
@@ -1185,7 +1186,7 @@ impl Server {
 
     fn shutdown(&mut self) {
         let reason = self.stop.clone().unwrap_or_default();
-        info!("Server wird beendet");
+        info!("Stopping the server");
         for join in self.joining.drain(..) {
             join.link.fail(&reason);
         }
@@ -1194,27 +1195,27 @@ impl Server {
         }
         self.with_plugins(|plugin, server| plugin.on_disable(server));
         let chunks = self.save_all();
-        info!("Speichere {}", crate::commands::count(chunks, "Chunk", "Chunks"));
+        info!("Saving {}", crate::commands::count(chunks, "chunk", "chunks"));
         let deadline = Instant::now() + Duration::from_secs(120);
         while self.world.unsaved() > 0 && Instant::now() < deadline {
             match self.events.recv_timeout(Duration::from_millis(200)) {
                 Ok(Event::World(done)) => self.world.finish(done),
                 Ok(_) => {}
-                // Was waehrend eines laufenden Schreibvorgangs geaendert wurde, kommt nun dran.
+                // What was changed during a running write now gets its turn.
                 Err(_) => {
                     self.save_all();
                 }
             }
         }
         if self.world.unsaved() > 0 {
-            warning!("{} Chunks konnten nicht gespeichert werden", self.world.unsaved());
+            warning!("{} chunks could not be saved", self.world.unsaved());
         }
         self.world.pool.finish();
         self.world.sync();
-        info!("Alles gespeichert");
+        info!("Everything saved");
     }
 
-    /// Freier Platz am eigenen oder allgemeinen Einstiegspunkt.
+    /// Free place at the player's own or the general spawn point.
     pub fn spawn_position(&self, own: Option<BlockPos>) -> [f64; 3] {
         if let Some(bed) = own
             && let Some(pos) = self.beside_bed(bed)
@@ -1236,8 +1237,7 @@ impl Server {
         [f64::from(spawn.x) + 0.5, f64::from(y), f64::from(spawn.z) + 0.5]
     }
 
-    /// Ruft einen Haken aller Erweiterungen auf. Waehrenddessen ausgeloeste Ereignisse
-    /// erreichen sie nicht erneut.
+    /// Calls a hook of all extensions. Events triggered meanwhile do not reach them again.
     pub fn with_plugins(&mut self, mut call: impl FnMut(&mut dyn crate::plugins::Plugin, &mut Self)) {
         if self.plugins.is_empty() {
             return;

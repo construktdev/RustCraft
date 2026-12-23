@@ -1,11 +1,11 @@
-//! Aufloesung der Paketnamen in die IDs der geladenen Spielversion.
+//! Resolves packet names into the IDs of the loaded game version.
 
 use std::collections::BTreeMap;
 
 type Table = BTreeMap<String, i32>;
 
 fn lookup(table: &Table, group: &str, name: &str) -> Result<i32, String> {
-    table.get(name).copied().ok_or_else(|| format!("Paket {group}/{name} fehlt in den Spieldaten"))
+    table.get(name).copied().ok_or_else(|| format!("Packet {group}/{name} is missing from the game data"))
 }
 
 macro_rules! outbound {
@@ -16,7 +16,7 @@ macro_rules! outbound {
 
         impl $name {
             fn load(tables: &BTreeMap<String, Table>) -> Result<Self, String> {
-                let table = tables.get($group).ok_or(concat!("Pakettabelle fehlt: ", $group))?;
+                let table = tables.get($group).ok_or(concat!("Packet table missing: ", $group))?;
                 Ok(Self { $($field: lookup(table, $group, stringify!($field))?,)* })
             }
         }
@@ -33,7 +33,7 @@ macro_rules! inbound {
             pub const ALL: &[(Self, &str)] = &[$((Self::$variant, $text),)*];
 
             fn load(tables: &BTreeMap<String, Table>) -> Result<Vec<Option<Self>>, String> {
-                let table = tables.get($group).ok_or(concat!("Pakettabelle fehlt: ", $group))?;
+                let table = tables.get($group).ok_or(concat!("Packet table missing: ", $group))?;
                 let size = table.values().copied().max().unwrap_or(0) as usize + 1;
                 let mut out = vec![None; size];
                 for (variant, name) in Self::ALL {
@@ -129,7 +129,7 @@ fn position<T: PartialEq + Copy>(table: &[Option<T>], kind: T) -> i32 {
     table.iter().position(|entry| *entry == Some(kind)).map_or(-1, |id| id as i32)
 }
 
-/// Alle Pakettabellen einer Spielversion.
+/// All packet tables of a game version.
 #[derive(Debug)]
 pub struct Packets {
     pub login_out: LoginOut,
@@ -165,7 +165,7 @@ impl Packets {
         self.play_in.get(id as usize).copied().flatten()
     }
 
-    /// Umgekehrte Richtung fuer Testclients. Alle Namen sind beim Laden geprueft.
+    /// Opposite direction for test clients. All names are checked on loading.
     pub fn login_id(&self, kind: LoginIn) -> i32 {
         position(&self.login_in, kind)
     }
@@ -178,7 +178,7 @@ impl Packets {
         position(&self.play_in, kind)
     }
 
-    /// Anzahl bekannter eingehender Play-Pakete, zum Erkennen unsinniger IDs.
+    /// Number of known incoming play packets, to detect nonsensical IDs.
     pub fn play_in_count(&self) -> usize {
         self.play_in.len()
     }

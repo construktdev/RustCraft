@@ -1,4 +1,4 @@
-//! Baeume, stehend und umgestuerzt.
+//! Trees, standing and fallen.
 
 use rc_data::BlockSet;
 use rc_protocol::BlockPos;
@@ -23,7 +23,7 @@ pub struct Tree {
     trunk: Trunk,
     foliage: Provider,
     crown: Crown,
-    /// Erde unter dem Stamm
+    /// Dirt below the trunk
     ground: Provider,
     roots: Option<Roots>,
     room: Room,
@@ -31,14 +31,14 @@ pub struct Tree {
     ignores_vines: bool,
 }
 
-/// Platz, den ein Baum in jeder Hoehe braucht.
+/// Space a tree needs at every height.
 struct Room {
-    /// Unterhalb davon gilt der erste Radius.
+    /// Below this the first radius applies.
     limit: i32,
-    /// So viele Schichten unter der Spitze beginnt der letzte Radius.
+    /// The last radius begins this many layers below the top.
     upper: Option<i32>,
     radii: [i32; 3],
-    /// Ein Baum mit weniger Platz schrumpft bis auf diese Hoehe.
+    /// A tree with less space shrinks down to this height.
     shrinks_to: Option<i32>,
 }
 
@@ -47,7 +47,7 @@ impl Room {
         let (upper, middle) = match kind(json)? {
             "two_layers_feature_size" => (None, 0),
             "three_layers_feature_size" => (Some(int_or(json, "upper_limit", 1)), int_or(json, "middle_size", 1)),
-            other => return Err(format!("Unbekannter Platzbedarf {other}")),
+            other => return Err(format!("Unknown space requirement {other}")),
         };
         Ok(Self {
             limit: int_or(json, "limit", 1),
@@ -67,12 +67,12 @@ impl Room {
     }
 }
 
-/// Stelzwurzeln der Mangroven.
+/// Stilt roots of the mangroves.
 struct Roots {
-    /// Hoehe des Stamms ueber dem Boden
+    /// Height of the trunk above the ground
     lift: Ints,
     states: Provider,
-    /// Moos auf den Wurzeln
+    /// Moss on the roots
     above: Option<(f32, Provider)>,
     through: BlockSet,
     muddy_in: BlockSet,
@@ -137,7 +137,7 @@ impl Roots {
         true
     }
 
-    /// Verfolgt eine Wurzel bis zum Boden. Schlaegt fehl, wenn sie zu lang wuerde.
+    /// Follows a root to the ground. Fails if it would become too long.
     fn reach(
         &self,
         site: &mut Site<'_, '_>,
@@ -173,7 +173,7 @@ impl Roots {
     }
 }
 
-/// Baustelle eines Baums. Merkt sich, was schon steht.
+/// Construction site of a tree. Remembers what is already standing.
 pub struct Site<'a, 'r> {
     pub region: &'a mut Region<'r>,
     pub random: &'a mut Random,
@@ -188,7 +188,7 @@ impl Site<'_, '_> {
         self.region.tables.block(self.region.get(p))
     }
 
-    /// Luft oder Bewuchs, der einem Baum weicht
+    /// Air or vegetation that gives way to a tree
     fn is_open(&self, p: BlockPos) -> bool {
         let state = self.region.get(p);
         self.region.tables.data.is_air(state) || self.region.tables.tree_space.contains(self.region.tables.block(state))
@@ -206,7 +206,7 @@ impl Site<'_, '_> {
         self.region.is_air(p) || self.region.tables.leaves.contains(self.block(p))
     }
 
-    /// Setzt einen Stammblock, wenn dort Platz ist.
+    /// Places a log if there is room.
     pub fn log(&mut self, p: BlockPos) -> bool {
         self.accepts_log(p) && {
             let state = self.tree.wood.state(self.region, self.random, p);
@@ -227,7 +227,7 @@ impl Site<'_, '_> {
         self.region.set_quietly(p, state);
     }
 
-    /// Verwandelt den Boden unter dem Stamm.
+    /// Transforms the ground below the trunk.
     pub fn ground(&mut self, p: BlockPos) {
         if let Some(state) = self.tree.ground.choice(self.region, self.random, p) {
             self.put_log(p, state);
@@ -246,7 +246,7 @@ impl Site<'_, '_> {
         self.region.set_quietly(p, state);
     }
 
-    /// Setzt ein Blatt, wenn dort Platz ist.
+    /// Places a leaf if there is room.
     pub fn leaf(&mut self, p: BlockPos) -> bool {
         let data = self.region.tables.data;
         if data.prop(self.region.get(p), "persistent") == Some("true") || !self.is_open(p) {
@@ -258,7 +258,7 @@ impl Site<'_, '_> {
         true
     }
 
-    /// Ersetzt ein eben gesetztes Blatt durch einen liegenden Ast.
+    /// Replaces a leaf just placed with a lying branch.
     pub fn branch_in_crown(&mut self, p: BlockPos, axis: &str) {
         if self.region.get(p) == self.tree.foliage.state(self.region, self.random, p) {
             let state = self.tree.wood.state(self.region, self.random, p);
@@ -266,7 +266,7 @@ impl Site<'_, '_> {
         }
     }
 
-    /// Hoehe, bis zu der rundum genug Platz ist.
+    /// Height up to which there is enough space all around.
     fn headroom(&self, p: BlockPos, height: i32) -> i32 {
         let vine = self.region.tables.blocks.vine;
         for y in 0..=height + 1 {
@@ -343,7 +343,7 @@ impl Feature for Tree {
     }
 }
 
-/// Traegt in alle Blaetter ihren Abstand zum naechsten Stamm ein.
+/// Enters the distance to the nearest trunk into all leaves.
 fn measure_leaves(
     region: &mut Region<'_>,
     bounds: Bounds,
@@ -373,7 +373,7 @@ fn measure_leaves(
             if !bounds.contains(near) || filled.contains(near) {
                 continue;
             }
-            // Ein Feld kann in zwei Stufen landen, dann gilt die zuletzt bearbeitete.
+            // A cell can end up in two levels, then the one processed last applies.
             if let Some(distance) = region.tables.leaf_distance(region.get(near)) {
                 let next = distance.min(nearest + 1);
                 if next < levels.len() {
@@ -386,7 +386,7 @@ fn measure_leaves(
     filled
 }
 
-/// Ein Stumpf mit dem umgestuerzten Stamm daneben.
+/// A stump with the fallen trunk next to it.
 pub struct Fallen {
     wood: Provider,
     length: Ints,

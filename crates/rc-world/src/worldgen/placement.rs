@@ -1,4 +1,4 @@
-//! Wo Merkmale hinkommen: Platzierungsregeln, ihre Reihenfolge und der Bewuchs eines Chunks.
+//! Where features go: placement rules, their order and the decoration of a chunk.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -26,11 +26,11 @@ pub fn height_map(name: &str) -> Result<usize> {
         "OCEAN_FLOOR" => FLOOR,
         "MOTION_BLOCKING" => MOTION,
         "MOTION_BLOCKING_NO_LEAVES" => NO_LEAVES,
-        other => return Err(format!("Unbekannte Hoehenkarte {other}")),
+        other => return Err(format!("Unknown height map {other}")),
     })
 }
 
-/// Eine Regel macht aus einem Ort keinen, einen oder mehrere.
+/// A rule turns one position into none, one or several.
 enum Modifier {
     Count(Ints),
     NoiseThreshold {
@@ -43,7 +43,7 @@ enum Modifier {
         factor: f64,
         offset: f64,
     },
-    /// Nur in Biomen, zu denen das Merkmal gehoert
+    /// Only in biomes the feature belongs to
     Biome(BiomeSet),
     Square,
     Filter(Test),
@@ -82,7 +82,7 @@ impl Modifier {
     fn parse(library: &Library<'_>, json: &Value, biomes: BiomeSet) -> Result<Self> {
         let data = library.data;
         let ints = |key: &str| Ints::parse(field(json, key)?);
-        let double = |key: &str| field(json, key)?.as_f64().ok_or_else(|| format!("{key} ist keine Zahl"));
+        let double = |key: &str| field(json, key)?.as_f64().ok_or_else(|| format!("{key} is not a number"));
         let map = |key: &str| height_map(text(json, key)?);
         Ok(match kind(json)? {
             "count" => Self::Count(ints("count")?),
@@ -106,7 +106,7 @@ impl Modifier {
             "random_chance" => Self::Chance(float(json, "chance")?),
             "surface_water_depth_filter" => Self::WaterDepth(int(json, "max_water_depth")?),
             "environment_scan" => Self::Scan {
-                face: face_of(text(json, "direction_of_search")?).ok_or("Unbekannte Suchrichtung")?,
+                face: face_of(text(json, "direction_of_search")?).ok_or("Unknown search direction")?,
                 target: Test::parse(data, field(json, "target_condition")?)?,
                 through: Test::optional(data, json, "allowed_search_condition")?,
                 steps: int(json, "max_steps")?,
@@ -126,7 +126,7 @@ impl Modifier {
                 edges: json["include_edges"].as_bool().unwrap_or(true),
                 interior: json["include_interior"].as_bool().unwrap_or(true),
             },
-            other => return Err(format!("Unbekannte Platzierungsregel {other}")),
+            other => return Err(format!("Unknown placement rule {other}")),
         })
     }
 
@@ -206,27 +206,28 @@ impl Modifier {
     }
 }
 
-/// Orte eines Quaders, z laeuft am schnellsten, dann y, dann x.
+/// Positions of a cuboid, z runs fastest, then y, then x.
 fn cuboid(width: i32, height: i32, length: i32) -> impl Iterator<Item = (i32, i32, i32)> {
     (0..=width).flat_map(move |x| (0..=height).flat_map(move |y| (0..=length).map(move |z| (x, y, z))))
 }
 
-/// Ein Merkmal samt den Regeln, nach denen es verteilt wird.
+/// A feature including the rules by which it is distributed.
 pub struct Placed {
+    #[cfg_attr(not(test), expect(dead_code, reason = "only for the comparison with the game"))]
     pub name: String,
     modifiers: Vec<Modifier>,
     feature: Arc<dyn Feature>,
 }
 
 impl Placed {
-    /// `biomes` sind die Biome, zu deren Bewuchs das Merkmal gehoert.
+    /// `biomes` are the biomes to whose decoration the feature belongs.
     pub fn parse(library: &mut Library<'_>, name: &str, json: &Value, biomes: BiomeSet) -> Result<Self> {
         let modifiers = list(json, "placement")?.iter().map(|part| Modifier::parse(library, part, biomes));
         let modifiers = modifiers.collect::<Result<_>>().map_err(|e| format!("{name}: {e}"))?;
         Ok(Self { name: name.to_owned(), modifiers, feature: library.feature(field(json, "feature")?)? })
     }
 
-    /// Setzt das Merkmal von `p` aus. Liefert, ob dabei etwas entstanden ist.
+    /// Places the feature starting at `p`. Returns whether anything was created.
     pub fn place(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos) -> bool {
         self.advance(0, region, random, p)
     }
@@ -245,20 +246,20 @@ impl Placed {
     }
 }
 
-/// Der Bewuchs aller Biome, nach Schritten geordnet.
+/// The decoration of all biomes, ordered by step.
 pub struct Growth {
     pub steps: Vec<Vec<Placed>>,
-    /// Je Biom und Schritt die Nummern der Merkmale
+    /// The numbers of the features per biome and step
     by_biome: Vec<Vec<Vec<u16>>>,
     possible: BiomeSet,
 }
 
 impl Growth {
-    /// `possible` zaehlt die Biome der Oberwelt in der Reihenfolge ihrer Klimabereiche auf.
+    /// `possible` lists the biomes of the Overworld in the order of their climate ranges.
     pub fn new(library: &mut Library<'_>, possible: &[u8]) -> Result<Self> {
         let entries = &library.data.worldgen.entries;
-        let biomes = entries.get("biome").ok_or("Es fehlt worldgen/biome")?;
-        let placed = entries.get("placed_feature").ok_or("Es fehlt worldgen/placed_feature")?;
+        let biomes = entries.get("biome").ok_or("worldgen/biome is missing")?;
+        let placed = entries.get("placed_feature").ok_or("worldgen/placed_feature is missing")?;
         let biomes: Vec<&Value> = biomes.values().collect();
         let steps_of = |biome: u8| -> Result<Vec<Vec<&'static str>>> {
             list(biomes[usize::from(biome)], "features")?
@@ -285,7 +286,7 @@ impl Growth {
                     .iter()
                     .filter(|(_, steps)| steps.iter().flatten().any(|n| n == name))
                     .for_each(|l| home.insert(l.0));
-                let json = placed.get(*name).ok_or_else(|| format!("Unbekanntes Merkmal {name}"))?;
+                let json = placed.get(*name).ok_or_else(|| format!("Unknown feature {name}"))?;
                 Placed::parse(library, name, json, home)
             };
             names.iter().map(parse).collect::<Result<Vec<_>>>()
@@ -294,16 +295,16 @@ impl Growth {
         Ok(Self { steps, by_biome, possible: set })
     }
 
-    /// Merkmale eines Schritts, die in einem dieser Biome vorkommen, in ihrer Reihenfolge.
+    /// Features of a step that occur in one of these biomes, in their order.
     pub fn of(&self, step: usize, present: &BiomeSet) -> BTreeSet<u16> {
         let biomes = present.iter().filter(|biome| self.possible.contains(*biome));
         biomes.filter_map(|biome| self.by_biome[usize::from(biome)].get(step)).flatten().copied().collect()
     }
 }
 
-/// Eine Reihenfolge je Schritt, die der Reihenfolge in jedem einzelnen Biom entspricht.
+/// One order per step that corresponds to the order in every single biome.
 fn sorted<'a>(sources: impl Iterator<Item = &'a [Vec<&'a str>]>) -> Result<Vec<Vec<&'a str>>> {
-    /// Schritt und Nummer des ersten Auftretens
+    /// Step and number of the first occurrence
     type Key = (usize, usize);
     fn visit(
         edges: &BTreeMap<Key, BTreeSet<Key>>,
@@ -343,7 +344,7 @@ fn sorted<'a>(sources: impl Iterator<Item = &'a [Vec<&'a str>]>) -> Result<Vec<V
     let (mut state, mut order) = (BTreeMap::new(), Vec::new());
     for key in edges.keys() {
         if !visit(&edges, *key, &mut state, &mut order) {
-            return Err("Die Merkmale der Biome stehen in widerspruechlicher Reihenfolge".to_owned());
+            return Err("The features of the biomes are in contradictory order".to_owned());
         }
     }
     let mut out = vec![Vec::new(); steps];

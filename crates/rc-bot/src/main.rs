@@ -1,4 +1,4 @@
-//! Lasttest: viele Clients gleichzeitig, dazu die Messwerte beider Seiten.
+//! Load test: many clients at once, plus the measurements of both sides.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,26 +15,26 @@ use rc_data::ids::PlayIn;
 use rc_protocol::{BlockPos, Reader};
 
 const HELP: &str = "\
-Lasttest fuer RustCraft
+Load test for RustCraft
 
-  rc-bot [Optionen]
+  rc-bot [options]
 
   --addr HOST:PORT        Server (127.0.0.1:25565)
-  --bots ZAHL             gleichzeitige Clients (50)
-  --seconds ZAHL          Messdauer nach dem letzten Beitritt (20)
+  --bots NUMBER           Simultaneous clients (50)
+  --seconds NUMBER        Measuring time after the last join (20)
   --mode idle|crowd|explore|build
-                          stehen, im Pulk laufen, in alle Richtungen fliegen, bauen (crowd)
-  --view ZAHL             Sichtweite der Clients (8)
-  --join-ms ZAHL          Abstand zwischen zwei Beitritten (20)
-  --radius ZAHL           Groesse des Pulks in Bloecken (32)
-  --speed ZAHL            Fluggeschwindigkeit bei explore in Bloecken je Tick (1.0)
-  --rcon HOST:PORT        zusaetzlich /tps und /mspt des Servers abfragen
+                          stand, run in a crowd, fly in all directions, build (crowd)
+  --view NUMBER           View distance of the clients (8)
+  --join-ms NUMBER        Interval between two joins (20)
+  --radius NUMBER         Size of the crowd in blocks (32)
+  --speed NUMBER          Flying speed for explore in blocks per tick (1.0)
+  --rcon HOST:PORT        Also query /tps and /mspt of the server
   --rcon-password TEXT
-  --data DATEI            Spieldaten (data/26.3.rcdata)
+  --data FILE             Game data (data/26.3.rcdata)
 
-Der Server braucht dafuer online-mode=false sowie in rustcraft.toml unter [network]
-connection-throttle-ms = 0 und ein hohes max-connections-per-ip. Fuer explore und
-build muss gamemode=creative eingestellt sein.";
+The server needs online-mode=false for this, and in rustcraft.toml under [network]
+connection-throttle-ms = 0 and a high max-connections-per-ip. For explore and
+build, gamemode=creative has to be set.";
 
 const TICK: Duration = Duration::from_millis(50);
 
@@ -66,10 +66,10 @@ struct Stats {
     moves: AtomicU64,
     setbacks: AtomicU64,
     actions: AtomicU64,
-    /// Millisekunden bis zum Spielbeginn und bis alle Chunks der Sichtweite da sind
+    /// Milliseconds until the start of play and until all chunks within view distance have arrived
     join: Mutex<Vec<f64>>,
     view: Mutex<Vec<f64>>,
-    /// Laufzeit einer Rueckfrage in Millisekunden
+    /// Round-trip time of a query in milliseconds
     ping: Mutex<Vec<f64>>,
     reasons: Mutex<Vec<String>>,
     measuring: AtomicBool,
@@ -109,8 +109,8 @@ fn run() -> Result<(), String> {
             println!("{HELP}");
             return Ok(());
         }
-        let value = args.next().ok_or_else(|| format!("{name}: Wert fehlt"))?;
-        let bad = || format!("{name}: {value} ist ungueltig");
+        let value = args.next().ok_or_else(|| format!("{name}: value missing"))?;
+        let bad = || format!("{name}: {value} is invalid");
         match name.as_str() {
             "--addr" => addr = value,
             "--bots" => bots = value.parse().map_err(|_| bad())?,
@@ -131,7 +131,7 @@ fn run() -> Result<(), String> {
                     _ => return Err(bad()),
                 }
             }
-            _ => return Err(format!("Unbekannte Option {name}\n\n{HELP}")),
+            _ => return Err(format!("Unknown option {name}\n\n{HELP}")),
         }
     }
     let plan = Plan { data: rc_data::init(&path)?, addr, mode, view, radius, speed };
@@ -156,7 +156,7 @@ fn run() -> Result<(), String> {
     while !settled(&stats) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Der erste Andrang ist vorbei, ab hier zaehlt der Dauerbetrieb.
+    // The initial rush is over, from here on the steady load counts.
     std::thread::sleep(Duration::from_secs(2));
     let before = [&stats.bytes, &stats.packets, &stats.chunks, &stats.moves].map(|v| v.load(Relaxed));
     stats.measuring.store(true, Relaxed);
@@ -177,17 +177,17 @@ fn run() -> Result<(), String> {
     });
 
     let count = |v: &AtomicU64| v.load(Relaxed);
-    println!("{} von {bots} Clients im Spiel, {} getrennt", count(&stats.joined), count(&stats.lost));
-    println!("Beitritt bis Spielbeginn: {}", spread(&stats.join));
-    println!("Beitritt bis volle Sicht: {}", spread(&stats.view));
-    println!("Rueckfrage im Dauerbetrieb: {}", spread(&stats.ping));
+    println!("{} of {bots} clients in the game, {} disconnected", count(&stats.joined), count(&stats.lost));
+    println!("Join until start of play: {}", spread(&stats.join));
+    println!("Join until full view: {}", spread(&stats.view));
+    println!("Round trip under steady load: {}", spread(&stats.ping));
     println!(
-        "Empfangen je Sekunde: {:.1} MiB, {packets:.0} Pakete, {chunks:.0} Chunks, {moves:.0} Bewegungen",
+        "Received per second: {:.1} MiB, {packets:.0} packets, {chunks:.0} chunks, {moves:.0} movements",
         bytes / 1024.0 / 1024.0
     );
-    println!("Handlungen: {}, zurueckgesetzt: {}", count(&stats.actions), count(&stats.setbacks));
+    println!("Actions: {}, reset: {}", count(&stats.actions), count(&stats.setbacks));
     if let Ok(reasons) = stats.reasons.lock() {
-        reasons.iter().take(5).for_each(|reason| println!("Trennung: {reason}"));
+        reasons.iter().take(5).for_each(|reason| println!("Disconnect: {reason}"));
     }
     match server {
         Some(Ok(text)) => println!("--- Server\n{text}"),
@@ -200,11 +200,11 @@ fn run() -> Result<(), String> {
 fn spread(values: &Mutex<Vec<f64>>) -> String {
     let mut values = values.lock().map(|v| v.clone()).unwrap_or_default();
     if values.is_empty() {
-        return "keine Werte".into();
+        return "no values".into();
     }
     values.sort_by(f64::total_cmp);
     let at = |share: f64| values[((values.len() - 1) as f64 * share).round() as usize];
-    format!("Median {:.1} ms, 95 % {:.1} ms, 99 % {:.1} ms, Hoechstwert {:.1} ms", at(0.5), at(0.95), at(0.99), at(1.0))
+    format!("median {:.1} ms, 95 % {:.1} ms, 99 % {:.1} ms, maximum {:.1} ms", at(0.5), at(0.95), at(0.99), at(1.0))
 }
 
 fn note(list: &Mutex<Vec<f64>>, since: Instant) {
@@ -272,7 +272,7 @@ async fn play(plan: &Plan, index: usize, stats: &Stats) -> Result<(), String> {
                 prepare(plan, &mut bot)?;
             } else {
                 stats.setbacks.fetch_add(1, Relaxed);
-                // Vor einem Berg: hoeher hinaus oder drumherum
+                // Facing a mountain: go higher or around it
                 bot.home[1] += 10.0;
                 bot.heading += 0.3;
             }
@@ -285,17 +285,17 @@ async fn play(plan: &Plan, index: usize, stats: &Stats) -> Result<(), String> {
 
 fn prepare(plan: &Plan, bot: &mut Bot) -> Result<(), String> {
     match plan.mode {
-        // Der Server prueft die Geschwindigkeit, Fliegen ist im Kreativmodus erlaubt.
+        // The server checks the speed, flying is allowed in creative mode.
         Mode::Explore => bot.client.queue(PlayIn::PlayerAbilities, |out| out.put_u8(2)),
         Mode::Build => {
-            let stone = plan.data.item_id("minecraft:stone").ok_or("Stein fehlt in den Spieldaten")?;
+            let stone = plan.data.item_id("minecraft:stone").ok_or("Stone is missing from the game data")?;
             bot.client.creative_slot(36, stone, 64)
         }
         _ => Ok(()),
     }
 }
 
-/// Ein Tick eines Clients.
+/// One tick of a client.
 fn act(plan: &Plan, bot: &mut Bot, stats: &Stats, epoch: Instant) -> Result<(), String> {
     let mut rng = rand::rng();
     bot.ticks += 1;
@@ -326,7 +326,7 @@ fn act(plan: &Plan, bot: &mut Bot, stats: &Stats, epoch: Instant) -> Result<(), 
             }
         }
         Mode::Explore => {
-            // Erst ueber das Gelaende steigen, dann geradeaus.
+            // First climb above the terrain, then straight ahead.
             let to = if y < bot.home[1] + 70.0 {
                 [x, y + 2.0, z]
             } else {

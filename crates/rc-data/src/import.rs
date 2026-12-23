@@ -1,5 +1,5 @@
-//! Wandelt die Ausgabe des offiziellen Datengenerators und des eigenen
-//! Extraktors in die kompakte Datendatei um.
+//! Converts the output of the official data generator and of our own extractor into the compact
+//! data file.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -14,19 +14,19 @@ use crate::state_flags;
 type Result<T> = std::result::Result<T, String>;
 
 struct Context<'a> {
-    /// `data/minecraft` in der Generatorausgabe
+    /// `data/minecraft` in the generator output
     data: &'a Path,
     registries: BTreeMap<String, HashMap<String, i32>>,
     item_tags: BTreeMap<String, Vec<i32>>,
     enchantment_tags: BTreeMap<String, Vec<i32>>,
-    /// Gerade geht es um die Beute von Bloecken.
+    /// Currently handling the loot of blocks.
     blocks: Cell<bool>,
 }
 
 impl Context<'_> {
-    /// Wertet eine Zahl aus, die von den Umstaenden abhaengen kann, und nimmt dabei die
-    /// ueblichen an: ein gewoehnlicher Ofen, ein schon angefangener Komposter. Bei
-    /// Zufallswerten ist es der Durchschnitt. Fehlt die Angabe, ist es 0.
+    /// Evaluates a number that may depend on circumstances and assumes the usual ones: an ordinary
+    /// furnace, a composter already started. For random values it is the average. If the entry is
+    /// missing, it is 0.
     fn provided(&self, kind: &str, value: &Value) -> Result<f64> {
         if let Some(name) = value.as_str() {
             return self.provided(kind, &read_json(&self.data.join(kind).join(format!("{}.json", short(name))))?);
@@ -47,7 +47,7 @@ impl Context<'_> {
                 }
                 Ok(if total > 0.0 { sum / total } else { 0.0 })
             }
-            other => Err(format!("Unbekannte Rechenart {other} in {kind}")),
+            other => Err(format!("Unknown operation {other} in {kind}")),
         }
     }
 }
@@ -80,12 +80,12 @@ pub fn import(generated: &Path, extracted: &Path, version: (&str, i32, i32)) -> 
         let mut names = vec![String::new(); entries.len()];
         for (entry, info) in entries {
             let id = int(&info["protocol_id"])? as usize;
-            *names.get_mut(id).ok_or_else(|| format!("Luecke in Registry {name}"))? = entry.clone();
+            *names.get_mut(id).ok_or_else(|| format!("Gap in registry {name}"))? = entry.clone();
         }
         out.registries.insert(name.clone(), names);
     }
 
-    // Datengetriebene Registries: Reihenfolge alphabetisch, sie bestimmt unsere IDs.
+    // Data-driven registries: alphabetical order, it determines our IDs.
     for registry in array(&extract["synchronized_registries"])? {
         let name = string(registry)?;
         let dir = data.join(short(name));
@@ -156,7 +156,7 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
             .iter()
             .map(|b| {
                 let values = array(b)?.iter().map(float).collect::<Result<Vec<_>>>()?;
-                values.try_into().map_err(|_| "Kollisionsbox ohne sechs Werte".to_owned())
+                values.try_into().map_err(|_| "Collision box without six values".to_owned())
             })
             .collect::<Result<_>>()?;
         out.shapes.push(boxes);
@@ -172,7 +172,7 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
             for (property, values) in properties {
                 let values: Vec<String> =
                     array(values)?.iter().map(|v| Ok(string(v)?.to_owned())).collect::<Result<_>>()?;
-                // Abstand aus den Zustaenden ableiten statt eine Reihenfolge anzunehmen.
+                // Derive the stride from the states instead of assuming an order.
                 let stride = values.get(1).map_or(Ok(0), |second| {
                     let reference = &states[0]["properties"];
                     states
@@ -186,13 +186,13 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
                                 )
                             })
                         })
-                        .ok_or_else(|| format!("{name}: Eigenschaft {property} unvollstaendig"))
+                        .ok_or_else(|| format!("{name}: property {property} is incomplete"))
                         .and_then(|s| Ok(int(&s["id"])? - first))
                 })?;
                 props.push((property.clone(), values, stride as u16));
             }
         }
-        // Groesster Abstand zuerst, das macht das Zerlegen einer ID eindeutig.
+        // Largest stride first, that makes splitting an ID unambiguous.
         props.sort_by_key(|p| std::cmp::Reverse(p.2));
         for state in states {
             let expected: i32 = props
@@ -203,12 +203,12 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
                 })
                 .sum();
             if first + expected != int(&state["id"])? {
-                return Err(format!("{name}: Zustands-IDs folgen nicht dem erwarteten Muster"));
+                return Err(format!("{name}: state IDs do not follow the expected pattern"));
             }
         }
         out.blocks.push(RawBlock {
             name: name.to_owned(),
-            kind: info["kind"].as_str().ok_or_else(|| format!("{name}: Bauart fehlt"))?.to_owned(),
+            kind: info["kind"].as_str().ok_or_else(|| format!("{name}: block class missing"))?.to_owned(),
             first: first as u16,
             count: states.len() as u16,
             default: int(&info["default"])? as u16,
@@ -238,13 +238,13 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
         ));
     }
 
-    // Die Hoehenkarten-Eigenschaft haengt an Tags, die der Extraktor nicht kennt.
+    // The height map properties depend on tags the extractor does not know.
     let empty = Vec::new();
     let tags = &out.tags["minecraft:block"];
     let motion = tags.get("minecraft:blocks_motion_in_heightmap").unwrap_or(&empty);
     let no_leaves = tags.get("minecraft:blocks_motion_in_heightmap_no_leaves").unwrap_or(&empty);
     if motion.is_empty() || no_leaves.is_empty() {
-        return Err("Tags fuer Hoehenkarten fehlen".to_owned());
+        return Err("Tags for height maps are missing".to_owned());
     }
     for (list, flag) in [(motion, state_flags::MOTION_BLOCKING), (no_leaves, state_flags::MOTION_BLOCKING_NO_LEAVES)] {
         for id in list {
@@ -286,7 +286,7 @@ fn import_effects(out: &mut RawData, context: &Context<'_>, extract: &Value) -> 
     Ok(())
 }
 
-/// Was ein Gegenstand beim Verzehr bewirkt. Unbekannte Folgen bleiben aus.
+/// What an item does when consumed. Unknown consequences are left out.
 fn consumed(context: &Context<'_>, value: &Value) -> Option<Consumed> {
     let effect = |name: &str| context.id("minecraft:mob_effect", name);
     Some(match short(value["type"].as_str()?) {
@@ -373,7 +373,7 @@ fn import_recipes(out: &mut RawData, context: &Context<'_>) -> Result<()> {
         let result = &recipe["result"];
         let item = result["id"].as_str().and_then(|n| context.id("minecraft:item", n));
         let count = result["count"].as_u64().unwrap_or(1) as u8;
-        // Ergebnisse mit eigenen Komponenten (etwa Traenke) werden nicht nachgebildet.
+        // Results with components of their own (such as potions) are not reproduced.
         let (Some(item), true) = (item, result.get("components").is_none()) else { continue };
         match kind.as_str() {
             "crafting_shaped" => {
@@ -420,7 +420,7 @@ fn import_recipes(out: &mut RawData, context: &Context<'_>) -> Result<()> {
 }
 
 fn import_loot(out: &mut RawData, context: &Context<'_>) -> Result<()> {
-    // Nur was der Server auch auswertet
+    // Only what the server actually evaluates
     const FOLDERS: [&str; 6] = ["blocks/", "entities/", "chests/", "shearing/", "gameplay/fishing", "archaeology/"];
     for (name, path) in json_files(&context.data.join("loot_table")) {
         if !FOLDERS.iter().any(|folder| name.starts_with(folder)) {
@@ -462,7 +462,7 @@ fn import_enchantments(out: &mut RawData, context: &Context<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Uebernimmt die Vorschriften der Weltgenerierung. Ausgewertet werden sie erst beim Start.
+/// Copies the rules of world generation. They are only evaluated at startup.
 fn import_worldgen(out: &mut RawData, context: &Context<'_>, reports: &Path, extract: &Value) -> Result<()> {
     const KINDS: [&str; 15] = [
         "biome",
@@ -483,21 +483,21 @@ fn import_worldgen(out: &mut RawData, context: &Context<'_>, reports: &Path, ext
     ];
     let folder = context.data.join("worldgen");
     for kind in KINDS {
-        // Tags der Generierung kennt der Client nicht, deshalb fehlen sie in `tags`.
+        // The client does not know generation tags, so they are missing from `tags`.
         let dir = if kind == "tags" { context.data.join("tags").join("worldgen") } else { folder.join(kind) };
         let entries: BTreeMap<String, Value> =
             json_files(&dir).into_iter().map(|(name, path)| Ok((name, read_json(&path)?))).collect::<Result<_>>()?;
         if entries.is_empty() {
-            return Err(format!("Der Datengenerator lieferte nichts zu worldgen/{kind}"));
+            return Err(format!("The data generator returned nothing for worldgen/{kind}"));
         }
         out.worldgen.entries.insert(kind.to_owned(), entries);
     }
 
     let report = read_json(&reports.join("biome_parameters").join("minecraft").join("overworld.json"))?;
-    let scaled = |v: &Value| v.as_f64().map(|v| (v * 10_000.0).round() as i32).ok_or("Klimawert erwartet");
+    let scaled = |v: &Value| v.as_f64().map(|v| (v * 10_000.0).round() as i32).ok_or("Climate value expected");
     for entry in array(&report["biomes"])? {
         let name = string(&entry["biome"])?;
-        let id = context.id("minecraft:worldgen/biome", name).ok_or_else(|| format!("Unbekanntes Biom {name}"))?;
+        let id = context.id("minecraft:worldgen/biome", name).ok_or_else(|| format!("Unknown biome {name}"))?;
         let mut limits = [0; 13];
         let axes = ["temperature", "humidity", "continentalness", "erosion", "depth", "weirdness"];
         for (axis, pair) in axes.iter().zip(limits.chunks_exact_mut(2)) {
@@ -516,7 +516,7 @@ fn import_worldgen(out: &mut RawData, context: &Context<'_>, reports: &Path, ext
         out.worldgen.templates.insert(name.clone(), string(part)?.to_owned());
     }
     if out.worldgen.templates.is_empty() {
-        return Err("Die Bauteile der Bauwerke fehlen".to_owned());
+        return Err("The structure templates are missing".to_owned());
     }
     Ok(())
 }
@@ -526,7 +526,7 @@ impl Context<'_> {
         self.registries.get(registry)?.get(name).copied()
     }
 
-    /// Item-Name, `#tag` oder Liste davon.
+    /// Item name, `#tag` or a list of them.
     fn ingredient(&self, value: &Value) -> Vec<i32> {
         let mut out = Vec::new();
         for name in strings(value) {
@@ -540,7 +540,7 @@ impl Context<'_> {
         out
     }
 
-    /// Verzauberungen als Name, `#tag` oder Liste davon
+    /// Enchantments as a name, `#tag` or a list of them
     fn enchantments(&self, value: &Value) -> Vec<i32> {
         let mut out = Vec::new();
         for name in strings(value) {
@@ -552,7 +552,7 @@ impl Context<'_> {
         out
     }
 
-    /// Bedingungen an das erlegte Wesen. Was der Server nicht nachbildet, trifft nie zu.
+    /// Conditions on the killed creature. What the server does not reproduce never matches.
     fn creature(&self, value: &Value) -> Condition {
         let predicate = &value["predicate"];
         let get = |key: &str| &predicate[format!("minecraft:{key}")];
@@ -594,7 +594,7 @@ impl Context<'_> {
         match value {
             Value::Null => return Condition::Always,
             Value::Array(list) => return Condition::All(list.iter().map(|c| self.condition(c)).collect()),
-            // Verweis auf ein benanntes Praedikat
+            // Reference to a named predicate
             Value::String(name) => {
                 let path = self.data.join("predicate").join(format!("{}.json", short(name)));
                 return read_json(&path).map_or(Condition::Never, |p| self.condition(&p));
@@ -632,10 +632,10 @@ impl Context<'_> {
                     .as_str()
                     .map_or(Condition::Never, |name| Condition::ToolEnchanted(name.to_owned()))
             }
-            // Explosionen verringern Beute an anderer Stelle.
+            // Explosions reduce loot elsewhere.
             Some("survives_explosion") => Condition::Always,
-            // Bedingungen an Entitaeten oder Nachbarbloecke: im Zweifel zutreffend,
-            // damit ein von Hand abgebauter Block seine Beute behaelt.
+            // Conditions on entities or neighboring blocks: assumed to hold when in doubt, so that
+            // a block mined by hand keeps its loot.
             Some("entity_properties" | "location_check") if self.blocks.get() => Condition::Always,
             Some("entity_properties") => self.creature(value),
             Some("location_check") => Condition::Biome(strings(&value["predicate"]["biomes"])),
@@ -750,11 +750,11 @@ fn resolve_tag(
     depth: usize,
 ) -> Result<()> {
     if depth > 32 {
-        return Err(format!("Tag {tag} verweist im Kreis"));
+        return Err(format!("Tag {tag} refers to itself in a circle"));
     }
     let Some(definition) = raw.get(tag) else { return Ok(()) };
     for value in array(&definition["values"])? {
-        let name = value.as_str().or_else(|| value["id"].as_str()).ok_or("Tag-Eintrag ohne Namen")?;
+        let name = value.as_str().or_else(|| value["id"].as_str()).ok_or("Tag entry without a name")?;
         if let Some(inner) = name.strip_prefix('#') {
             resolve_tag(inner, raw, entries, out, depth + 1)?;
         } else if let Some(id) = entries.get(name)
@@ -766,7 +766,7 @@ fn resolve_tag(
     Ok(())
 }
 
-/// Alle JSON-Dateien unter `dir` mit ihrem Pfad als Kennung (`a/b/name`).
+/// All JSON files under `dir` with their path as the ID (`a/b/name`).
 fn json_files(dir: &Path) -> Vec<(String, PathBuf)> {
     fn visit(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -795,23 +795,23 @@ fn short(name: &str) -> &str {
 }
 
 fn object(v: &Value) -> Result<&serde_json::Map<String, Value>> {
-    v.as_object().ok_or_else(|| "Objekt erwartet".to_owned())
+    v.as_object().ok_or_else(|| "Object expected".to_owned())
 }
 
 fn array(v: &Value) -> Result<&Vec<Value>> {
-    v.as_array().ok_or_else(|| "Liste erwartet".to_owned())
+    v.as_array().ok_or_else(|| "List expected".to_owned())
 }
 
 fn string(v: &Value) -> Result<&str> {
-    v.as_str().ok_or_else(|| "Zeichenkette erwartet".to_owned())
+    v.as_str().ok_or_else(|| "String expected".to_owned())
 }
 
 fn int(v: &Value) -> Result<i32> {
-    v.as_i64().map(|v| v as i32).ok_or_else(|| "Ganzzahl erwartet".to_owned())
+    v.as_i64().map(|v| v as i32).ok_or_else(|| "Integer expected".to_owned())
 }
 
 fn float(v: &Value) -> Result<f32> {
-    v.as_f64().map(|v| v as f32).ok_or_else(|| "Zahl erwartet".to_owned())
+    v.as_f64().map(|v| v as f32).ok_or_else(|| "Number expected".to_owned())
 }
 
 fn strings(v: &Value) -> Vec<String> {

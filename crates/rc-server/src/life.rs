@@ -1,4 +1,4 @@
-//! Was Spielern im Lauf der Zeit widerfaehrt: Hunger, Atemluft, Feuer, Schlaf.
+//! What happens to players over time: hunger, breath, fire, sleep.
 
 use rc_protocol::{BlockPos, Text};
 use rc_world::ChunkPos;
@@ -13,7 +13,7 @@ use crate::player::{GameMode, MAX_AIR, Pose, WIDTH};
 use crate::server::Server;
 use crate::world::Pid;
 
-/// So viele Bloecke je Tick darf sich jemand im Mittel bewegen.
+/// The average number of blocks per tick someone may move.
 const WALK: f64 = 0.75;
 const FLY: f64 = 2.6;
 
@@ -33,7 +33,7 @@ impl Server {
         if let Some((_, at)) = player.teleport
             && tick >= at + 40
         {
-            // Die Bestaetigung blieb aus, vielleicht lud der Client noch.
+            // The confirmation did not arrive, perhaps the client was still loading.
             let (pos, yaw, pitch) = (player.pos, player.yaw, player.pitch);
             self.teleport(pid, pos, yaw, pitch);
         }
@@ -55,7 +55,7 @@ impl Server {
         self.sync_vitals(pid);
     }
 
-    /// Bestimmt die Koerperhaltung. Passt sie nicht in den Raum, die naechstkleinere.
+    /// Determines the pose. If it does not fit the space, the next smaller one.
     fn update_pose(&mut self, pid: Pid) {
         let player = &self.players[pid];
         let moved = player.pos != player.before;
@@ -237,7 +237,7 @@ impl Server {
             player.food_timer += 1;
             if player.food_timer >= 80 {
                 player.food_timer = 0;
-                // Auf "leicht" bleiben zehn, auf "normal" ein Punkt uebrig.
+                // On "easy" ten points remain, on "normal" one.
                 let floor = [f32::MAX, 10.0, 1.0, 0.0][difficulty.clamp(0, 3) as usize];
                 if player.health > floor {
                     self.hurt(pid, "starve", 1.0, None);
@@ -248,7 +248,7 @@ impl Server {
         }
     }
 
-    /// Schickt dem Spieler seine eigenen Werte, sobald sie sich aendern.
+    /// Sends players their own values as soon as they change.
     fn sync_vitals(&mut self, pid: Pid) {
         let Some(player) = self.players.get_mut(pid) else { return };
         let now = (player.health, player.food, player.saturation);
@@ -272,7 +272,7 @@ impl Server {
             player.out.send(Meta::new(player.entity).byte(0, player.visible_flags()).finish());
         }
         if let Some(impulse) = player.impulse.take() {
-            // Der Stoss macht den Spieler schneller, als er selbst laufen koennte.
+            // The push makes the player faster than they could run on their own.
             player.budget += 20.0 * impulse.iter().map(|v| v.abs()).sum::<f64>();
             let (entity, cell) = (player.entity, player.cell);
             if let Some(cell) = cell {
@@ -281,8 +281,8 @@ impl Server {
         }
     }
 
-    /// Eigenschaften, die von Ausruestung und Verzauberungen abhaengen. Der Client
-    /// berechnet damit seine Abbaugeschwindigkeit, Reichweite und Angriffspause.
+    /// Attributes that depend on equipment and enchantments. The client uses them to compute its
+    /// mining speed, reach and attack cooldown.
     pub fn update_attributes(&mut self, pid: Pid) {
         let player = &self.players[pid];
         let hand = player.hand(false);
@@ -293,7 +293,7 @@ impl Server {
         let level = |slot: usize, name: &str| f64::from(player.enchantment(&player.items[ARMOR + slot], name));
         let efficiency = player.enchantment(hand, "efficiency");
         let mining = if efficiency > 0 { f64::from(efficiency * efficiency + 1) } else { 0.0 };
-        // Den Angriffsschaden kennt nur der Server, Clients erhalten ihn nicht.
+        // Only the server knows the attack damage, clients do not receive it.
         let values = [
             ("attack_speed", 4.0, speed),
             ("armor", 0.0, f64::from(armor)),
@@ -308,7 +308,7 @@ impl Server {
         self.send_attributes(pid, &values);
     }
 
-    /// Schickt Eigenschaften als Name, Grundwert und Aufschlag samt Zuschlaegen aus Wirkungen.
+    /// Sends attributes as name, base value and bonus, including modifiers from effects.
     pub fn send_attributes(&mut self, pid: Pid, values: &[(&str, f64, f64)]) {
         let player = &mut self.players[pid];
         let list: Vec<_> = values
@@ -320,7 +320,7 @@ impl Server {
                     modifiers.push(("rustcraft:bonus".into(), *bonus, 0));
                 }
                 if *name == "movement_speed" && player.sprinting {
-                    // Den Sprint rechnet der Client selbst ein, das Paket wuerde ihn sonst loeschen.
+                    // The client factors in sprinting itself, otherwise the packet would erase it.
                     modifiers.push(("minecraft:sprinting".into(), f64::from(0.3f32), 2));
                 }
                 Some((id, *base, modifiers))
@@ -330,7 +330,7 @@ impl Server {
         player.out.send(packet);
     }
 
-    // ---- Schlafen --------------------------------------------------------------------
+    // ---- Sleeping --------------------------------------------------------------------
 
     pub fn sleep(&mut self, pid: Pid, pos: BlockPos, state: u16) {
         let data = self.data;
@@ -401,7 +401,7 @@ impl Server {
         self.teleport(pid, pos, yaw, 0.0);
     }
 
-    /// Freier Platz neben einem Bett, `None`, wenn dort keines mehr steht.
+    /// Free place next to a bed, `None` if there is no longer one.
     pub fn beside_bed(&self, bed: BlockPos) -> Option<[f64; 3]> {
         let state = self.world.get(bed)?;
         if !self.data.block(state).short_name().ends_with("_bed") {
@@ -426,7 +426,7 @@ impl Server {
         Some([f64::from(bed.x) + 0.5, f64::from(bed.y) + 0.6, f64::from(bed.z) + 0.5])
     }
 
-    /// Schlafende und wie viele fuer einen Zeitsprung noetig sind.
+    /// Sleeping players and how many are needed for a time skip.
     fn sleepers(&self, deep: bool) -> (usize, usize) {
         let tick = self.world.tick;
         let players = self.players.iter().filter(|(_, p)| p.mode != GameMode::Spectator);
@@ -469,7 +469,7 @@ impl Server {
         self.broadcast(&self.time_packet());
     }
 
-    /// Hoechster begehbarer Platz einer Spalte, etwa fuer `/tp` ohne Hoehe.
+    /// Highest walkable place of a column, for example for `/tp` without a height.
     pub fn standing_height(&self, x: i32, z: i32) -> Option<i32> {
         self.world.is_loaded(ChunkPos::new(x >> 4, z >> 4)).then(|| self.world.surface(x, z))?.filter(|y| *y < MAX_Y)
     }

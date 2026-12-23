@@ -1,7 +1,7 @@
-//! Geschosse: Pfeile und alles, was Spieler werfen.
+//! Projectiles: arrows and everything players throw.
 //!
-//! Die Clients berechnen die Flugbahn selbst. Der Server fliegt dieselbe Bahn mit und
-//! entscheidet, was getroffen wird.
+//! The clients compute the trajectory themselves. The server flies the same trajectory along and
+//! decides what is hit.
 
 use rc_protocol::BlockPos;
 use rc_world::chunk::MIN_Y;
@@ -19,19 +19,19 @@ use crate::player::{GameMode, Relay};
 use crate::server::Server;
 use crate::world::Pid;
 
-/// Steckende Pfeile verschwinden nach dieser Zeit, Ticks
+/// Stuck arrows disappear after this time, in ticks
 const ARROW_LIFE: u32 = 1200;
-/// Farbe von Traenken ohne Wirkung
+/// Color of potions without an effect
 const PLAIN: i32 = -13_083_194;
 
 #[derive(Clone, Debug)]
 pub struct Missile {
-    /// Entitaet des Schuetzen
+    /// Entity of the shooter
     pub owner: i32,
-    /// Kennung der Entitaetsart
+    /// ID of the entity type
     pub kind: i32,
     pub item: ItemStack,
-    /// Nur Pfeile verletzen und bleiben stecken.
+    /// Only arrows injure and get stuck.
     pub arrow: Option<Arrow>,
 }
 
@@ -41,9 +41,9 @@ pub struct Arrow {
     pub punch: i32,
     pub fire: bool,
     pub critical: bool,
-    /// Wer ihn aufhebt, bekommt ihn zurueck.
+    /// Whoever picks it up gets it back.
     pub keep: bool,
-    /// Block, in dem er steckt, und seit wann
+    /// Block it is stuck in, and since when
     pub stuck: Option<(BlockPos, u32)>,
 }
 
@@ -58,13 +58,13 @@ impl Missile {
     }
 }
 
-/// Blickwinkel eines fliegenden Geschosses.
+/// Angles of a flying projectile.
 pub fn heading(velocity: [f64; 3]) -> (f32, f32) {
     let [x, y, z] = velocity;
     (x.atan2(z).to_degrees() as f32, y.atan2(x.hypot(z)).to_degrees() as f32)
 }
 
-/// Mittlere Farbe aller Wirkungen, staerkere zaehlen mehr.
+/// Average color of all effects, stronger ones count more.
 fn blend(potion: &Potion) -> i32 {
     if let Some(color) = potion.color {
         return color;
@@ -83,7 +83,7 @@ fn blend(potion: &Potion) -> i32 {
 }
 
 impl Server {
-    /// Wirft den Gegenstand in der Hand. `false`, wenn er sich nicht werfen laesst.
+    /// Throws the item in the hand. `false` if it cannot be thrown.
     pub fn throw_item(&mut self, pid: Pid, offhand: bool, name: &str) -> bool {
         let (kind, speed, lift) = match name {
             "snowball" => ("snowball", 1.5, 0.0),
@@ -101,7 +101,7 @@ impl Server {
         true
     }
 
-    /// Platz des Pfeils, den ein Bogen als Naechstes verschiesst.
+    /// Slot of the arrow a bow shoots next.
     pub fn ammunition(&self, pid: Pid) -> Option<usize> {
         let player = &self.players[pid];
         let held = HOTBAR + player.held;
@@ -113,7 +113,7 @@ impl Server {
         slots.into_iter().find(fits)
     }
 
-    /// Laesst die gespannte Sehne los.
+    /// Releases the drawn bowstring.
     pub fn release_bow(&mut self, pid: Pid) {
         let Some((since, offhand)) = self.players[pid].drawing else { return };
         let bow = self.players[pid].hand(offhand).clone();
@@ -157,7 +157,7 @@ impl Server {
         let raised = f64::from(player.pitch + lift).to_radians();
         let aim = [-yaw.sin() * pitch.cos(), -raised.sin(), yaw.cos() * pitch.cos()];
         let length = aim.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
-        // Der Schwung des Werfenden kommt hinzu.
+        // The momentum of the thrower is added.
         let own: [f64; 3] = std::array::from_fn(|i| (player.pos[i] - player.before[i]).clamp(-1.0, 1.0));
         let own = [own[0], if player.ground { 0.0 } else { own[1] }, own[2]];
         let ([x, y, z], owner) = (player.eyes(), player.entity);
@@ -168,7 +168,7 @@ impl Server {
         self.spawn(Kind::Missile(Box::new(Missile { owner, kind, item, arrow })), [x, y - 0.1, z], velocity);
     }
 
-    /// Bewegt ein Geschoss. `false`, wenn es verschwindet.
+    /// Moves a projectile. `false` if it disappears.
     pub fn tick_missile(&mut self, index: usize, entity: &mut Entity) -> bool {
         let Kind::Missile(missile) = &mut entity.kind else { return false };
         if let Some(arrow) = &mut missile.arrow
@@ -180,7 +180,7 @@ impl Server {
             if self.world.get(block).is_none_or(|state| !self.data.collision(state).is_empty()) {
                 return true;
             }
-            // Der Halt ist weg, er faellt weiter.
+            // The support is gone, it keeps falling.
             arrow.stuck = None;
             entity.velocity = [0.0, -0.05, 0.0];
             entity.set_resting(false);
@@ -229,7 +229,7 @@ impl Server {
         true
     }
 
-    /// Wer als Erstes auf der Strecke steht, und seine Entfernung.
+    /// Who stands first on the path, and their distance.
     fn struck(&self, from: [f64; 3], aim: [f64; 3], reach: f64, owner: i32, age: u32) -> Option<(Mark, f64)> {
         let to: [f64; 3] = std::array::from_fn(|i| from[i] + aim[i] * reach);
         let path =
@@ -249,7 +249,7 @@ impl Server {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// Schaden eines Pfeils nach Tempo, Bogen und Zufall
+    /// Damage of an arrow by speed, bow and chance
     fn impact(&mut self, entity: &Entity, arrow: &Arrow) -> f32 {
         let speed = entity.velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
         let mut damage = (speed * arrow.damage).ceil() as i32;
@@ -263,7 +263,7 @@ impl Server {
         let Kind::Missile(missile) = &entity.kind else { return false };
         let missile = missile.clone();
         let Some(arrow) = &missile.arrow else {
-            // Schneebaelle und Eier stossen nur.
+            // Snowballs and eggs only push.
             self.hurt_mob(victim, "thrown", 0.0, Some(missile.owner));
             self.shatter(entity, &missile);
             return false;
@@ -309,7 +309,7 @@ impl Server {
             damage = self.scaled(damage);
         }
         if !self.hurt_by(victim, "arrow", damage, owner, foe) {
-            // Vom Schild oder von der Schonzeit abgewehrt, er prallt ab.
+            // Blocked by the shield or the grace period, it bounces off.
             entity.velocity = entity.velocity.map(|v| v * -0.1);
             return entity.velocity.iter().any(|v| v.abs() > 0.02);
         }
@@ -326,7 +326,7 @@ impl Server {
         {
             player.fire = player.fire.max(100);
         }
-        // Getraenkte Pfeile wirken ein Achtel so lange wie der Trank.
+        // Tipped arrows last an eighth as long as the potion.
         for (id, ticks, level) in missile.item.potion().into_iter().flat_map(|p| p.doses) {
             self.add_effect(victim, Effect::new((id, (ticks / 8).max(1), level)), 1.0, owner);
         }
@@ -343,7 +343,7 @@ impl Server {
         let owner = missile.owner;
         let Some(arrow) = &mut missile.arrow else {
             let missile = missile.clone();
-            // Enderperlen sollen niemanden in der Wand absetzen.
+            // Ender pearls should not put anyone inside a wall.
             let step =
                 [[0.0, -1.8, 0.0], [0.0; 3], [0.0, 0.0, -0.3], [0.0, 0.0, 0.3], [-0.3, 0.0, 0.0], [0.3, 0.0, 0.0]]
                     [face];
@@ -373,7 +373,7 @@ impl Server {
         true
     }
 
-    /// Geworfenes zerbricht und wirkt.
+    /// Thrown items break and take effect.
     fn shatter(&mut self, entity: &Entity, missile: &Missile) {
         let [x, y, z] = entity.pos;
         let block = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
@@ -401,14 +401,14 @@ impl Server {
                     self.give_experience(pid, amount as i32);
                 }
             }
-            // Schneebaelle und Eier zerplatzen nur.
+            // Snowballs and eggs just burst.
             _ => {
                 self.tracker.emit(entity.cell, &packets::entity_event(entity.id, 3));
             }
         }
     }
 
-    /// Verteilt die Wirkungen eines Wurftranks, mit wachsendem Abstand schwaecher.
+    /// Distributes the effects of a splash potion, weaker with growing distance.
     fn splash(&mut self, center: [f64; 3], potion: &Potion, owner: Option<Pid>, thrower: i32) {
         let instant = |id: i32| self.data.effects.get(id as usize).is_some_and(|e| e.instant);
         let event = if potion.doses.iter().any(|(id, ..)| instant(*id)) { 2007 } else { 2002 };
@@ -425,7 +425,7 @@ impl Server {
             }
         }
         for pid in self.players_near(flask.grown([4.0, 2.0, 4.0])) {
-            // Es zaehlt der Abstand der Koerper, nicht der ihrer Mitten.
+            // What counts is the distance of the bodies, not of their centers.
             let share = 1.0 - flask.gap(&self.players[pid].body()) / 4.0;
             if share <= 0.0 {
                 continue;
@@ -439,7 +439,7 @@ impl Server {
         }
     }
 
-    /// Hebt einen steckenden Pfeil auf. `true`, wenn er danach weg ist.
+    /// Picks up a stuck arrow. `true` if it is gone afterwards.
     pub fn take_arrow(&mut self, pid: Pid, index: usize) -> bool {
         let Some(entity) = self.entities.get(index) else { return false };
         let Kind::Missile(missile) = &entity.kind else { return false };

@@ -1,9 +1,8 @@
-//! Erzeugt Welten, die bei gleichem Seed denen des Spiels entsprechen.
+//! Generates worlds that match the game's for the same seed.
 //!
-//! Die Vorschriften, also Dichtefunktionen, Oberflaechenregeln und Merkmale, liegen als
-//! Daten in der lokalen Spielinstallation. Dieser Teil wertet sie aus. Weil schon ein
-//! anders gerundetes Bit einen Block verschieben kann, folgt die Reihenfolge der
-//! Rechenschritte und Zufallszuege genau dem Vorbild.
+//! The rules, meaning density functions, surface rules and features, are stored as data in the
+//! local game installation. This part evaluates them. Because even one bit rounded differently can
+//! move a block, the order of the computation steps and random draws follows the original exactly.
 
 mod aquifer;
 mod carver;
@@ -15,7 +14,12 @@ mod dripstone;
 mod feature;
 mod field;
 mod foliage;
+mod frame;
 mod ice;
+mod jigsaw;
+mod mansion;
+mod mine;
+mod monument;
 mod multiface;
 mod noise;
 mod placement;
@@ -26,8 +30,11 @@ mod random;
 #[cfg(test)]
 mod reference;
 mod region;
+mod relic;
 mod shape;
 mod stone;
+mod stronghold;
+mod structure;
 mod surface;
 mod tables;
 mod template;
@@ -50,18 +57,18 @@ use values::field;
 
 pub(crate) use crate::chunk::{HEIGHT, MAX_Y, MIN_Y};
 
-/// Erste Hoehe ueber dem Meer
+/// First height above the sea
 pub const SEA_LEVEL: i32 = 63;
-/// Darunter fuellt Lava alle Hohlraeume.
+/// Below this, lava fills all cavities.
 const LAVA_LEVEL: i32 = -54;
 
-/// Die Dichtefunktionen der Oberwelt.
+/// The density functions of the Overworld.
 struct Router {
     density: Function,
-    /// Vorlaeufige Oberflaeche, grob fuer das Grundwasser und fein fuer den Belag
+    /// Preliminary surface, coarse for the groundwater and fine for the covering
     surface: Function,
     chunk_surface: Function,
-    /// Temperatur, Feuchte, Festland, Abtragung, Tiefe, Eigenart
+    /// Temperature, humidity, continentalness, erosion, depth, weirdness
     climate: [Function; 6],
     barrier: Function,
     floodedness: Function,
@@ -96,11 +103,11 @@ impl Router {
     }
 }
 
-/// Liest einen Blockzustand: nur ein Name oder `{id, properties}`.
+/// Reads a block state: just a name or `{id, properties}`.
 fn block_state(data: &GameData, json: &Value) -> Result<u16, String> {
     let name = json.as_str().or_else(|| json["id"].as_str()).or_else(|| json["Name"].as_str());
-    let name = name.ok_or_else(|| format!("Blockzustand erwartet: {json}"))?;
-    let state = data.parse_state(name).ok_or_else(|| format!("Unbekannter Block {name}"))?;
+    let name = name.ok_or_else(|| format!("Block state expected: {json}"))?;
+    let state = data.parse_state(name).ok_or_else(|| format!("Unknown block {name}"))?;
     let props = json.get("properties").or_else(|| json.get("Properties")).and_then(Value::as_object);
     Ok(props.into_iter().flatten().fold(state, |state, (key, value)| match value {
         Value::String(text) => data.with(state, key, text),
@@ -108,17 +115,17 @@ fn block_state(data: &GameData, json: &Value) -> Result<u16, String> {
     }))
 }
 
-/// Liest eine Auswahl von Biomen: Name, Tag mit `#` oder Liste davon.
+/// Reads a selection of biomes: name, tag with `#` or a list of them.
 fn biome_set(data: &GameData, json: &Value) -> Result<BiomeSet, String> {
     const REGISTRY: &str = "minecraft:worldgen/biome";
     let mut set = BiomeSet::default();
     let single = std::slice::from_ref(json);
     for entry in json.as_array().map_or(single, Vec::as_slice) {
-        let name = entry.as_str().ok_or_else(|| format!("Biom erwartet: {entry}"))?;
+        let name = entry.as_str().ok_or_else(|| format!("Biome expected: {entry}"))?;
         match name.strip_prefix('#') {
             Some(tag) => data.tag(REGISTRY, tag).iter().for_each(|id| set.insert(*id as u8)),
             None => {
-                let id = data.registry_id(REGISTRY, name).ok_or_else(|| format!("Unbekanntes Biom {name}"))?;
+                let id = data.registry_id(REGISTRY, name).ok_or_else(|| format!("Unknown biome {name}"))?;
                 set.insert(id as u8);
             }
         }

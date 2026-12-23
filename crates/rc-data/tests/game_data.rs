@@ -1,5 +1,5 @@
-//! Prueft die importierten Daten. Ohne lokale Datendatei (siehe `rustcraft setup`)
-//! werden die Tests uebersprungen, weil die Datei nicht im Repository liegt.
+//! Checks the imported data. Without a local data file (see `rustcraft setup`) the tests are
+//! skipped because the file is not in the repository.
 
 use std::path::Path;
 
@@ -9,10 +9,10 @@ use rc_data::{GameData, Rng, state_flags};
 fn data() -> Option<&'static GameData> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
     if !path.exists() {
-        eprintln!("uebersprungen: {} fehlt, bitte zuerst `rustcraft setup`", path.display());
+        eprintln!("skipped: {} is missing, please run `rustcraft setup` first", path.display());
         return None;
     }
-    Some(rc_data::init(&path).expect("Datendatei ist lesbar"))
+    Some(rc_data::init(&path).expect("Data file is readable"))
 }
 
 #[test]
@@ -90,11 +90,11 @@ fn loot_follows_tool_and_state() {
     let grown = drops("wheat[age=7]", "stone", &[]);
     assert_eq!(grown[0], (id("wheat"), 1));
     assert_eq!(drops("wheat[age=2]", "stone", &[]), [(id("wheat_seeds"), 1)]);
-    // Eine doppelte Stufe laesst zwei Stueck fallen.
+    // A double slab drops two pieces.
     assert_eq!(drops("oak_slab[type=double]", "stone", &[]), [(id("oak_slab"), 2)]);
-    // Glueck III muss im Mittel deutlich mehr Kohle liefern.
+    // Fortune III must yield clearly more coal on average.
     let total: i32 = (0..2000).map(|_| drops("coal_ore", "iron_pickaxe", &[("minecraft:fortune", 3)])[0].1).sum();
-    assert!((4000..4800).contains(&total), "Summe {total}");
+    assert!((4000..4800).contains(&total), "Sum {total}");
 }
 
 #[test]

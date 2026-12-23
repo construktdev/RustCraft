@@ -1,4 +1,5 @@
-//! Zufallsgroessen aus den Spieldaten: ganze Zahlen, Kommazahlen, Hoehen und gewichtete Listen.
+//! Random quantities from the game data: integers, floating-point numbers, heights and weighted
+//! lists.
 
 use serde_json::Value;
 
@@ -7,13 +8,13 @@ use super::{MAX_Y, MIN_Y, SEA_LEVEL};
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Liest einen Teil einer Beschreibung und nennt im Fehlerfall, was fehlt.
+/// Reads a part of a description and, in case of an error, names what is missing.
 pub fn field<'a>(json: &'a Value, key: &str) -> Result<&'a Value> {
-    json.get(key).ok_or_else(|| format!("{key} fehlt in {json}"))
+    json.get(key).ok_or_else(|| format!("{key} is missing in {json}"))
 }
 
 pub fn int(json: &Value, key: &str) -> Result<i32> {
-    field(json, key)?.as_i64().map(|v| v as i32).ok_or_else(|| format!("{key} ist keine ganze Zahl in {json}"))
+    field(json, key)?.as_i64().map(|v| v as i32).ok_or_else(|| format!("{key} is not an integer in {json}"))
 }
 
 pub fn int_or(json: &Value, key: &str, default: i32) -> i32 {
@@ -21,7 +22,7 @@ pub fn int_or(json: &Value, key: &str, default: i32) -> i32 {
 }
 
 pub fn float(json: &Value, key: &str) -> Result<f32> {
-    field(json, key)?.as_f64().map(|v| v as f32).ok_or_else(|| format!("{key} ist keine Zahl in {json}"))
+    field(json, key)?.as_f64().map(|v| v as f32).ok_or_else(|| format!("{key} is not a number in {json}"))
 }
 
 pub fn float_or(json: &Value, key: &str, default: f32) -> f32 {
@@ -33,19 +34,19 @@ pub fn flag(json: &Value, key: &str) -> bool {
 }
 
 pub fn text<'a>(json: &'a Value, key: &str) -> Result<&'a str> {
-    field(json, key)?.as_str().ok_or_else(|| format!("{key} ist kein Text in {json}"))
+    field(json, key)?.as_str().ok_or_else(|| format!("{key} is not text in {json}"))
 }
 
 pub fn list<'a>(json: &'a Value, key: &str) -> Result<&'a [Value]> {
-    field(json, key)?.as_array().map(Vec::as_slice).ok_or_else(|| format!("{key} ist keine Liste in {json}"))
+    field(json, key)?.as_array().map(Vec::as_slice).ok_or_else(|| format!("{key} is not a list in {json}"))
 }
 
-/// Art eines Teils ohne `minecraft:`.
+/// Kind of a part without `minecraft:`.
 pub fn kind(json: &Value) -> Result<&str> {
     text(json, "type").map(rc_data::short)
 }
 
-/// Liste mit Gewichten.
+/// List with weights.
 #[derive(Clone, Debug)]
 pub struct Weighted<T> {
     entries: Vec<(T, i32)>,
@@ -58,7 +59,7 @@ impl<T> Weighted<T> {
         Self { entries, total }
     }
 
-    /// Liest `[{data, weight}, ...]`.
+    /// Reads `[{data, weight}, ...]`.
     pub fn parse(json: &[Value], mut read: impl FnMut(&Value) -> Result<T>) -> Result<Self> {
         json.iter()
             .map(|e| Ok((read(field(e, "data")?)?, int_or(e, "weight", 1))))
@@ -89,7 +90,7 @@ impl<T> Weighted<T> {
 pub enum Ints {
     Const(i32),
     Uniform(i32, i32),
-    /// Kleine Werte haeufiger
+    /// Small values more often
     Low(i32, i32),
     VeryLow(i32, i32),
     Clamped(Box<Ints>, i32, i32),
@@ -136,7 +137,7 @@ impl Ints {
                 }
             }
             "weighted_list" => Self::Weighted(Weighted::parse(list(json, "distribution")?, Self::parse)?),
-            other => return Err(format!("Unbekannte Zahlenart {other}")),
+            other => return Err(format!("Unknown number type {other}")),
         })
     }
 
@@ -168,7 +169,7 @@ impl Ints {
         }
     }
 
-    /// Kleinster moeglicher Wert.
+    /// Smallest possible value.
     pub fn min(&self) -> i32 {
         match self {
             Self::Const(v) => *v,
@@ -179,7 +180,7 @@ impl Ints {
         }
     }
 
-    /// Groesster moeglicher Wert.
+    /// Largest possible value.
     pub fn max(&self) -> i32 {
         match self {
             Self::Const(v) => *v,
@@ -205,7 +206,7 @@ pub fn normal(random: &mut Random, mean: f32, deviation: f32) -> f32 {
     mean + random.gaussian() as f32 * deviation
 }
 
-/// Gleichverteilt von `min` bis ausschliesslich `max`.
+/// Uniform from `min` up to but excluding `max`.
 pub fn between(random: &mut Random, min: f32, max: f32) -> f32 {
     random.f32() * (max - min) + min
 }
@@ -235,7 +236,7 @@ impl Floats {
             "trapezoid" => {
                 Self::Trapezoid { min: float(json, "min")?, max: float(json, "max")?, plateau: float(json, "plateau")? }
             }
-            other => return Err(format!("Unbekannte Zahlenart {other}")),
+            other => return Err(format!("Unknown number type {other}")),
         })
     }
 
@@ -254,7 +255,7 @@ impl Floats {
     }
 }
 
-/// Hoehenangabe, bezogen auf Null, den Boden, die Decke oder den Meeresspiegel.
+/// Height specification, relative to zero, the bottom, the top or sea level.
 pub fn anchor(json: &Value) -> Result<i32> {
     if let Some(value) = json.as_i64() {
         return Ok(value as i32);
@@ -268,7 +269,7 @@ pub fn anchor(json: &Value) -> Result<i32> {
     known
         .iter()
         .find_map(|(key, resolve)| json[key].as_i64().map(|v| resolve(v as i32)))
-        .ok_or_else(|| format!("Unbekannte Hoehenangabe {json}"))
+        .ok_or_else(|| format!("Unknown height {json}"))
 }
 
 #[derive(Clone, Debug)]
@@ -300,7 +301,7 @@ impl Heights {
             "trapezoid" => Self::Trapezoid { min, max, plateau: int_or(json, "plateau", 0) },
             "biased_to_bottom" => Self::Low { min, max, inner },
             "very_biased_to_bottom" => Self::VeryLow { min, max, inner },
-            other => return Err(format!("Unbekannte Hoehenverteilung {other}")),
+            other => return Err(format!("Unknown height distribution {other}")),
         })
     }
 
@@ -350,6 +351,6 @@ mod tests {
     fn anchors_refer_to_the_world_limits() {
         assert_eq!(anchor(&json!({"above_bottom": 8})), Ok(-56));
         assert_eq!(anchor(&json!({"below_top": 0})), Ok(319));
-        assert!(anchor(&json!({"daneben": 1})).is_err());
+        assert!(anchor(&json!({"beside": 1})).is_err());
     }
 }

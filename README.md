@@ -7,8 +7,8 @@ administration features you know from there. Players connect with the unmodified
 RustCraft is written from scratch based on the publicly documented network protocol. It contains no code and no game
 files from Mojang or PaperMC and is not affiliated with either.
 
-> **Up front:** The focus is on building, survival and player versus player in the Overworld. There are no mobs,
-> villages, redstone, Nether or End, and Bukkit or Paper plugins (`.jar`) do not run here.
+> **Up front:** The focus is on building, survival and player versus player in the Overworld. There is no redstone,
+> Nether or End, and Bukkit or Paper plugins (`.jar`) do not run here.
 > Everything else is listed under [Limitations](#limitations).
 
 ## Quick start
@@ -19,8 +19,9 @@ You need Rust, an installation of Minecraft 26.3 (started once from the launcher
 cargo run --release -- setup
 ```
 
-This is a one-time step that reads identifiers, recipes, loot tables and block properties from your own game
-installation and stores them in `data/26.3.rcdata`. It takes about 15 seconds. The file is derived from the game and is
+This is a one-time step that reads identifiers, recipes, loot tables, block properties, world generation settings and
+structure templates from your own game installation and stores them in `data/26.3.rcdata`. It takes a little over a
+minute. After an update of RustCraft, repeat it if the server asks for it. The file is derived from the game and is
 meant for you only, so do not redistribute it (`.gitignore` excludes it).
 
 ```powershell
@@ -41,13 +42,14 @@ If you open the server to others, the
 
 | Area | Scope |
 |---|---|
-| **World** | Custom terrain generator with biomes, caves, ores, trees and plants, as well as flat worlds; sky and block light; storage in the game's region format |
+| **World** | Vanilla seeds: the same seed gives the same Overworld as in the game, including biomes, caves, ores, plants and structures such as villages, mineshafts, strongholds, ocean monuments and woodland mansions; flat worlds; sky and block light; storage in the game's region format |
+| **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing |
 | **Survival** | Mining with tools and enchantments, loot tables, hunger, healing, fall damage, drowning, fire, lava, beds, death and respawning, experience |
 | **Crafting** | 1185 crafting recipes, crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes |
 | **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, snowballs, ender pearls, splash potions, TNT |
 | **Effects** | Status effects from food, potions, arrows and `/effect`, including their modifiers |
 | **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, time of day, weather |
-| **Administration** | 40 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
+| **Administration** | 41 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
 | **Protection** | Movement checks (speed, flying, through walls), reach checks, anti-xray, packet, connection and chat limits |
 | **Network** | Encrypted login with a Microsoft account, compression, Velocity forwarding |
 
@@ -67,20 +69,16 @@ If you open the server to others, the
 
 A tick may take at most 50 ms for the game to run at 20 TPS. In all cases it was a steady 20 TPS:
 
-| Test clients | Average tick | 95% below | Maximum | Memory |
-|---|---:|---:|---:|---:|
-| 50 milling about in a small area | 0.37 ms | 0.45 ms | 0.54 ms | 58 MiB |
-| 300 milling about in a small area | 1.29 ms | 1.54 ms | 1.80 ms | 98 MiB |
-| 1,000 milling about within a radius of 64 blocks | 4.26 ms | 5.40 ms | 6.29 ms | 249 MiB |
-| 200 building, around 1,000 block changes per second | 0.44 ms | 0.54 ms | 0.59 ms | 46 MiB |
-| 100 flying into new terrain, view distance 10 | 1.73 ms | 2.17 ms | 2.68 ms | 210 MiB |
+| Test clients | Mobs and other entities | Average tick | 95% below | Maximum | Memory |
+|---|---:|---:|---:|---:|---:|
+| 300 milling about in a small area | 566 | 5.42 ms | 7.35 ms | 12.56 ms | 384 MiB |
+| 100 flying into new terrain | 921 | 12.10 ms | 17.52 ms | 23.53 ms | 439 MiB |
 
-Without players the server uses about 40 MiB. The median join took 30 to 80 ms, and the full view was in place after
-0.4 to 0.6 seconds.
+View distance was 10. In the second case, the median join took 0.6 seconds until the full view was in place.
 
 Measured on a Ryzen 5 7500F with 32 GB running Windows 11. Server and test clients ran on the same machine, with no real
-network involved. I have not measured a comparison with Paper. It would also be skewed, because Paper computes mobs,
-redstone and much more that is missing here.
+network involved. I have not measured a comparison with Paper. It would also be skewed, because Paper computes redstone,
+the full behavior of mobs and much more that is missing here.
 
 To measure it yourself, with a test server on the same machine using `online-mode=false`, `gamemode=creative` and
 `max-players=300`:
@@ -98,9 +96,9 @@ unknown entries are left untouched.
 
 **`server.properties`** contains the usual: `server-ip`, `server-port`, `motd`, `max-players`, `online-mode`,
 `white-list`, `level-name`, `level-seed`, `level-type` (`normal` or `flat`), `generator-settings` (layers and biome of
-the flat world, such as `bedrock,2*dirt,grass_block;plains`), `gamemode`, `difficulty`, `hardcore`, `pvp`,
+the flat world, such as `bedrock,2*dirt,grass_block;plains`), `generate-structures`, `gamemode`, `difficulty`, `hardcore`, `pvp`,
 `spawn-protection`, `view-distance`, `simulation-distance`, `player-idle-timeout`, `enable-rcon` and more. World settings
-such as `level-seed`, `difficulty` and `hardcore` only apply when the world is created; after that, what is stored in the
+such as `level-seed`, `generate-structures`, `difficulty` and `hardcore` only apply when the world is created; after that, what is stored in the
 world counts.
 
 Without `server-ip`, the server accepts players on all of the machine's addresses, over IPv4 and IPv6. Separate multiple
@@ -132,8 +130,8 @@ internet.
 `/help` lists everything you are allowed to use.
 
 - **Everyone:** `help`, `list`, `tps`, `version`, `plugins`, `spawn`, `me`, `msg`
-- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `say`, `title`, `time`, `weather`,
-  `difficulty`, `gamerule`, `seed`, `setblock`, `fill`, `setworldspawn`, `spawnpoint`, `mspt`
+- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `summon`, `say`, `title`, `time`,
+  `weather`, `difficulty`, `gamerule`, `seed`, `setblock`, `fill`, `setworldspawn`, `spawnpoint`, `mspt`
 - **Level 3:** `kick`, `ban`, `ban-ip`, `pardon`, `pardon-ip`, `banlist`, `whitelist`, `op`, `deop`, `reload`
 - **Level 4:** `save-all`, `stop`
 
@@ -189,9 +187,11 @@ RustCraft reads and writes the 26.3 world format, and the game can open RustCraf
 server folder and enter its name as `level-name`. **Work with a copy of the world.**
 
 - The server adopts the seed, game rules, time, weather, difficulty and spawn point. Anything it does not recognize, such
-  as mob rules or the recipe book, is written back unchanged.
-- Mobs, the Nether and the End are stored in separate files. RustCraft neither loads nor touches them.
-- New chunks come from RustCraft's own generator, which is visible at the border with the old terrain.
+  as the recipe book, is written back unchanged.
+- The game keeps mobs, the Nether and the End in separate files. RustCraft neither loads nor touches them, so existing
+  animals and villagers do not appear.
+- New chunks continue the terrain of worlds generated with 26.3 seamlessly. Next to chunks from other versions, or from
+  RustCraft versions before vanilla seeds were supported, a visible border remains.
 - Players who were in the Nether or the End appear at the spawn point.
 - Worlds from before 26.1 have a different layout. Open them once with Minecraft 26.3, which converts them. Until then
   RustCraft rejects them, as it does worlds from newer versions.
@@ -235,7 +235,11 @@ building. Only Windows 11 has been tested so far.
 
 ## Limitations
 
-- **No mobs**, which also means no animals, villagers or monsters, and no structures such as villages or strongholds.
+- **Mobs are simplified.** There is no riding, taming, trading or leashing, villagers do not work, and there are no raids,
+  patrols, wandering traders or bosses. Structures lack their minecarts (including those with chests in mineshafts),
+  armor stands and item frames.
+- **Chest contents** come from the game's loot tables and are fixed by the seed, but individual rolls differ from the
+  game.
 - **No redstone.** Levers, buttons and doors can be operated by hand but do not switch anything. Hoppers, dispensers and
   droppers store items but do not move them. Pistons stay still.
 - **Overworld only.** Portals lead nowhere.

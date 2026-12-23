@@ -1,7 +1,7 @@
-//! Annahme von Verbindungen: Handshake, Serverliste, Anmeldung und Konfiguration.
+//! Accepting connections: handshake, server list, login and configuration.
 //!
-//! Jede Verbindung laeuft als eigene Aufgabe auf den Netzwerkfaeden. Erst wenn ein
-//! Spieler vollstaendig angemeldet ist, erfaehrt der Spieltakt von ihm.
+//! Every connection runs as its own task on the network threads. The game loop only learns about
+//! players once they are completely logged in.
 
 use std::collections::HashMap;
 use std::io;
@@ -51,7 +51,7 @@ pub struct Profile {
     pub properties: Vec<Property>,
 }
 
-/// Fertig angemeldeter Spieler auf dem Weg in die Welt.
+/// Fully logged-in player on the way into the world.
 pub struct Join {
     pub profile: Profile,
     pub settings: ClientSettings,
@@ -59,7 +59,7 @@ pub struct Join {
     pub saved: Option<Compound>,
 }
 
-/// Angaben fuer die Serverliste, vom Spieltakt aktuell gehalten.
+/// Information for the server list, kept up to date by the game loop.
 #[derive(Default)]
 pub struct Status {
     pub online: usize,
@@ -73,14 +73,14 @@ pub struct Shared {
     pub storage: Arc<Storage>,
     pub events: Sender<Event>,
     pub status: Mutex<Status>,
-    /// Fehlt, solange er noch erzeugt wird.
+    /// Missing while it is still being generated.
     pub key: OnceLock<ServerKey>,
-    /// Registries und Tags, fertig gerahmt fuer jede Anmeldung
+    /// Registries and tags, framed ready for every login
     registries: Bytes,
     gate: Gate,
 }
 
-/// Begrenzt, wie viele Verbindungen von einem Anschluss kommen. Der eigene Rechner darf alles.
+/// Limits how many connections come from one internet line. The local machine may do anything.
 struct Gate {
     most: usize,
     pause: Duration,
@@ -93,13 +93,13 @@ struct Visitor {
     login: Option<Instant>,
 }
 
-/// Eine offene Verbindung. Sie zaehlt, bis sie verworfen wird.
+/// An open connection. It counts until it is dropped.
 struct Visit<'a> {
     gate: &'a Gate,
     home: IpAddr,
 }
 
-/// Wofuer eine Adresse steht. Ein IPv6-Anschluss bekommt gleich ein ganzes Netz.
+/// What an address stands for. An IPv6 line receives an entire network at once.
 pub fn home(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) if !ip.is_loopback() => Ipv6Addr::from_bits(ip.to_bits() & u128::MAX << 64).into(),
@@ -110,7 +110,7 @@ pub fn home(ip: IpAddr) -> IpAddr {
 impl Gate {
     fn new(config: &Config) -> Self {
         let network = &config.settings.network;
-        // Hinter einem Proxy kommen alle Spieler von derselben Adresse.
+        // Behind a proxy all players come from the same address.
         let proxy = config.settings.proxy.velocity;
         let most = network.max_connections_per_ip;
         Self {
@@ -120,7 +120,7 @@ impl Gate {
         }
     }
 
-    /// `None`, wenn von dort schon zu viele Verbindungen offen sind.
+    /// `None` if too many connections from there are already open.
     fn enter(&self, ip: IpAddr) -> Option<Visit<'_>> {
         let home = home(ip);
         let mut visitors = self.visitors.lock();
@@ -141,8 +141,8 @@ impl Gate {
 }
 
 impl Visit<'_> {
-    /// Bremst Anmeldungen, aber keine Abfragen der Serverliste. Sonst scheitert, wer
-    /// die Liste aktualisiert und gleich danach beitritt.
+    /// Slows down logins but not queries of the server list. Otherwise anyone who refreshes the
+    /// list and joins right after would fail.
     fn may_log_in(&self) -> bool {
         let mut visitors = self.gate.visitors.lock();
         let visitor = visitors.entry(self.home).or_default();
@@ -171,9 +171,9 @@ enum Failure {
     Io(io::Error),
     Frame(FrameError),
     Decode(DecodeError),
-    /// Dem Spieler wurde ein Grund genannt.
+    /// The player was told a reason.
     Refused(String),
-    /// Normales Ende ohne Meldung
+    /// Normal end without a message
     Closed,
 }
 
@@ -224,8 +224,8 @@ impl Shared {
     }
 }
 
-/// Alle Registries und Tags. Der Client kennt die Inhalte aus seinen eigenen Dateien,
-/// der Server nennt nur Reihenfolge und Zugehoerigkeit.
+/// All registries and tags. The client knows the contents from its own files, the server only names
+/// order and membership.
 fn registry_packets(data: &GameData, config: &Config) -> Result<Bytes, String> {
     let ids = &data.packets.config_out;
     let encoder = FrameEncoder::new(config.compression_threshold, 6);
@@ -258,17 +258,17 @@ fn registry_packets(data: &GameData, config: &Config) -> Result<Bytes, String> {
     Ok(out.freeze())
 }
 
-/// Belegt den Port auf allen genannten Adressen, die durch Komma getrennt sind.
-/// Ohne Angabe auf allen des Rechners, ueber IPv4 und IPv6.
+/// Binds the port on all given addresses, separated by commas. Without any, on all addresses of the
+/// machine, over IPv4 and IPv6.
 pub async fn bind(hosts: &str, port: u16) -> Result<Vec<TcpListener>, String> {
     let everywhere = hosts.is_empty();
     let mut listeners = Vec::new();
     for host in if everywhere { "0.0.0.0,::" } else { hosts }.split(',').map(str::trim) {
-        let failed = |e: io::Error| format!("Port {port} auf {host} ist nicht nutzbar: {e}");
+        let failed = |e: io::Error| format!("Port {port} on {host} cannot be used: {e}");
         for address in tokio::net::lookup_host((host, port)).await.map_err(failed)? {
             match open(address) {
                 Ok(listener) => listeners.push(listener),
-                // Auf manchen Rechnern ist IPv6 abgeschaltet.
+                // IPv6 is turned off on some machines.
                 Err(e) if everywhere && address.is_ipv6() && e.kind() != io::ErrorKind::AddrInUse => {}
                 Err(e) => return Err(failed(e)),
             }
@@ -280,10 +280,10 @@ pub async fn bind(hosts: &str, port: u16) -> Result<Vec<TcpListener>, String> {
 fn open(address: SocketAddr) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
     if address.is_ipv6() {
-        // IPv4 hat einen eigenen Eintrag. Ohne diese Angabe entscheidet jedes System anders.
+        // IPv4 has an entry of its own. Without this setting every system decides differently.
         socket.set_only_v6(true)?;
     }
-    // Erlaubt den sofortigen Neustart. Unter Windows geht das ohnehin.
+    // Allows an immediate restart. On Windows that works anyway.
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
@@ -304,8 +304,8 @@ pub async fn listen(shared: Arc<Shared>, listener: TcpListener) {
                 });
             }
             Err(e) => {
-                // Etwa zu viele offene Dateien. Kurz warten statt im Kreis zu laufen.
-                warning!("Verbindung nicht angenommen: {e}");
+                // Too many open files, for example. Wait briefly instead of spinning.
+                warning!("Connection not accepted: {e}");
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
@@ -322,7 +322,7 @@ struct Conn {
 }
 
 impl Conn {
-    /// Liest das naechste Paket nach `self.packet`.
+    /// Reads the next packet into `self.packet`.
     async fn read(&mut self) -> Outcome<()> {
         loop {
             if self.decoder.next(&mut self.input, &mut self.packet)? {
@@ -362,30 +362,30 @@ async fn handle(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, visit
         cipher: None,
         packet: Vec::new(),
     };
-    let name = if shared.config.log_ips { addr.to_string() } else { "<IP verborgen>".into() };
+    let name = if shared.config.log_ips { addr.to_string() } else { "<IP hidden>".into() };
     let start = tokio::time::timeout(LOGIN_TIMEOUT, begin(shared, &mut conn, addr, visit)).await;
     let (profile, addr) = match start {
         Ok(Ok(Some(found))) => found,
         Ok(Ok(None) | Err(Failure::Closed)) => return,
-        // Portscanner und abgebrochene Verbindungen sind im Internet Alltag.
+        // Port scanners and aborted connections are everyday life on the internet.
         Ok(Err(Failure::Io(_) | Failure::Frame(_) | Failure::Decode(_))) | Err(_) => return,
         Ok(Err(Failure::Refused(reason))) => {
-            info!("Anmeldung von {name} abgelehnt: {}", log::clean(&reason));
+            info!("Login of {name} rejected: {}", log::clean(&reason));
             return;
         }
     };
     let settings = match tokio::time::timeout(CONFIG_TIMEOUT, configure(shared, &mut conn)).await {
         Ok(Ok(settings)) => settings,
         Ok(Err(Failure::Refused(reason))) => {
-            info!("{} wurde abgelehnt: {}", profile.name, log::clean(&reason));
+            info!("{} was rejected: {}", profile.name, log::clean(&reason));
             return;
         }
         Ok(Err(e)) => {
-            info!("{} hat die Verbindung waehrend der Konfiguration verloren ({e:?})", profile.name);
+            info!("{} lost the connection during configuration ({e:?})", profile.name);
             return;
         }
         Err(_) => {
-            info!("{} hat die Konfiguration nicht rechtzeitig abgeschlossen", profile.name);
+            info!("{} did not complete the configuration in time", profile.name);
             return;
         }
     };
@@ -394,17 +394,17 @@ async fn handle(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, visit
     let saved = match tokio::task::spawn_blocking(move || storage.load_player(id)).await {
         Ok(Ok(saved)) => saved,
         result => {
-            // Lieber abweisen als mit leerem Inventar einsteigen und den Stand ueberschreiben.
+            // Better to reject than to join with an empty inventory and overwrite the saved data.
             let detail = match result {
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => e.to_string(),
                 Ok(Ok(_)) => return,
             };
-            crate::error!("Spielstand von {} nicht lesbar: {detail}", profile.name);
+            crate::error!("Player data of {} is not readable: {detail}", profile.name);
             let ids = &shared.data.packets.play_out;
             let mut packet = Vec::new();
             packet.varint(ids.disconnect);
-            Text::new("Dein Spielstand ist beschaedigt. Bitte melde dich beim Betreiber.").write(&mut packet);
+            Text::new("Your player data is damaged. Please contact the operator.").write(&mut packet);
             let _ = conn.send(&packet).await;
             return;
         }
@@ -412,7 +412,7 @@ async fn handle(shared: &Arc<Shared>, stream: TcpStream, addr: SocketAddr, visit
     play(shared, conn, addr, profile, settings, saved).await;
 }
 
-/// Handshake und alles bis zur bestaetigten Anmeldung. `None` nach einer Statusabfrage.
+/// Handshake and everything up to the confirmed login. `None` after a status query.
 async fn begin(
     shared: &Arc<Shared>,
     conn: &mut Conn,
@@ -430,12 +430,12 @@ async fn begin(
     match r.varint()? {
         1 => status(shared, conn).await.map(|()| None),
         2 | 3 if protocol != shared.data.protocol => {
-            let hint = if protocol < shared.data.protocol { "Dein Spiel ist zu alt" } else { "Dein Spiel ist zu neu" };
-            refuse(shared, conn, &format!("{hint}. Dieser Server laeuft mit Version {}.", shared.data.version)).await
+            let hint = if protocol < shared.data.protocol { "Your game is too old" } else { "Your game is too new" };
+            refuse(shared, conn, &format!("{hint}. This server runs version {}.", shared.data.version)).await
         }
         2 | 3 if !visit.may_log_in() => {
-            let _ = refuse::<()>(shared, conn, "Bitte warte einen Moment und verbinde dich dann erneut.").await;
-            // Eine Flut soll nicht auch noch das Protokoll fuellen.
+            let _ = refuse::<()>(shared, conn, "Please wait a moment and then reconnect.").await;
+            // A flood should not fill the log on top of everything else.
             Err(Failure::Closed)
         }
         2 | 3 => login(shared, conn, addr).await.map(Some),
@@ -447,7 +447,7 @@ async fn status(shared: &Shared, conn: &mut Conn) -> Outcome<()> {
     if !shared.config.enable_status {
         return Ok(());
     }
-    // Hoechstens eine Statusabfrage und ein Ping je Verbindung.
+    // At most one status query and one ping per connection.
     for _ in 0..2 {
         conn.read().await?;
         let mut r = Reader::new(&conn.packet);
@@ -489,7 +489,7 @@ async fn refuse<T>(shared: &Shared, conn: &mut Conn, reason: &str) -> Outcome<T>
     packet.varint(shared.data.packets.login_out.login_disconnect);
     packet.string(&Text::new(reason).to_json().to_string());
     conn.send(&packet).await?;
-    // Dem Client Zeit geben, die Meldung zu lesen, bevor die Verbindung endet.
+    // Give the client time to read the message before the connection ends.
     let _ = conn.stream.shutdown().await;
     Err(Failure::Refused(reason.replace('\n', " ")))
 }
@@ -507,7 +507,7 @@ async fn login(shared: &Arc<Shared>, conn: &mut Conn, mut addr: SocketAddr) -> O
     }
     let name = r.string(16)?.to_owned();
     if !valid_name(&name) {
-        return refuse(shared, conn, "Ungueltiger Spielername").await;
+        return refuse(shared, conn, "Invalid player name").await;
     }
 
     let profile = if shared.config.settings.proxy.velocity {
@@ -523,7 +523,7 @@ async fn login(shared: &Arc<Shared>, conn: &mut Conn, mut addr: SocketAddr) -> O
                 addr.set_ip(ip);
                 profile
             }
-            None => return refuse(shared, conn, "Dieser Server ist nur ueber den Proxy erreichbar.").await,
+            None => return refuse(shared, conn, "This server can only be reached through the proxy.").await,
         }
     } else if shared.config.online_mode {
         authenticate(shared, conn, &name, addr).await?
@@ -535,7 +535,7 @@ async fn login(shared: &Arc<Shared>, conn: &mut Conn, mut addr: SocketAddr) -> O
         let access = shared.access.read();
         access.refusal(profile.id, addr.ip()).or_else(|| {
             let bypass = access.ops.iter().any(|o| o.bypasses_player_limit && o.uuid == profile.id.to_string());
-            (shared.status.lock().online >= shared.config.max_players && !bypass).then(|| "Der Server ist voll.".into())
+            (shared.status.lock().online >= shared.config.max_players && !bypass).then(|| "The server is full.".into())
         })
     };
     if let Some(reason) = refusal {
@@ -583,10 +583,10 @@ pub fn write_properties(properties: &[Property], out: &mut Vec<u8>) {
     }
 }
 
-/// Verschluesselt die Verbindung und laesst Mojang die Identitaet bestaetigen.
+/// Encrypts the connection and has Mojang confirm the identity.
 async fn authenticate(shared: &Arc<Shared>, conn: &mut Conn, name: &str, addr: SocketAddr) -> Outcome<Profile> {
     let Some(key) = shared.key.get() else {
-        return refuse(shared, conn, "Der Server startet noch, bitte gleich erneut versuchen.").await;
+        return refuse(shared, conn, "The server is still starting, please try again shortly.").await;
     };
     let token: [u8; 4] = rand::random();
     let mut packet = Vec::new();
@@ -606,7 +606,7 @@ async fn authenticate(shared: &Arc<Shared>, conn: &mut Conn, name: &str, addr: S
     let secret = r.take(len)?.to_vec();
     let len = r.len(1024)?;
     let answer = r.take(len)?.to_vec();
-    // Die Entschluesselung rechnet spuerbar lange und gehoert nicht auf den Netzwerkfaden.
+    // Decryption takes noticeably long and does not belong on the network thread.
     let worker = shared.clone();
     let opened = tokio::task::spawn_blocking(move || {
         let key = worker.key.get()?;
@@ -618,7 +618,7 @@ async fn authenticate(shared: &Arc<Shared>, conn: &mut Conn, name: &str, addr: S
         _ => None,
     };
     let Some(secret) = secret else {
-        return refuse(shared, conn, "Die Verschluesselung konnte nicht eingerichtet werden.").await;
+        return refuse(shared, conn, "Encryption could not be set up.").await;
     };
     conn.cipher = Some((Encryptor::new(&secret), Decryptor::new(&secret)));
 
@@ -627,25 +627,25 @@ async fn authenticate(shared: &Arc<Shared>, conn: &mut Conn, name: &str, addr: S
     let url = format!("{service}/session/minecraft/hasJoined?username={name}&serverId={hash}");
     match tokio::task::spawn_blocking(move || fetch_profile(&url)).await {
         Ok(Ok(Some(profile))) => Ok(profile),
-        Ok(Ok(None)) => refuse(shared, conn, "Deine Anmeldung ist ungueltig. Bitte starte das Spiel neu.").await,
+        Ok(Ok(None)) => refuse(shared, conn, "Your login is invalid. Please restart the game.").await,
         Ok(Err(e)) => {
-            warning!("Anmeldedienst nicht erreichbar (Verbindung von {}): {e}", addr.port());
-            refuse(shared, conn, "Der Anmeldedienst ist nicht erreichbar. Bitte versuche es spaeter.").await
+            warning!("Login service unreachable (connection from {}): {e}", addr.port());
+            refuse(shared, conn, "The login service is unreachable. Please try again later.").await
         }
         Err(_) => Err(Failure::Closed),
     }
 }
 
-/// Sucht Kennung und genaue Schreibweise eines Spielernamens.
+/// Looks up the ID and exact spelling of a player name.
 pub fn lookup_profile(name: &str) -> Result<Option<(Uuid, String)>, String> {
     let url = format!("https://api.mojang.com/users/profiles/minecraft/{name}");
     Ok(fetch_profile(&url)?.map(|profile| (profile.id, profile.name)))
 }
 
-/// Haelt Verbindungen offen, damit nicht jede Anmeldung eine neue aushandelt.
+/// Keeps connections open so that not every login negotiates a new one.
 static WEB: LazyLock<ureq::Agent> = LazyLock::new(|| {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    // Vertraut den Zertifikaten des Betriebssystems.
+    // Trusts the certificates of the operating system.
     let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier);
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -654,22 +654,22 @@ static WEB: LazyLock<ureq::Agent> = LazyLock::new(|| {
     config.build().into()
 });
 
-/// `Ok(None)`, wenn der Dienst die Sitzung oder den Namen nicht kennt.
+/// `Ok(None)` if the service does not know the session or the name.
 fn fetch_profile(url: &str) -> Result<Option<Profile>, String> {
     let mut response = WEB.get(url).call().map_err(|e| e.to_string())?;
     match response.status().as_u16() {
         200 => {}
         204 | 403 | 404 => return Ok(None),
-        other => return Err(format!("Antwort {other}")),
+        other => return Err(format!("Response {other}")),
     }
     let body = response.body_mut().with_config().limit(256 * 1024).read_to_string().map_err(|e| e.to_string())?;
     let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     let text = |value: &serde_json::Value, key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_owned);
-    let id = text(&json, "id").and_then(|id| Uuid::parse(&id)).ok_or("Antwort ohne Kennung")?;
+    let id = text(&json, "id").and_then(|id| Uuid::parse(&id)).ok_or("Response without an ID")?;
     let properties = json.get("properties").and_then(|p| p.as_array()).into_iter().flatten();
     Ok(Some(Profile {
         id,
-        name: text(&json, "name").ok_or("Antwort ohne Namen")?,
+        name: text(&json, "name").ok_or("Response without a name")?,
         properties: properties
             .filter_map(|p| {
                 Some(Property { name: text(p, "name")?, value: text(p, "value")?, signature: text(p, "signature") })
@@ -678,7 +678,7 @@ fn fetch_profile(url: &str) -> Result<Option<Profile>, String> {
     }))
 }
 
-/// Prueft die signierten Spielerangaben eines Velocity-Proxys.
+/// Checks the signed player information of a Velocity proxy.
 fn read_forwarding(shared: &Shared, packet: &[u8]) -> Option<(Profile, IpAddr)> {
     let mut r = Reader::new(packet);
     if shared.data.packets.login_in(r.varint().ok()?) != Some(LoginIn::CustomQueryAnswer) {
@@ -747,8 +747,7 @@ async fn configure(shared: &Shared, conn: &mut Conn) -> Outcome<ClientSettings> 
                     known |= pack == ("minecraft", "core", data.version.as_str());
                 }
                 if !known {
-                    let reason =
-                        format!("Dieser Server braucht einen unveraenderten Client der Version {}.", data.version);
+                    let reason = format!("This server requires an unmodified client of version {}.", data.version);
                     packet.clear();
                     packet.varint(ids.disconnect);
                     Text::new(reason.as_str()).write(&mut packet);
@@ -791,16 +790,16 @@ async fn play(
         result = read_loop(shared, &link, reader, input, decoder, decryptor) => {
             let reason = match result {
                 Err(Failure::Refused(reason)) => reason,
-                Err(Failure::Io(e)) => format!("Verbindung verloren: {e}"),
-                Err(Failure::Frame(e)) => format!("Ungueltiger Datenstrom: {e:?}"),
-                Err(Failure::Decode(e)) => format!("Ungueltiges Paket: {e:?}"),
-                _ => "Verbindung getrennt".into(),
+                Err(Failure::Io(e)) => format!("Connection lost: {e}"),
+                Err(Failure::Frame(e)) => format!("Invalid data stream: {e:?}"),
+                Err(Failure::Decode(e)) => format!("Invalid packet: {e:?}"),
+                _ => "Connection closed".into(),
             };
             link.fail(&reason);
         }
         () = link.stop.notified() => {}
     }
-    // Der Schreibfaden darf noch eine Abschiedsmeldung zustellen.
+    // The writing task may still deliver a farewell message.
     let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
 }
 
@@ -812,8 +811,8 @@ async fn read_loop(
     mut decoder: FrameDecoder,
     mut decryptor: Option<Decryptor>,
 ) -> Outcome<()> {
-    // Ein Guthaben, das gleichmaessig nachlaeuft. Nach einer Stockung treffen Pakete
-    // gebuendelt ein, deshalb darf es einige Sekunden weit anwachsen.
+    // An allowance that refills steadily. After a stall packets arrive in bundles, so it may build
+    // up over several seconds.
     let rate = f64::from(shared.config.settings.network.max_packets_per_second);
     let (mut credit, mut last) = (rate * PACKET_BURST_SECONDS, Instant::now());
     let mut packet = Vec::new();
@@ -821,11 +820,11 @@ async fn read_loop(
         while decoder.next(&mut input, &mut packet)? {
             credit -= 1.0;
             if credit < 0.0 {
-                return Err(Failure::Refused("Zu viele Pakete".into()));
+                return Err(Failure::Refused("Too many packets".into()));
             }
             if let Some(parsed) = inbound::parse(shared.data, &packet)? {
                 let mut pending = link.push(parsed);
-                // Kommt der Spieltakt nicht hinterher, wird nicht weiter gelesen.
+                // If the game loop cannot keep up, reading stops.
                 while pending > 4096 && !link.is_closed() {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     pending = link.pending();
@@ -866,7 +865,7 @@ async fn write_loop(
                     Out::Raw(payload) => {
                         link.written(payload.len());
                         if let Err(e) = encoder.encode(&payload, &mut buffer) {
-                            link.fail(&format!("Paket nicht kodierbar: {e:?}"));
+                            link.fail(&format!("Packet cannot be encoded: {e:?}"));
                             break 'batches;
                         }
                     }
@@ -875,7 +874,7 @@ async fn write_loop(
                     break 'batches;
                 }
             }
-            // Was inzwischen dazukam, geht im selben Schreibvorgang mit.
+            // Whatever has arrived in the meantime goes along in the same write.
             match rx.try_recv() {
                 Ok(next) if !done => batch = next,
                 _ => break,
@@ -904,17 +903,17 @@ async fn transmit(
     let result = tokio::time::timeout(Duration::from_secs(30), writer.write_all(buffer)).await;
     buffer.clear();
     if buffer.capacity() > 1 << 20 {
-        // Nach der grossen Anfangsladung wieder klein werden.
+        // Shrink again after the large initial load.
         *buffer = BytesMut::with_capacity(16 * 1024);
     }
     match result {
         Ok(Ok(())) => true,
         Ok(Err(_)) => {
-            link.fail("Verbindung getrennt");
+            link.fail("Connection closed");
             false
         }
         Err(_) => {
-            link.fail("Zeitueberschreitung beim Senden");
+            link.fail("Timed out while sending");
             false
         }
     }
@@ -928,7 +927,7 @@ mod tests {
     fn a_flood_from_one_place_is_limited() {
         let gate = Gate { most: 2, pause: Duration::from_secs(60), visitors: Mutex::default() };
         let enter = |ip: &str| gate.enter(ip.parse().unwrap());
-        // Erst die Serverliste, gleich danach der Beitritt
+        // First the server list, the join right after
         drop(enter("198.51.100.7").unwrap());
         let first = enter("198.51.100.7").unwrap();
         assert!(first.may_log_in());
@@ -948,13 +947,13 @@ mod tests {
         assert!(gate.visitors.lock().values().filter(|v| v.open > 0).count() == 1);
     }
 
-    /// Eine Attrappe kann nicht zeigen, ob die Verschluesselung zu Mojang zustande kommt.
+    /// A mock cannot show whether the encryption to Mojang gets established.
     #[test]
-    #[ignore = "braucht das Internet: cargo test -p rc-server --lib -- --ignored"]
+    #[ignore = "needs the internet: cargo test -p rc-server --lib -- --ignored"]
     fn the_real_services_answer() {
         let known = lookup_profile("Notch").unwrap();
         assert!(known.is_some_and(|(id, name)| name == "Notch" && id != Uuid::offline("Notch")));
-        assert!(lookup_profile("Gibt_Es_Nicht_1x").unwrap().is_none());
+        assert!(lookup_profile("Not_A_Player_1x").unwrap().is_none());
         let made_up = "https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Notch&serverId=0";
         assert!(fetch_profile(made_up).unwrap().is_none());
     }

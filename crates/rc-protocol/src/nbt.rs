@@ -1,4 +1,4 @@
-//! NBT: das binaere Baumformat fuer Netzwerk und Weltdateien.
+//! NBT: the binary tree format for the network and world files.
 
 use bytes::BufMut;
 
@@ -22,8 +22,8 @@ pub enum Nbt {
     LongArray(Vec<i64>),
 }
 
-/// Verbund mit stabiler Reihenfolge. Die Verbuende sind klein, daher ist die
-/// lineare Suche schneller als eine Hashtabelle.
+/// Compound with a stable order. The compounds are small, so linear search is faster than a hash
+/// table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Compound(pub Vec<(String, Nbt)>);
 
@@ -32,7 +32,7 @@ impl Compound {
         Self::default()
     }
 
-    /// Fuegt an oder ersetzt.
+    /// Appends or replaces.
     pub fn put(&mut self, key: &str, value: impl Into<Nbt>) -> &mut Self {
         let value = value.into();
         match self.0.iter_mut().find(|(k, _)| k == key) {
@@ -55,7 +55,7 @@ impl Compound {
         self.0.is_empty()
     }
 
-    /// Ganzzahl beliebiger Breite.
+    /// Integer of any width.
     pub fn int(&self, key: &str) -> Option<i64> {
         self.get(key).and_then(Nbt::as_i64)
     }
@@ -176,13 +176,13 @@ impl Nbt {
         }
     }
 
-    /// Netzwerkform: Wurzel ohne Namen.
+    /// Network form: root without a name.
     pub fn write_network(&self, out: &mut Vec<u8>) {
         out.put_u8(self.type_id());
         self.write_payload(out);
     }
 
-    /// Dateiform: Wurzel mit (leerem) Namen.
+    /// File form: root with an (empty) name.
     pub fn write_named(&self, name: &str, out: &mut Vec<u8>) {
         out.put_u8(self.type_id());
         write_string(name, out);
@@ -223,7 +223,7 @@ impl Nbt {
         }
     }
 
-    /// Liest die Netzwerkform. `None` steht fuer ein leeres Wurzelelement.
+    /// Reads the network form. `None` stands for an empty root element.
     pub fn read_network(r: &mut Reader<'_>) -> Result<Option<Self>> {
         match r.u8()? {
             0 => Ok(None),
@@ -239,11 +239,11 @@ impl Nbt {
 
     fn read_payload(id: u8, r: &mut Reader<'_>, depth: usize) -> Result<Self> {
         if depth > MAX_DEPTH {
-            return Err(DecodeError::Invalid("NBT zu tief verschachtelt"));
+            return Err(DecodeError::Invalid("NBT nested too deeply"));
         }
-        // Jede Laenge wird vor dem Reservieren gegen die vorhandenen Daten geprueft.
+        // Every length is checked against the data present before reserving.
         let checked = |r: &Reader<'_>, len: i32, size: usize| -> Result<usize> {
-            let len = usize::try_from(len).map_err(|_| DecodeError::Invalid("NBT-Laenge"))?;
+            let len = usize::try_from(len).map_err(|_| DecodeError::Invalid("NBT length"))?;
             if len.saturating_mul(size) > r.remaining() {
                 return Err(DecodeError::Eof);
             }
@@ -267,7 +267,7 @@ impl Nbt {
                 let len = r.i32()?.max(0);
                 if item == 0 {
                     if len > 0 {
-                        return Err(DecodeError::Invalid("NBT-Liste ohne Typ"));
+                        return Err(DecodeError::Invalid("NBT list without a type"));
                     }
                     return Ok(Self::List(Vec::new()));
                 }
@@ -300,13 +300,13 @@ impl Nbt {
                 let len = checked(r, len, 8)?;
                 Self::LongArray((0..len).map(|_| r.i64()).collect::<Result<_>>()?)
             }
-            _ => return Err(DecodeError::Invalid("NBT-Typ")),
+            _ => return Err(DecodeError::Invalid("NBT type")),
         })
     }
 }
 
-/// Gemischte Listen werden als Verbundliste geschrieben: jedes Element, das kein
-/// Verbund ist, steckt dann in einem Verbund mit leerem Schluessel.
+/// Mixed lists are written as a list of compounds: every element that is not a compound is then
+/// wrapped in a compound with an empty key.
 fn write_list(items: &[Nbt], out: &mut Vec<u8>) {
     let Some(first) = items.first() else {
         out.put_u8(0);
@@ -341,8 +341,8 @@ fn unwrap_list_item(item: Nbt) -> Nbt {
     }
 }
 
-/// Abgewandeltes UTF-8: NUL als zwei Bytes, Zeichen ausserhalb der
-/// Grundebene als Ersatzpaar mit je drei Bytes.
+/// Modified UTF-8: NUL as two bytes, characters outside the basic plane as a surrogate pair of
+/// three bytes each.
 fn write_string(text: &str, out: &mut Vec<u8>) {
     if text.bytes().all(|b| b != 0 && b < 0xF0) {
         let len = text.len().min(usize::from(u16::MAX));
@@ -406,7 +406,7 @@ mod tests {
         Nbt::Compound(
             Compound::new()
                 .with("byte", 1i8)
-                .with("text", "Grüße 😀 \0 Ende")
+                .with("text", "Café 😀 \0 end")
                 .with("longs", vec![1i64, -1, i64::MAX])
                 .with("ints", vec![5i32, -6])
                 .with("bytes", vec![1u8, 255])
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn mixed_lists_are_wrapped_and_unwrapped() {
-        let value = Nbt::List(vec![Nbt::Int(1), Nbt::from("zwei"), Compound::new().with("a", 1i8).into()]);
+        let value = Nbt::List(vec![Nbt::Int(1), Nbt::from("two"), Compound::new().with("a", 1i8).into()]);
         let mut out = Vec::new();
         value.write_network(&mut out);
         assert_eq!(out[1], 10);
@@ -441,10 +441,10 @@ mod tests {
 
     #[test]
     fn hostile_input_is_rejected_without_huge_allocations() {
-        // Array behauptet zwei Milliarden Eintraege.
+        // Array claims two billion entries.
         let huge = [12u8, 0x7F, 0xFF, 0xFF, 0xFF];
         assert_eq!(Nbt::read_network(&mut Reader::new(&huge)), Err(DecodeError::Eof));
-        // Tausendfach verschachtelte Listen.
+        // Lists nested a thousand times.
         let mut deep = vec![9u8];
         for _ in 0..1000 {
             deep.extend_from_slice(&[9, 0, 0, 0, 1]);

@@ -1,4 +1,4 @@
-//! Staemme: gerade, gegabelte, dicke und solche mit Aesten.
+//! Trunks: straight, forked, thick and those with branches.
 
 use std::f32::consts::TAU;
 use std::f64::consts::PI;
@@ -17,12 +17,12 @@ use super::values::{Ints, field, float, int, int_or, kind};
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Ansatzpunkt einer Krone.
+/// Attachment point of a crown.
 pub struct Tip {
     pub p: BlockPos,
-    /// So viel breiter als ueblich wird die Krone.
+    /// The crown becomes this much wider than usual.
     pub wider: i32,
-    /// Sitzt auf einem Stamm von 2x2 Bloecken.
+    /// Sits on a trunk of 2x2 blocks.
     pub double: bool,
 }
 
@@ -33,9 +33,9 @@ impl Tip {
 }
 
 pub struct Trunk {
-    /// Mindesthoehe und zwei zufaellige Zuschlaege
+    /// Minimum height and two random additions
     height: [i32; 3],
-    /// Bloecke, durch die der Stamm ausser Luft und Pflanzen noch waechst
+    /// Blocks the trunk grows through besides air and plants
     pub through: BlockSet,
     shape: Shape,
 }
@@ -87,7 +87,7 @@ impl Trunk {
             "poplar_trunk_placer" => {
                 Shape::Poplar { above: ints("trunk_height_above_branches")?, branches: ints("branch_amount")? }
             }
-            other => return Err(format!("Unbekannter Stamm {other}")),
+            other => return Err(format!("Unknown trunk {other}")),
         };
         let height = [int(json, "base_height")?, int(json, "height_rand_a")?, int(json, "height_rand_b")?];
         Ok(Self { height, through, shape })
@@ -98,7 +98,7 @@ impl Trunk {
         base + random.below(a + 1) + random.below(b + 1)
     }
 
-    /// Laesst den Stamm bei `p` wachsen und liefert die Ansatzpunkte der Krone.
+    /// Lets the trunk grow at `p` and returns the attachment points of the crown.
     pub fn grow(&self, site: &mut Site<'_, '_>, height: i32, p: BlockPos) -> Vec<Tip> {
         let below = p.step(DOWN);
         match &self.shape {
@@ -108,7 +108,7 @@ impl Trunk {
                     site.ground(p);
                 }
             }
-            // Der gebogene Stamm waehlt seine Richtung vor dem Boden.
+            // The bending trunk chooses its direction before the ground.
             Shape::Bending { bare, length } => return bending(site, height, p, *bare, length),
             _ => site.ground(below),
         }
@@ -218,7 +218,7 @@ fn giant(site: &mut Site<'_, '_>, height: i32, p: BlockPos) -> Tip {
     for y in 0..height {
         let columns: &[[i32; 2]] = if y < height - 1 { &[[0, 0], [1, 0], [1, 1], [0, 1]] } else { &[[0, 0]] };
         for [dx, dz] in columns {
-            // Vorhandenes Holz bleibt stehen, gesetzt wird nur, wo Platz ist.
+            // Existing wood stays, blocks are only placed where there is room.
             site.log(p.offset(*dx, y, *dz));
         }
     }
@@ -274,12 +274,12 @@ fn dark_oak(site: &mut Site<'_, '_>, height: i32, p: BlockPos) -> Vec<Tip> {
     tips
 }
 
-/// Eiche mit Aesten, deren Laenge dem Umriss einer Kugel folgt.
+/// Oak with branches whose length follows the outline of a sphere.
 fn fancy(site: &mut Site<'_, '_>, height: i32, p: BlockPos) -> Vec<Tip> {
     let height = height + 2;
     let trunk = (f64::from(height) * 0.618).floor() as i32;
     let top = p.y + trunk;
-    // Ende jedes Astes und die Hoehe, in der er am Stamm ansetzt
+    // End of every branch and the height at which it attaches to the trunk
     let mut branches = vec![(p.offset(0, height - 5, 0), top)];
     for y in (0..=height - 5).rev() {
         let Some(reach) = outline(height, y) else { continue };
@@ -309,7 +309,7 @@ fn fancy(site: &mut Site<'_, '_>, height: i32, p: BlockPos) -> Vec<Tip> {
     branches.into_iter().map(|(end, _)| Tip::new(end)).collect()
 }
 
-/// Halbe Breite der Krone in der Hoehe `y`.
+/// Half the width of the crown at height `y`.
 fn outline(height: i32, y: i32) -> Option<f32> {
     if (y as f32) < height as f32 * 0.3 {
         return None;
@@ -325,7 +325,7 @@ fn outline(height: i32, y: i32) -> Option<f32> {
     })
 }
 
-/// Bloecke auf der Strecke zwischen zwei Punkten.
+/// Blocks on the line between two points.
 fn line(from: BlockPos, to: BlockPos) -> impl Iterator<Item = BlockPos> {
     let by = [to.x - from.x, to.y - from.y, to.z - from.z];
     let steps = by.iter().map(|d| d.abs()).max().unwrap_or(0);
@@ -414,7 +414,7 @@ fn cherry(
     for (face, start) in sides.into_iter().take(if count >= 2 { 2 } else { 1 }) {
         let along = AXES[axis(face)];
         let end_y = height - 1 + end.get(site.random);
-        // Der Ast holt weiter aus, wenn der Stamm neben ihm weiterwaechst.
+        // The branch reaches further out if the trunk continues growing next to it.
         let wide = start < trunk - 1 || end_y < start;
         let end = p.steps(face, length.get(site.random) + i32::from(wide)).offset(0, end_y, 0);
         let mut at = p.offset(0, start, 0);

@@ -1,4 +1,4 @@
-//! Handwerk, Oefen und Brennstoffe.
+//! Crafting, furnaces and fuels.
 
 use rc_data::GameData;
 use rc_data::raw::RawRecipe;
@@ -9,19 +9,19 @@ use rustc_hash::FxHashMap;
 pub struct Smelting {
     pub result: i32,
     pub count: i32,
-    /// Dauer im gewoehnlichen Ofen
+    /// Duration in an ordinary furnace
     pub ticks: i32,
     pub experience: f32,
 }
 
 pub struct Recipes {
     data: &'static GameData,
-    /// Item im ersten belegten Feld -> moegliche Rezepte
+    /// Item in the first occupied cell -> possible recipes
     index: FxHashMap<i32, Vec<u32>>,
     smelting: FxHashMap<(u8, i32), Smelting>,
 }
 
-/// Kennzahl der Ofenart eines Blocks.
+/// Number of the furnace type of a block.
 pub fn furnace_kind(name: &str) -> u8 {
     match name {
         "blast_furnace" => 1,
@@ -37,7 +37,7 @@ impl Recipes {
             let mut first: Vec<i32> = if recipe.width == 0 {
                 recipe.cells.iter().flatten().copied().collect()
             } else {
-                // Auch gespiegelt gelegte Muster beginnen mit dem passenden Item.
+                // Patterns laid out mirrored also begin with the matching item.
                 let width = usize::from(recipe.width);
                 let mirrored = (0..recipe.cells.len()).map(|i| i / width * width + width - 1 - i % width);
                 let start = |mut order: Box<dyn Iterator<Item = usize>>| order.find(|i| !recipe.cells[*i].is_empty());
@@ -71,12 +71,12 @@ impl Recipes {
         Self { data, index, smelting }
     }
 
-    /// Ergebnis eines Handwerksfelds mit dieser Breite.
+    /// Result of a crafting grid of this width.
     pub fn find(&self, grid: &[ItemStack], width: usize) -> ItemStack {
         let Some(first) = grid.iter().find(|i| !i.is_empty()) else { return ItemStack::EMPTY };
         let candidates = self.index.get(&first.id).map_or(&[][..], Vec::as_slice);
         let height = grid.len() / width;
-        // Belegter Bereich des Felds
+        // Occupied area of the grid
         let used = |i: &usize| !grid[*i].is_empty();
         let cells: Vec<usize> = (0..grid.len()).filter(used).collect();
         let (x0, x1) = (cells.iter().map(|i| i % width).min(), cells.iter().map(|i| i % width).max());
@@ -113,19 +113,19 @@ impl Recipes {
         self.smelting.get(&(kind, input)).copied()
     }
 
-    /// Erfahrung je Stueck fuer ein fertiges Ergebnis.
+    /// Experience per piece for a finished result.
     pub fn experience(&self, kind: u8, result: i32) -> f32 {
         let same = |((k, _), s): &(&(u8, i32), &Smelting)| *k == kind && s.result == result;
         self.smelting.iter().filter(same).map(|(_, s)| s.experience / s.count as f32).fold(0.0, f32::max)
     }
 
-    /// Brenndauer in Ticks, 0 = brennt nicht.
+    /// Burn time in ticks, 0 = does not burn.
     pub fn fuel(&self, item: i32) -> i32 {
         self.data.item(item).fuel
     }
 }
 
-/// Ordnet formlosen Zutaten jeweils ein anderes Feld zu.
+/// Assigns a different cell to each shapeless ingredient.
 fn assign(recipe: &RawRecipe, items: &[i32], next: usize, used: u16) -> bool {
     let Some(item) = items.get(next) else { return true };
     (0..recipe.cells.len())

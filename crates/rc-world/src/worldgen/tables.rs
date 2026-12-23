@@ -1,4 +1,4 @@
-//! Nachschlagetabellen, die nicht vom Seed abhaengen.
+//! Lookup tables that do not depend on the seed.
 
 use rc_data::{BlockSet, GameData, state_flags};
 
@@ -9,13 +9,13 @@ use super::turn::Turns;
 
 macro_rules! blocks {
     ($($name:ident),* $(,)?) => {
-        /// Grundzustaende der Bloecke, die Merkmale und Bauwerke beim Namen nennen.
+        /// Default states of the blocks that features and structures refer to by name.
         #[derive(Clone, Copy, Debug)]
         pub struct Blocks { $(pub $name: u16,)* }
 
         impl Blocks {
             fn new(data: &GameData) -> Result<Self, String> {
-                let state = |name: &str| data.parse_state(name).ok_or_else(|| format!("Der Block {name} fehlt"));
+                let state = |name: &str| data.parse_state(name).ok_or_else(|| format!("The block {name} is missing"));
                 Ok(Self { $($name: state(stringify!($name))?,)* })
             }
         }
@@ -41,14 +41,19 @@ pub struct Tables {
     pub(super) fire: BlockSet,
     pub(super) logs: BlockSet,
     pub(super) leaves: BlockSet,
-    /// Bewuchs, der einem Baum weicht
+    /// Vegetation that gives way to a tree
     pub(super) tree_space: BlockSet,
     pub(super) turns: Turns,
-    /// Je Zustand der Abstand eines Blatts zum Stamm, 0 fuer den Stamm selbst
+    pub(super) ice: BlockSet,
+    /// Blocks whose connections structures only have established at the end
+    pub(super) rechecked: BlockSet,
+    /// Vegetation that the pillars of structures pass through
+    pub(super) overbuilt: BlockSet,
+    /// Per state the distance of a leaf to the trunk, 0 for the trunk itself
     leaf_distances: Vec<u8>,
-    /// Je Zustand ein Bit fuer jede Seite, an der eine Flechte, Ranke oder Leitung sitzt
+    /// Per state one bit for every side on which a lichen, vine or wire sits
     faces: Vec<u8>,
-    /// Blatt und Stiel des grossen Tropfblatts
+    /// Leaf and stem of the big dripleaf
     pub(super) dripleaf: [u16; 2],
 }
 
@@ -68,6 +73,25 @@ impl Tables {
             leaves: data.block_set("leaves"),
             tree_space: data.block_set("replaceable_by_trees"),
             turns: Turns::new(data),
+            ice: data.block_set("ice"),
+            rechecked: named(
+                data,
+                &[
+                    "nether_brick_fence",
+                    "torch",
+                    "wall_torch",
+                    "oak_fence",
+                    "spruce_fence",
+                    "dark_oak_fence",
+                    "pale_oak_fence",
+                    "acacia_fence",
+                    "birch_fence",
+                    "jungle_fence",
+                    "ladder",
+                    "iron_bars",
+                ],
+            ),
+            overbuilt: named(data, &["glow_lichen", "seagrass", "tall_seagrass"]),
             leaf_distances: leaf_distances(data),
             faces: (0..data.block_of.len() as u16)
                 .map(|state| (0..6).fold(0, |bits, i| bits | u8::from(data.prop(state, FACES[i]) == Some("true")) << i))
@@ -81,13 +105,13 @@ impl Tables {
         self.data.block_of[usize::from(state)]
     }
 
-    /// Ist das derselbe Block wie `sample`, gleich mit welchen Eigenschaften?
+    /// Is this the same block as `sample`, no matter with which properties?
     #[inline]
     pub fn is(&self, state: u16, sample: u16) -> bool {
         self.block(state) == self.block(sample)
     }
 
-    /// Wasser oder Lava selbst, kein gefluteter Block.
+    /// Water or lava itself, not a waterlogged block.
     #[inline]
     pub fn is_liquid(&self, state: u16) -> bool {
         self.data.fluid[usize::from(state)] != 0
@@ -99,7 +123,7 @@ impl Tables {
         self.data.fluid[usize::from(state)] == 1 && self.data.has(state, state_flags::FLUID_SOURCE)
     }
 
-    /// Seiten, an denen eine Flechte oder Ranke sitzt, ein Bit je Seite.
+    /// Sides on which a lichen or vine sits, one bit per side.
     #[inline]
     pub fn faces(&self, state: u16) -> u8 {
         self.faces[usize::from(state)]
@@ -110,7 +134,7 @@ impl Tables {
         self.faces(state) >> face & 1 != 0
     }
 
-    /// Abstand zum naechsten Stamm, wenn das Laub oder Holz ist.
+    /// Distance to the nearest trunk if this is leaves or wood.
     #[inline]
     pub fn leaf_distance(&self, state: u16) -> Option<usize> {
         match self.leaf_distances[usize::from(state)] {
@@ -119,12 +143,12 @@ impl Tables {
         }
     }
 
-    /// Fuellt die Kollisionsform diese Seite ganz aus?
+    /// Does the collision shape fill this face completely?
     pub fn full_face(&self, state: u16, face: usize) -> bool {
         if self.data.has(state, state_flags::FULL_COLLISION) {
             return true;
         }
-        // Achse der Seite in den Boxen `[x0, y0, z0, x1, y1, z1]`
+        // Axis of the face in the boxes `[x0, y0, z0, x1, y1, z1]`
         let axis = [1, 2, 0][face / 2];
         let [u, v] = [[2, 0], [0, 1], [1, 2]][face / 2];
         let touches = |b: &&[f32; 6]| {
@@ -135,11 +159,17 @@ impl Tables {
         covered(&faces, [0.0, 0.0, 1.0, 1.0])
     }
 
-    /// Koennen sich Flechten und Ranken an diese Seite des Blocks heften?
+    /// Can lichen and vines attach to this face of the block?
     #[inline]
     pub fn attaches(&self, state: u16, face: usize) -> bool {
         self.data.is_sturdy(state, face) || self.full_face(state, face)
     }
+}
+
+fn named(data: &GameData, names: &[&str]) -> BlockSet {
+    let mut set = BlockSet::default();
+    names.iter().filter_map(|name| data.block_id(name)).for_each(|block| set.insert(block));
+    set
 }
 
 fn leaf_distances(data: &GameData) -> Vec<u8> {
@@ -155,7 +185,7 @@ fn leaf_distances(data: &GameData) -> Vec<u8> {
     (0..data.block_of.len() as u16).map(distance).collect()
 }
 
-/// Ueberdecken die Rechtecke `[u0, v0, u1, v1]` zusammen die ganze Flaeche?
+/// Do the rectangles `[u0, v0, u1, v1]` together cover the whole face?
 pub fn covered(parts: &[[f32; 4]], area: [f32; 4]) -> bool {
     if parts.is_empty() {
         return false;

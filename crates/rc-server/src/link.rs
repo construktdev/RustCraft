@@ -1,8 +1,8 @@
-//! Verbindung zwischen Spieltakt und Netzwerk.
+//! Connection between the game loop and the network.
 //!
-//! Der Spieltakt sammelt je Spieler alles Ausgehende und uebergibt es einmal pro Tick
-//! am Stueck. Was viele Spieler gleichzeitig bekommen, liegt fertig verpackt in einem
-//! gemeinsamen Puffer und wird nur noch weitergereicht.
+//! The game loop collects everything outgoing per player and hands it over in one piece once per
+//! tick. What many players receive at the same time sits fully packed in a shared buffer and is
+//! merely passed on.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,13 +16,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::inbound::Inbound;
 
-/// Haengt ein Client so weit zurueck, ist er nicht mehr zu retten.
+/// If a client lags this far behind, it is beyond saving.
 const MAX_QUEUED: usize = 64 << 20;
 
 pub enum Out {
-    /// Fertige Rahmen
+    /// Finished frames
     Framed(Bytes),
-    /// Einzelnes grosses Paket, das der Netzwerkfaden noch komprimiert
+    /// A single large packet that the network thread still compresses
     Raw(Vec<u8>),
 }
 
@@ -35,7 +35,7 @@ impl Out {
     }
 }
 
-/// Schreibt ein Paket unterhalb der Kompressionsschwelle als Rahmen.
+/// Writes a packet below the compression threshold as a frame.
 #[inline]
 pub fn frame_small(compressing: bool, payload: &[u8], out: &mut BytesMut) {
     out.reserve(payload.len() + 4);
@@ -46,26 +46,26 @@ pub fn frame_small(compressing: bool, payload: &[u8], out: &mut BytesMut) {
     out.put_slice(payload);
 }
 
-/// Rahmt ein Paket beliebiger Groesse.
+/// Frames a packet of any size.
 pub fn frame(threshold: Option<usize>, payload: &[u8], out: &mut BytesMut) {
     match threshold {
         Some(limit) if payload.len() >= limit => {
             if let Err(e) = FrameEncoder::new(threshold, 4).encode(payload, out) {
-                crate::error!("Paket nicht kodierbar: {e:?}");
+                crate::error!("Packet cannot be encoded: {e:?}");
             }
         }
         _ => frame_small(threshold.is_some(), payload, out),
     }
 }
 
-/// Baut ein Paket, das unveraendert an viele Spieler geht.
+/// Builds a packet that goes unchanged to many players.
 pub fn shared(threshold: Option<usize>, payload: &[u8]) -> Bytes {
     let mut out = BytesMut::new();
     frame(threshold, payload, &mut out);
     out.freeze()
 }
 
-/// Ausgangskorb eines Spielers fuer den laufenden Tick.
+/// Outbox of a player for the current tick.
 pub struct Outbox {
     list: Vec<Out>,
     current: BytesMut,
@@ -87,7 +87,7 @@ impl Outbox {
     }
 
     pub fn shared(&mut self, frame: Bytes) {
-        // Kleine Puffer umzukopieren ist billiger als ein eigener Listeneintrag.
+        // Copying small buffers is cheaper than a list entry of their own.
         if frame.len() <= 256 {
             self.current.extend_from_slice(&frame);
         } else {
@@ -114,7 +114,7 @@ pub struct Link {
     queued: AtomicUsize,
     closed: AtomicBool,
     inbox: Mutex<Vec<Inbound>>,
-    /// Weckt den Lesefaden, damit er eine beendete Verbindung verlaesst.
+    /// Wakes the reading task so that it leaves a finished connection.
     pub stop: Notify,
     pub reason: Mutex<Option<String>>,
 }
@@ -132,7 +132,7 @@ impl Link {
         }
     }
 
-    /// Uebergibt den Inhalt des Korbs an den Schreibfaden.
+    /// Hands the content of the outbox to the writing task.
     pub fn flush(&self, outbox: &mut Outbox) {
         let batch = outbox.take();
         if batch.is_empty() || self.is_closed() {
@@ -140,17 +140,17 @@ impl Link {
         }
         let size: usize = batch.iter().map(Out::len).sum();
         if self.queued.fetch_add(size, Ordering::Relaxed) + size > MAX_QUEUED {
-            self.fail("Die Verbindung ist zu langsam");
+            self.fail("The connection is too slow");
             return;
         }
         let _ = self.tx.send(batch);
     }
 
-    /// Beendet die Verbindung, nachdem alles bereits Uebergebene gesendet wurde.
+    /// Ends the connection after everything already handed over has been sent.
     pub fn finish(&self, outbox: &mut Outbox) {
         self.flush(outbox);
         self.closed.store(true, Ordering::Release);
-        // Ein leerer Stapel ist das Schlusszeichen.
+        // An empty batch is the end marker.
         let _ = self.tx.send(Vec::new());
     }
 
@@ -158,7 +158,7 @@ impl Link {
         self.queued.fetch_sub(size, Ordering::Relaxed);
     }
 
-    /// Bricht sofort ab, etwa bei Fehlern oder Regelverstoessen.
+    /// Aborts immediately, for example on errors or rule violations.
     pub fn fail(&self, reason: &str) {
         self.reason.lock().get_or_insert_with(|| reason.to_owned());
         self.closed.store(true, Ordering::Release);
@@ -181,7 +181,7 @@ impl Link {
         self.inbox.lock().len()
     }
 
-    /// Tauscht den Eingangskorb gegen einen leeren.
+    /// Exchanges the inbox for an empty one.
     pub fn drain(&self, into: &mut Vec<Inbound>) {
         into.clear();
         std::mem::swap(&mut *self.inbox.lock(), into);

@@ -1,4 +1,4 @@
-//! Operatoren, Whitelist und Sperren in den ueblichen JSON-Dateien.
+//! Operators, whitelist and bans in the usual JSON files.
 
 use std::fs;
 use std::net::IpAddr;
@@ -49,7 +49,7 @@ impl Ban {
             created: chrono::Local::now().format(DATE).to_string(),
             source: source.into(),
             expires: "forever".into(),
-            reason: if reason.is_empty() { "Vom Server gesperrt".into() } else { reason.into() },
+            reason: if reason.is_empty() { "Banned by the server".into() } else { reason.into() },
         }
     }
 
@@ -102,17 +102,17 @@ impl Access {
         self.ops.iter().find(|op| op.uuid == id).map_or(0, |op| op.level)
     }
 
-    /// Grund, warum dieser Spieler nicht beitreten darf.
+    /// Reason why this player may not join.
     pub fn refusal(&self, id: Uuid, ip: IpAddr) -> Option<String> {
         let (id, address) = (id.to_string(), ip.to_canonical().to_string());
         if let Some(ban) = self.players.iter().find(|b| b.uuid == id && b.active()) {
-            return Some(format!("Du bist auf diesem Server gesperrt.\nGrund: {}", ban.reason));
+            return Some(format!("You are banned from this server.\nReason: {}", ban.reason));
         }
         if let Some(ban) = self.ips.iter().find(|b| b.ip == address && b.active()) {
-            return Some(format!("Deine Adresse ist auf diesem Server gesperrt.\nGrund: {}", ban.reason));
+            return Some(format!("Your address is banned from this server.\nReason: {}", ban.reason));
         }
         let listed = self.whitelist.iter().any(|w| w.uuid == id) || self.ops.iter().any(|op| op.uuid == id);
-        (self.enforce_whitelist && !listed).then(|| "Du stehst nicht auf der Whitelist dieses Servers.".into())
+        (self.enforce_whitelist && !listed).then(|| "You are not on the whitelist of this server.".into())
     }
 
     pub fn op(&mut self, id: Uuid, name: &str, level: u8) -> Result<bool, String> {
@@ -185,22 +185,22 @@ mod tests {
     fn bans_and_whitelist_survive_reloading() {
         let dir = std::env::temp_dir().join(format!("rustcraft-access-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let (good, bad) = (Uuid::offline("Gut"), Uuid::offline("Boese"));
+        let (good, bad) = (Uuid::offline("Good"), Uuid::offline("Evil"));
         let ip: IpAddr = "10.1.2.3".parse().unwrap();
         let mut access = Access::open(&dir, false).unwrap();
-        access.ban(bad, "Boese", "Konsole", "Griefing").unwrap();
-        access.ban_ip(ip, "Konsole", "").unwrap();
-        assert!(access.op(good, "Gut", 4).unwrap() && !access.op(good, "Gut", 4).unwrap());
+        access.ban(bad, "Evil", "Console", "Griefing").unwrap();
+        access.ban_ip(ip, "Console", "").unwrap();
+        assert!(access.op(good, "Good", 4).unwrap() && !access.op(good, "Good", 4).unwrap());
 
         let mut access = Access::open(&dir, true).unwrap();
         let home: IpAddr = "127.0.0.1".parse().unwrap();
         assert!(access.refusal(bad, home).unwrap().contains("Griefing"));
-        assert!(access.refusal(good, ip).unwrap().contains("Adresse"));
-        // Auch als IPv6 verpackt greift die Adresssperre.
+        assert!(access.refusal(good, ip).unwrap().contains("address"));
+        // The address ban also applies when wrapped as IPv6.
         assert!(access.refusal(good, "::ffff:10.1.2.3".parse().unwrap()).is_some());
-        assert!(access.refusal(good, home).is_none(), "Operatoren brauchen keinen Whitelist-Eintrag");
-        assert!(access.refusal(Uuid::offline("Neu"), home).unwrap().contains("Whitelist"));
-        assert!(access.pardon("boese").unwrap() && access.pardon_ip("10.1.2.3").unwrap());
+        assert!(access.refusal(good, home).is_none(), "Operators do not need a whitelist entry");
+        assert!(access.refusal(Uuid::offline("New"), home).unwrap().contains("whitelist"));
+        assert!(access.pardon("evil").unwrap() && access.pardon_ip("10.1.2.3").unwrap());
         assert_eq!(access.level(good), 4);
         access.players.push(Ban {
             uuid: bad.to_string(),
@@ -208,7 +208,7 @@ mod tests {
             ..Ban::new("x", "y")
         });
         access.enforce_whitelist = false;
-        assert!(access.refusal(bad, home).is_none(), "abgelaufene Sperre");
+        assert!(access.refusal(bad, home).is_none(), "expired ban");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

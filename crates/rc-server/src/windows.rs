@@ -1,4 +1,4 @@
-//! Offene Fenster: Truhen, Werkbaenke und Oefen zwischen Welt und Spieler.
+//! Open windows: chests, crafting tables and furnaces between the world and the player.
 
 use rc_data::state_flags;
 use rc_protocol::{BlockPos, Text};
@@ -14,10 +14,10 @@ use crate::recipes::furnace_kind;
 use crate::server::Server;
 use crate::world::{Pid, World};
 
-/// Steht fuer "Der Client zeigt hier vielleicht etwas anderes" und gleicht keinem Stapel.
+/// Stands for "the client may be showing something else here" and equals no stack.
 const UNKNOWN: ItemStack = ItemStack { id: -1, count: 0, components: None };
 
-/// Inhalt eines Behaelters oder Ofens an dieser Stelle.
+/// Content of a container or furnace at this place.
 fn stored(world: &World, pos: BlockPos) -> Option<&[ItemStack]> {
     match world.entity(pos)? {
         BlockEntity::Container(items) if !items.is_empty() => Some(items),
@@ -31,8 +31,8 @@ impl Server {
         self.players[pid].window.as_ref().map_or(Kind::Own, |w| w.kind)
     }
 
-    /// Inhalt des offenen Fensters in der Zaehlung des Clients, dahinter die Nebenhand.
-    /// `None`, wenn der zugehoerige Block verschwunden ist.
+    /// Content of the open window in the client's numbering, followed by the off hand. `None` if
+    /// the associated block has disappeared.
     fn window_slots(&self, pid: Pid) -> Option<Vec<ItemStack>> {
         let player = &self.players[pid];
         let Some(window) = &player.window else { return Some(player.items.to_vec()) };
@@ -54,7 +54,7 @@ impl Server {
         Some(slots)
     }
 
-    /// Schreibt Geaendertes zurueck an seinen Ursprung.
+    /// Writes what changed back to its origin.
     fn store_slots(&mut self, pid: Pid, before: &[ItemStack], after: Vec<ItemStack>) {
         let player = &mut self.players[pid];
         let changed = before.iter().zip(after).enumerate().filter(|(_, (old, new))| *old != new);
@@ -78,7 +78,7 @@ impl Server {
                 match self.world.entity_mut(pos) {
                     Some(BlockEntity::Container(items)) if items.len() == each => items[slot % each] = new,
                     Some(BlockEntity::Furnace(furnace)) => {
-                        // Ein anderer Rohstoff beginnt von vorn.
+                        // A different raw material starts over.
                         if slot == 0 && !furnace.items[0].matches(&new) {
                             furnace.progress = 0;
                         }
@@ -97,7 +97,7 @@ impl Server {
             return;
         }
         if player.mode == GameMode::Spectator || click.state != player.state {
-            // Der Client kannte den Stand nicht, auf den sein Klick wirken wuerde.
+            // The client did not know the state its click would act on.
             self.resend_window(pid);
             if click.mode != 5 && self.players[pid].mode != GameMode::Spectator {
                 self.apply_click(pid, click);
@@ -106,7 +106,7 @@ impl Server {
         }
         self.apply_click(pid, click);
         let player = &mut self.players[pid];
-        // Was der Client vorausberechnet hat, prueft der Abgleich am Tickende.
+        // What the client predicted is checked by the synchronization at the end of the tick.
         let shown = player.window.as_mut().map_or(&mut player.shown, |w| &mut w.shown);
         for slot in &click.changed {
             if let Some(slot) = shown.get_mut(*slot as usize) {
@@ -146,7 +146,7 @@ impl Server {
             && smelted > 0
         {
             let experience = self.recipes.experience(kind, output) * smelted as f32;
-            // Den Bruchteil verlost, damit auch einzelne Stuecke im Mittel stimmen.
+            // Draw lots for the fraction, so that single pieces are right on average too.
             let extra = self.rng.f32() < experience.fract();
             self.give_experience(pid, experience as i32 + i32::from(extra));
         }
@@ -173,9 +173,9 @@ impl Server {
         }
     }
 
-    // ---- Abgleich ------------------------------------------------------------------------
+    // ---- Synchronization -----------------------------------------------------------------
 
-    /// Schickt den vollstaendigen Inhalt des offenen Fensters.
+    /// Sends the complete content of the open window.
     pub fn resend_window(&mut self, pid: Pid) {
         let Some(mut slots) = self.window_slots(pid) else { return };
         let player = &mut self.players[pid];
@@ -196,7 +196,7 @@ impl Server {
         }
     }
 
-    /// Gleicht alle Fenster mit dem tatsaechlichen Inhalt ab.
+    /// Synchronizes all windows with the actual content.
     pub fn sync_windows(&mut self) {
         for pid in self.players.ids() {
             if self.players[pid].window.is_none() {
@@ -260,7 +260,7 @@ impl Server {
         }
     }
 
-    // ---- Oeffnen und Schliessen ------------------------------------------------------------
+    // ---- Opening and closing ---------------------------------------------------------------
 
     pub fn open_block(&mut self, pid: Pid, pos: BlockPos, state: u16) {
         if self.players[pid].mode == GameMode::Spectator {
@@ -269,7 +269,7 @@ impl Server {
         let data = self.data;
         let name = data.block(state).short_name();
         let chest = name.ends_with("chest");
-        // Unter einem festen Block geht der Deckel nicht auf.
+        // The lid does not open under a solid block.
         let shut = |pos: BlockPos| data.has(self.world.block(pos.offset(0, 1, 0)), state_flags::FULL_OPAQUE);
         let mut blocks = vec![pos];
         let (kind, title) = match self.tables.of(data, state).usage {
@@ -294,7 +294,7 @@ impl Server {
                 _ if name.ends_with("shulker_box") => (Kind::Shulker, "container.shulkerBox"),
                 _ => match self.world.chest_partner(pos) {
                     Some(other) => {
-                        // Die rechte Haelfte enthaelt die oberen drei Reihen.
+                        // The right half contains the upper three rows.
                         let right = data.prop(state, "type") == Some("right");
                         blocks = if right { vec![pos, other] } else { vec![other, pos] };
                         (Kind::Chest(6), "container.chestDouble")
@@ -307,7 +307,7 @@ impl Server {
         if chest && (shut(pos) || blocks.iter().any(|b| shut(*b))) {
             return;
         }
-        // Behaelter ohne Eintrag stammen aus fremden Welten und bekommen hier ihren Platz.
+        // Containers without an entry come from foreign worlds and get their place here.
         for block in &blocks {
             if kind != Kind::Crafting && stored(&self.world, *block).is_none() {
                 self.world.set_entity(*block, BlockEntity::fresh(name));
@@ -330,13 +330,13 @@ impl Server {
         }
     }
 
-    /// Zahl der Spieler, die diesen Behaelter offen haben.
+    /// Number of players who have this container open.
     fn lid_viewers(&self, pos: BlockPos) -> usize {
         let open = |p: &Player| p.window.as_ref().is_some_and(|w| w.source.0 == pos || w.blocks.contains(&pos));
         self.players.iter().filter(|(_, p)| open(p)).count()
     }
 
-    /// Bewegt Deckel und spielt den Klang beim ersten Oeffnen und letzten Schliessen.
+    /// Moves lids and plays the sound on the first opening and the last closing.
     fn show_lids(&mut self, blocks: &[BlockPos], opened: bool) {
         for (i, pos) in blocks.iter().enumerate() {
             let state = self.world.block(*pos);
@@ -365,7 +365,7 @@ impl Server {
         }
     }
 
-    /// Schliesst das offene Fenster und raeumt Mauszeiger und Handwerksfelder leer.
+    /// Closes the open window and clears the cursor and crafting grids.
     pub fn close_window(&mut self, pid: Pid, tell: bool) {
         let Some(player) = self.players.get_mut(pid) else { return };
         let mut window = player.window.take();
@@ -386,12 +386,12 @@ impl Server {
                 let blocks = if window.blocks.is_empty() { vec![window.source.0] } else { window.blocks };
                 self.show_lids(&blocks, false);
             }
-            // Rucksack und Leiste zeigte zuletzt das andere Fenster.
+            // Backpack and hotbar were last shown by the other window.
             self.resend_window(pid);
         }
     }
 
-    // ---- Oefen ---------------------------------------------------------------------------
+    // ---- Furnaces ------------------------------------------------------------------------
 
     pub fn tick_furnaces(&mut self) {
         if self.furnaces.is_empty() {
@@ -424,9 +424,9 @@ impl Server {
     }
 }
 
-/// Ein Tick im Ofen. `false`, sobald darin nichts mehr geschieht.
+/// One tick in the furnace. `false` as soon as nothing happens in it any more.
 pub fn burn(data: &rc_data::GameData, recipes: &crate::recipes::Recipes, kind: u8, furnace: &mut Furnace) -> bool {
-    // Schmelz- und Raeucherofen arbeiten doppelt so schnell und verbrauchen entsprechend mehr.
+    // Blast furnace and smoker work twice as fast and consume correspondingly more.
     let speed = if kind == 0 { 1 } else { 2 };
     let recipe = recipes.smelt(kind, furnace.items[0].id).filter(|_| !furnace.items[0].is_empty());
     let fits = recipe.filter(|r| {

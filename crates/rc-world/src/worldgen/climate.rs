@@ -1,4 +1,4 @@
-//! Welches Biom liegt wo, und wie warm ist es dort?
+//! Which biome is where, and how warm is it there?
 
 use rc_data::raw::Worldgen;
 use sha2::{Digest, Sha256};
@@ -8,17 +8,17 @@ use super::random::Random;
 use super::values::{flag, float};
 use super::{MIN_Y, SEA_LEVEL};
 
-/// Biome sind in Wuerfeln von vier Bloecken Kantenlaenge festgelegt.
+/// Biomes are defined in cubes with an edge length of four blocks.
 pub const CELLS: usize = 4 * 96 * 4;
 
-/// Biome eines Chunks, y laeuft am schnellsten, dann x, dann z.
+/// Biomes of a chunk, y runs fastest, then x, then z.
 pub type Biomes = [u8; CELLS];
 
 pub const fn cell(x: i32, y: i32, z: i32) -> usize {
     (y + (x + z * 4) * 96) as usize
 }
 
-/// Menge von Biomen.
+/// Set of biomes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BiomeSet(pub u128);
 
@@ -41,7 +41,7 @@ type Limits = [[i32; 2]; 7];
 #[derive(Clone, Debug)]
 struct Node {
     limits: Limits,
-    /// Kinder liegen hintereinander. Ein Blatt hat keine.
+    /// Children are stored consecutively. A leaf has none.
     first: u32,
     count: u32,
     biome: u8,
@@ -57,8 +57,8 @@ impl Node {
     }
 }
 
-/// Suchbaum ueber den Klimabereichen aller Biome. Liegen zwei gleich nah, entscheidet die
-/// Anordnung des Baums, deshalb muss er so gebaut sein wie der des Spiels.
+/// Search tree over the climate ranges of all biomes. If two are equally close, the layout of the
+/// tree decides, so it has to be built like the game's.
 #[derive(Clone, Debug)]
 pub struct BiomeTree(Vec<Node>);
 
@@ -106,7 +106,7 @@ impl Branch {
         while size * WIDTH < children.len() {
             size *= WIDTH;
         }
-        // Zerlegt nach der Achse, bei der die Teile zusammen am engsten sind.
+        // Splits along the axis on which the parts together are narrowest.
         let mut best = (i64::MAX, 0, Vec::new());
         for axis in 0..7 {
             Self::sort(&mut children, axis, false);
@@ -140,7 +140,7 @@ impl Branch {
         Self::group(parts.into_iter().map(|part| Self::build(part.children)).collect())
     }
 
-    /// Kopie eines Blatts. Zerlegt werden immer nur Blaetter.
+    /// Copy of a leaf. Only leaves are ever split up.
     fn shallow(&self) -> Self {
         Self { limits: self.limits, biome: self.biome, children: Vec::new() }
     }
@@ -173,7 +173,7 @@ impl BiomeTree {
             })
             .collect();
         if leaves.is_empty() {
-            return Err("Die Klimatabelle ist leer".to_owned());
+            return Err("The climate table is empty".to_owned());
         }
         let root = Branch::build(leaves);
         let mut nodes = vec![Node { limits: root.limits, first: 0, count: 0, biome: 0 }];
@@ -181,8 +181,8 @@ impl BiomeTree {
         Ok(Self(nodes))
     }
 
-    /// Sucht das naechstliegende Biom. `last` ist der vorige Treffer, er kuerzt die Suche ab
-    /// und gewinnt bei Gleichstand.
+    /// Searches for the closest biome. `last` is the previous hit, it shortens the search and wins
+    /// ties.
     pub fn find(&self, climate: [f32; 6], last: &mut Option<u32>) -> u8 {
         let target = std::array::from_fn(|i| climate.get(i).map_or(0, |v| (v * 10_000.0) as i32));
         let mut best = last.map_or((i64::MAX, 0), |at| (self.0[at as usize].distance(&target), at));
@@ -209,7 +209,7 @@ impl BiomeTree {
     }
 }
 
-/// Verwackelt die Biomgrenzen, damit sie nicht an Vierergrenzen entlanglaufen.
+/// Jitters the biome borders so that they do not run along multiples of four.
 #[derive(Clone, Copy, Debug)]
 pub struct Zoom(i64);
 
@@ -219,7 +219,7 @@ impl Zoom {
         Self(i64::from_le_bytes(std::array::from_fn(|i| hash[i])))
     }
 
-    /// Biom an einem Block, `at` liefert das Biom eines Vierer-Wuerfels.
+    /// Biome at a block, `at` returns the biome of a four-block cube.
     pub fn biome(self, x: i32, y: i32, z: i32, at: impl Fn(i32, i32, i32) -> u8) -> u8 {
         let origin = [x - 2, y - 2, z - 2];
         let base = origin.map(|v| v >> 2);
@@ -227,7 +227,7 @@ impl Zoom {
         let corners: [u8; 8] = std::array::from_fn(|i| {
             at(base[0] + (i as i32 >> 2), base[1] + (i as i32 >> 1 & 1), base[2] + (i as i32 & 1))
         });
-        // Meist gibt es nichts zu entscheiden.
+        // Usually there is nothing to decide.
         if corners[1..] == corners[..7] {
             return corners[0];
         }
@@ -258,17 +258,17 @@ impl Zoom {
     }
 }
 
-/// Biome eines Chunks und seiner acht Nachbarn.
+/// Biomes of a chunk and its eight neighbors.
 pub struct Area<'a> {
     chunks: [&'a Biomes; 9],
-    /// Kleinster Vierer-Wuerfel des Ausschnitts
+    /// Smallest four-block cube of the window
     x: i32,
     z: i32,
     zoom: Zoom,
 }
 
 impl<'a> Area<'a> {
-    /// `chunks` zeilenweise nach z, darin nach x. `x` und `z` bezeichnen den mittleren Chunk.
+    /// `chunks` row by row in z, within that in x. `x` and `z` denote the middle chunk.
     pub fn new(chunks: [&'a Biomes; 9], x: i32, z: i32, zoom: Zoom) -> Self {
         Self { chunks, x: (x - 1) * 4, z: (z - 1) * 4, zoom }
     }
@@ -283,7 +283,7 @@ impl<'a> Area<'a> {
         self.zoom.biome(x, y, z, |x, y, z| self.cell(x, y, z))
     }
 
-    /// Alle Biome, die in diesem Ausschnitt vorkommen.
+    /// All biomes that occur in this window.
     pub fn present(&self) -> BiomeSet {
         let mut set = BiomeSet::default();
         for biome in self.chunks.iter().flat_map(|c| c.iter()) {
@@ -296,18 +296,18 @@ impl<'a> Area<'a> {
 #[derive(Clone, Copy, Debug)]
 struct Weather {
     temperature: f32,
-    /// Vereiste Meere mit offenen Stellen dazwischen
+    /// Frozen seas with open patches in between
     patchy: bool,
     wet: bool,
 }
 
-/// Temperatur nach Biom, Hoehe und Ort. Haengt nicht vom Seed ab.
+/// Temperature by biome, height and position. Does not depend on the seed.
 #[derive(Clone, Debug)]
 pub struct Temperatures {
     biomes: Vec<Weather>,
     height: Simplex,
     patches: [Simplex; 3],
-    /// Allgemeines Rauschen, auch fuer die Dichte des Bewuchses
+    /// General noise, also for the density of vegetation
     pub variety: Simplex,
 }
 
@@ -357,7 +357,7 @@ impl Temperatures {
         base - (bumps + y as f32 - line as f32) * 0.05 / 40.0
     }
 
-    /// Faellt hier Schnee statt Regen?
+    /// Does snow fall here instead of rain?
     pub fn is_cold(&self, biome: u8, x: i32, y: i32, z: i32) -> bool {
         self.at(biome, x, y, z) < 0.15
     }

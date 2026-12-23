@@ -59,19 +59,19 @@ import net.minecraft.world.level.storage.PrimaryLevelData;
 import net.minecraft.world.level.storage.SavedDataStorage;
 
 /**
- * Prueft mit den Klassen des installierten Spiels, ob Welten austauschbar sind.
+ * Checks with the classes of the installed game whether worlds are interchangeable.
  *
  * <pre>
- * create ORDNER NAME VORLAGE [flat]  legt eine Welt so an, wie es das Spiel tut, mit den Chunks aus VORLAGE
- * show ORDNER NAME                   zeigt, was das Spiel aus einer Welt liest
- * compare ORDNER NAME VORLAGE        vergleicht die Chunks zweier Welten
+ * create FOLDER NAME TEMPLATE [flat]  creates a world the way the game does, with the chunks from TEMPLATE
+ * show FOLDER NAME                    shows what the game reads from a world
+ * compare FOLDER NAME TEMPLATE        compares the chunks of two worlds
  * </pre>
  *
- * Der Classpath besteht aus dem Client-JAR und seinen Bibliotheken, wie sie in der
- * Versionsdatei des Launchers stehen.
+ * The class path consists of the client JAR and its libraries as listed in the version
+ * file of the launcher.
  */
 public class WorldCheck {
-    /** Das Spiel lenkt System.out in sein Protokoll um. */
+    /** The game redirects System.out to its log. */
     static final PrintStream OUT = System.out;
     static final String REGION = "dimensions/minecraft/overworld/region";
 
@@ -81,7 +81,7 @@ public class WorldCheck {
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        info = new RegionStorageInfo("pruefung", Level.OVERWORLD, "chunk");
+        info = new RegionStorageInfo("check", Level.OVERWORLD, "chunk");
         registries = load();
         var folder = Path.of(args[1]);
         switch (args[0]) {
@@ -112,7 +112,7 @@ public class WorldCheck {
     static void create(Path folder, String name, Path model, boolean flat) throws Exception {
         try (var access = LevelStorageSource.createDefault(folder).createAccess(name)) {
             var difficulty = new LevelSettings.DifficultySettings(Difficulty.HARD, false, true);
-            var settings = new LevelSettings("Echte Welt", GameType.ADVENTURE, difficulty, true, WorldDataConfiguration.DEFAULT);
+            var settings = new LevelSettings("Real world", GameType.ADVENTURE, difficulty, true, WorldDataConfiguration.DEFAULT);
             @SuppressWarnings("deprecation")
             var level = new PrimaryLevelData(settings, PrimaryLevelData.SpecialWorldProperty.NONE, Lifecycle.stable());
             level.setGameTime(123456);
@@ -152,7 +152,7 @@ public class WorldCheck {
             NbtIo.writeCompressed(file, data.resolve("minecraft/world_clocks.dat"));
         }
 
-        // Jeder Chunk der Vorlage geht einmal durch Leser und Schreiber des Spiels.
+        // Every chunk of the template goes once through the game's reader and writer.
         var region = folder.resolve(name).resolve(REGION);
         Files.createDirectories(region);
         int count = 0;
@@ -166,7 +166,7 @@ public class WorldCheck {
             count++;
         }
 
-        // Ein Spielstand mit Angaben, die nur das Spiel kennt.
+        // Player data with information only the game knows.
         var player = new CompoundTag();
         player.putInt("DataVersion", version());
         player.putFloat("Health", 13f);
@@ -184,7 +184,7 @@ public class WorldCheck {
         Files.createDirectories(players);
         var id = UUID.nameUUIDFromBytes("OfflinePlayer:Bot0".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         NbtIo.writeCompressed(player, players.resolve(id + ".dat"));
-        OUT.println("angelegt mit " + count + " Chunks");
+        OUT.println("created with" + count + " Chunks");
     }
 
     static CompoundTag tag(String text) throws Exception {
@@ -199,7 +199,7 @@ public class WorldCheck {
         var out = new TreeMap<ChunkPos, SerializableChunkData>((a, b) -> a.x() != b.x() ? a.x() - b.x() : a.z() - b.z());
         var containers = PalettedContainerFactory.create(registries);
         var height = LevelHeightAccessor.create(-64, 384);
-        // Auf einer Kopie, denn das Oeffnen einer Regionsdatei kann sie veraendern.
+        // On a copy, because opening a region file can change it.
         var copy = Files.createTempDirectory(Path.of("").toAbsolutePath(), "region");
         try (var files = Files.list(world.resolve(REGION))) {
             for (var original : files.toList()) {
@@ -219,7 +219,7 @@ public class WorldCheck {
         return out;
     }
 
-    /** Oeffnet die Welt auf demselben Weg wie das Spiel. */
+    /** Opens the world the same way the game does. */
     static void show(Path folder, String name) throws Exception {
         try (var access = LevelStorageSource.createDefault(folder).createAccess(name)) {
             var tag = access.getUnfixedDataTag(false);
@@ -285,7 +285,7 @@ public class WorldCheck {
                         fields++;
                         if (p != q) {
                             equal = false;
-                            if (examples.size() < 6) examples.add(entry.getKey() + " " + x + "," + (section.y() * 16 + y) + "," + z + ": " + p + " statt " + q);
+                            if (examples.size() < 6) examples.add(entry.getKey() + " " + x + "," + (section.y() * 16 + y) + "," + z + ": " + p + " instead of " + q);
                         }
                     }
                 }
@@ -296,11 +296,11 @@ public class WorldCheck {
             }
             if (entry.getValue().blockEntities().size() != other.blockEntities().size()) {
                 equal = false;
-                examples.add(entry.getKey() + ": " + entry.getValue().blockEntities().size() + " statt " + other.blockEntities().size() + " Zusatzdaten");
+                examples.add(entry.getKey() + ": " + entry.getValue().blockEntities().size() + " instead of " + other.blockEntities().size() + " additional data");
             }
             if (equal) same++; else different++;
         }
-        OUT.println("verglichen=" + (same + different) + " gleich=" + same + " anders=" + different + " fehlend=" + missing + " felder=" + fields + " licht=" + lights + " licht_anders=" + darker);
+        OUT.println("compared=" + (same + different) + " same=" + same + " different=" + different + " missing=" + missing + " fields=" + fields + " light=" + lights + " light_different=" + darker);
         examples.forEach(e -> OUT.println("  " + e));
     }
 }

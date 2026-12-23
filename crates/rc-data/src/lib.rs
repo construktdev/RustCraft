@@ -1,7 +1,7 @@
-//! Spieldaten zur Laufzeit: Bloecke, Items, Registries, Tags, Rezepte und Paket-IDs.
+//! Game data at runtime: blocks, items, registries, tags, recipes and packet IDs.
 //!
-//! Alles wird aus einer lokal erzeugten Datei geladen (siehe [`setup`]). Zugriffe in
-//! heissen Schleifen laufen ueber flache Tabellen, die mit der Zustands-ID indiziert sind.
+//! Everything is loaded from a locally generated file (see [`setup`]). Accesses in hot loops go
+//! through flat tables indexed by state ID.
 
 pub mod ids;
 pub mod import;
@@ -26,7 +26,7 @@ use crate::raw::{
 
 pub mod state_flags {
     pub const AIR: u16 = 1;
-    /// Voller, undurchsichtiger Wuerfel
+    /// Full, opaque cube
     pub const FULL_OPAQUE: u16 = 1 << 1;
     pub const MOTION_BLOCKING: u16 = 1 << 2;
     pub const MOTION_BLOCKING_NO_LEAVES: u16 = 1 << 3;
@@ -36,21 +36,21 @@ pub mod state_flags {
     pub const SKY_PROPAGATES: u16 = 1 << 7;
     pub const NEEDS_TOOL: u16 = 1 << 8;
     pub const FLAMMABLE: u16 = 1 << 9;
-    /// Gilt der Weltgenerierung als fest
+    /// Counts as solid for world generation
     pub const SOLID: u16 = 1 << 10;
-    /// Die Kollisionsform fuellt das ganze Feld
+    /// The collision shape fills the whole cell
     pub const FULL_COLLISION: u16 = 1 << 11;
-    /// Leitet Redstone-Signale weiter
+    /// Conducts redstone signals
     pub const CONDUCTOR: u16 = 1 << 12;
-    /// Gibt selbst ein Redstone-Signal ab
+    /// Emits a redstone signal itself
     pub const SIGNAL: u16 = 1 << 13;
-    /// Auf dem Block koennen Mobs erscheinen
+    /// Mobs can spawn on the block
     pub const SPAWNABLE: u16 = 1 << 14;
-    /// Wer mit dem Kopf darin steckt, erstickt
+    /// Whoever has their head inside suffocates
     pub const SUFFOCATING: u16 = 1 << 15;
 }
 
-/// Kleiner, schneller Zufallsgenerator (SplitMix64). Nicht fuer Kryptografie.
+/// Small, fast random number generator (SplitMix64). Not for cryptography.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
@@ -68,13 +68,13 @@ impl Rng {
         z ^ z >> 31
     }
 
-    /// Gleichverteilt in `0..n`, bei `n == 0` immer 0.
+    /// Uniform in `0..n`, always 0 for `n == 0`.
     #[inline]
     pub fn below(&mut self, n: u32) -> u32 {
         (((self.next_u64() >> 32) * u64::from(n)) >> 32) as u32
     }
 
-    /// Gleichverteilt in `[0, 1)`.
+    /// Uniform in `[0, 1)`.
     #[inline]
     pub fn f32(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32
@@ -96,13 +96,13 @@ pub struct Property {
 #[derive(Debug)]
 pub struct Block {
     pub name: Box<str>,
-    /// Bauart im Spiel, etwa `FenceBlock`. Danach richtet sich das Verhalten.
+    /// Class in the game, such as `FenceBlock`. The behavior depends on it.
     pub kind: Box<str>,
     pub first_state: u16,
     pub state_count: u16,
     pub default_state: u16,
     pub props: Vec<Property>,
-    /// Item beim Aufheben, 0 = keines
+    /// Item when picked up, 0 = none
     pub item: i32,
     pub resistance: f32,
     pub friction: f32,
@@ -114,7 +114,7 @@ pub struct Block {
 }
 
 impl Block {
-    /// Name ohne `minecraft:`.
+    /// Name without `minecraft:`.
     pub fn short_name(&self) -> &str {
         short(&self.name)
     }
@@ -128,12 +128,12 @@ impl Block {
 pub struct Tool {
     pub default_speed: f32,
     pub damage_per_block: i32,
-    /// Bloecke, Geschwindigkeit, richtiges Werkzeug
+    /// Blocks, speed, correct tool
     rules: Vec<(BlockSet, Option<f32>, Option<bool>)>,
 }
 
 impl Tool {
-    /// Abbaugeschwindigkeit und ob der Block mit diesem Werkzeug Beute liefert.
+    /// Mining speed and whether the block yields loot with this tool.
     pub fn against(&self, block: u16) -> (f32, bool) {
         let speed = self.rules.iter().find_map(|(set, speed, _)| speed.filter(|_| set.contains(block)));
         let correct = self.rules.iter().find_map(|(set, _, correct)| correct.filter(|_| set.contains(block)));
@@ -154,13 +154,13 @@ pub struct Item {
     pub max_stack: u8,
     pub max_damage: i32,
     pub food: Option<Food>,
-    /// Dauer des Verzehrs, 0 bei allem Ungeniessbaren
+    /// Time to consume, 0 for everything inedible
     pub consume_seconds: f32,
     pub consume_sound: Option<Box<str>>,
     pub consumed: Vec<Consumed>,
-    /// Pause zwischen zwei Benutzungen in Ticks
+    /// Pause between two uses in ticks
     pub cooldown: u32,
-    /// Zuschlag auf den Grundschaden von 1
+    /// Bonus on top of the base damage of 1
     pub attack_damage: f32,
     pub attack_speed: f32,
     pub armor: f32,
@@ -168,15 +168,15 @@ pub struct Item {
     pub equip: Option<Box<str>>,
     pub tool: Option<Tool>,
     pub remainder: i32,
-    /// Brenndauer im gewoehnlichen Ofen in Ticks, 0 = brennt nicht
+    /// Burn time in an ordinary furnace in ticks, 0 = does not burn
     pub fuel: i32,
-    /// Wahrscheinlichkeit, einen Komposter eine Stufe zu fuellen
+    /// Probability of filling a composter by one level
     pub compost: f32,
-    /// Empfaenglichkeit fuer Verzauberungen
+    /// Enchantability
     pub enchantable: i32,
-    /// Block, den dieses Item setzt
+    /// Block this item places
     pub block: Option<u16>,
-    /// Wandvariante des Blocks (Fackeln, Schilder, Banner)
+    /// Wall variant of the block (torches, signs, banners)
     pub wall_block: Option<u16>,
 }
 
@@ -186,7 +186,7 @@ impl Item {
     }
 }
 
-/// Bitmenge ueber Block-IDs.
+/// Bit set over block IDs.
 #[derive(Clone, Debug, Default)]
 pub struct BlockSet(Vec<u64>);
 
@@ -207,7 +207,7 @@ impl BlockSet {
 
 macro_rules! known_states {
     ($($field:ident),* $(,)?) => {
-        /// Grundzustaende haeufig benoetigter Bloecke.
+        /// Default states of frequently needed blocks.
         #[derive(Clone, Copy, Debug, Default)]
         pub struct Known { $(pub $field: u16,)* }
 
@@ -215,7 +215,7 @@ macro_rules! known_states {
             fn load(names: &HashMap<Box<str>, u16>, blocks: &[Block]) -> Result<Self, String> {
                 Ok(Self { $($field: {
                     let id = names.get(concat!("minecraft:", stringify!($field)))
-                        .ok_or(concat!("Block fehlt in den Spieldaten: ", stringify!($field)))?;
+                        .ok_or(concat!("Block missing from the game data: ", stringify!($field)))?;
                     blocks[usize::from(*id)].default_state
                 },)* })
             }
@@ -247,38 +247,38 @@ pub struct GameData {
     pub items: Vec<Item>,
     pub known: Known,
 
-    // Tabellen je Blockzustand
+    // Tables per block state
     pub flags: Vec<u16>,
     pub emission: Vec<u8>,
     pub dampening: Vec<u8>,
-    /// 0 = keine, 1 = Wasser, 2 = Lava
+    /// 0 = none, 1 = water, 2 = lava
     pub fluid: Vec<u8>,
     pub fluid_level: Vec<u8>,
     pub hardness: Vec<f32>,
     pub block_of: Vec<u16>,
     shape: Vec<u16>,
     shapes: Vec<Vec<[f32; 6]>>,
-    /// Je sechs Bit: welche Seiten ganz, in der Mitte und am Rand tragen
+    /// Six bits each: which faces support fully, at the center and at the rim
     sturdy: Vec<u32>,
 
-    /// Bits je Eintrag, wenn Zustands-IDs direkt uebertragen werden.
+    /// Bits per entry when state IDs are transmitted directly.
     pub direct_bits: u8,
     pub synced: Vec<(String, Vec<String>)>,
     pub tags: BTreeMap<String, BTreeMap<String, Vec<i32>>>,
     pub recipes: Vec<RawRecipe>,
     pub smelting: Vec<RawSmelting>,
     loot: Vec<Option<LootTable>>,
-    /// Beutetabellen nach Namen, etwa `entities/cow`
+    /// Loot tables by name, such as `entities/cow`
     tables: BTreeMap<String, LootTable>,
-    /// Entitaetsarten nach ID
+    /// Entity types by ID
     pub entities: Vec<RawEntity>,
     fields: BTreeMap<String, (u8, i32)>,
     pub enchantments: Vec<RawEnchantment>,
-    /// Statuswirkungen nach ID
+    /// Status effects by ID
     pub effects: Vec<RawEffect>,
-    /// Wirkungen je Trankart nach ID
+    /// Effects per potion type by ID
     pub potions: Vec<Vec<Dose>>,
-    /// Kennung in Todesmeldungen und Erschoepfung je Schadensart nach ID
+    /// Key in death messages and exhaustion per damage type by ID
     pub damage: Vec<(String, f32)>,
     pub worldgen: Worldgen,
     block_names: HashMap<Box<str>, u16>,
@@ -291,7 +291,7 @@ impl GameData {
     pub fn build(raw: RawData) -> Result<Self, String> {
         if raw.format != raw::FORMAT {
             return Err(format!(
-                "Datenformat {} passt nicht zu {}. Bitte `rustcraft setup` erneut ausfuehren.",
+                "Data format {} does not match {}. Please run `rustcraft setup` again.",
                 raw.format,
                 raw::FORMAT
             ));
@@ -350,7 +350,7 @@ impl GameData {
             set
         };
 
-        // Zu jedem Item die Bloecke, die es ergeben: gleicher Name zuerst, Wandvarianten extra.
+        // For each item the blocks it results in: same name first, wall variants separately.
         let mut placed: Vec<(Option<u16>, Option<u16>)> = vec![(None, None); raw.items.len()];
         for (block, id) in blocks.iter().zip(0u16..).filter(|(b, _)| b.item > 0) {
             let slot = &mut placed[block.item as usize];
@@ -466,36 +466,36 @@ impl GameData {
         self.has(state, state_flags::AIR)
     }
 
-    /// Kollisionsboxen relativ zur Blockecke.
+    /// Collision boxes relative to the block corner.
     #[inline]
     pub fn collision(&self, state: u16) -> &[[f32; 6]] {
         &self.shapes[usize::from(self.shape[usize::from(state)])]
     }
 
-    /// Fuellt der Block seine Zelle fuer Bewegungen vollstaendig aus?
+    /// Does the block fill its cell completely for movement?
     pub fn is_full_cube(&self, state: u16) -> bool {
         self.collision(state) == [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]
     }
 
-    /// Traegt diese Seite (0 unten, 1 oben, 2 Nord, 3 Sued, 4 West, 5 Ost) andere Bloecke?
+    /// Does this face (0 down, 1 up, 2 north, 3 south, 4 west, 5 east) support other blocks?
     #[inline]
     pub fn is_sturdy(&self, state: u16, face: usize) -> bool {
         self.sturdy[usize::from(state)] >> face & 1 != 0
     }
 
-    /// Traegt die Mitte dieser Seite, etwa eine Fackel?
+    /// Does the center of this face support something, such as a torch?
     #[inline]
     pub fn supports_center(&self, state: u16, face: usize) -> bool {
         self.sturdy[usize::from(state)] >> (6 + face) & 1 != 0
     }
 
-    /// Traegt der Rand dieser Seite, etwa eine Schiene?
+    /// Does the rim of this face support something, such as a rail?
     #[inline]
     pub fn supports_rigid(&self, state: u16, face: usize) -> bool {
         self.sturdy[usize::from(state)] >> (12 + face) & 1 != 0
     }
 
-    /// Wert einer Eigenschaft, etwa `prop(state, "facing")`.
+    /// Value of a property, such as `prop(state, "facing")`.
     pub fn prop(&self, state: u16, name: &str) -> Option<&str> {
         let block = self.block(state);
         let property = block.props.iter().find(|p| &*p.name == name)?;
@@ -503,7 +503,7 @@ impl GameData {
         Some(&property.values[usize::from(index)])
     }
 
-    /// Setzt eine Eigenschaft. Fehlt sie oder der Wert, bleibt der Zustand gleich.
+    /// Sets a property. If it or the value is missing, the state stays the same.
     pub fn with(&self, state: u16, name: &str, value: &str) -> u16 {
         let block = self.block(state);
         let Some(property) = block.props.iter().find(|p| &*p.name == name) else { return state };
@@ -512,7 +512,7 @@ impl GameData {
         state - current * property.stride + target as u16 * property.stride
     }
 
-    /// Uebernimmt gemeinsame Eigenschaften, etwa beim Wechsel einer Blockvariante.
+    /// Carries over shared properties, for example when switching a block variant.
     pub fn copy_props(&self, from: u16, to: u16) -> u16 {
         self.block(from)
             .props
@@ -538,7 +538,7 @@ impl GameData {
         self.items.get(id as usize).unwrap_or(&self.items[0])
     }
 
-    /// Umkehrung von [`Self::parse_state`], nennt nur vom Grundzustand Abweichendes.
+    /// Inverse of [`Self::parse_state`], names only what differs from the default state.
     pub fn describe(&self, state: u16) -> String {
         let block = self.block(state);
         let differs = |p: &&Property| self.prop(state, &p.name) != self.prop(block.default_state, &p.name);
@@ -551,7 +551,7 @@ impl GameData {
         if props.is_empty() { block.name.to_string() } else { format!("{}[{}]", block.name, props.join(",")) }
     }
 
-    /// Liest `stone` oder `minecraft:oak_log[axis=x]`.
+    /// Reads `stone` or `minecraft:oak_log[axis=x]`.
     pub fn parse_state(&self, text: &str) -> Option<u16> {
         let (name, props) = match text.split_once('[') {
             Some((name, props)) => (name, props.strip_suffix(']')?),
@@ -568,12 +568,12 @@ impl GameData {
         Some(state)
     }
 
-    /// Kennung einer eingebauten oder synchronisierten Registry.
+    /// ID in a built-in or synchronized registry.
     pub fn registry_id(&self, registry: &str, entry: &str) -> Option<i32> {
         self.registry_ids.get(registry)?.get(entry).copied()
     }
 
-    /// Alle Eintraege einer Registry, der Index ist die Kennung.
+    /// All entries of a registry, the index is the ID.
     pub fn registry(&self, name: &str) -> &[String] {
         match self.synced.iter().find(|(n, _)| n == name) {
             Some((_, entries)) => entries,
@@ -581,12 +581,12 @@ impl GameData {
         }
     }
 
-    /// Kennung einer Statuswirkung, etwa `speed`.
+    /// ID of a status effect, such as `speed`.
     pub fn effect_id(&self, name: &str) -> Option<i32> {
         self.effects.iter().position(|e| e.name == short(name)).map(|id| id as i32)
     }
 
-    /// Umkehrung von [`Self::registry_id`].
+    /// Inverse of [`Self::registry_id`].
     pub fn registry_name(&self, registry: &str, id: i32) -> Option<&str> {
         self.registry(registry).get(usize::try_from(id).ok()?).map(String::as_str)
     }
@@ -595,7 +595,7 @@ impl GameData {
         self.tags.get(registry).and_then(|t| t.get(tag)).map_or(&[], Vec::as_slice)
     }
 
-    /// Blocktag als Bitmenge, `name` ohne `minecraft:`.
+    /// Block tag as a bit set, `name` without `minecraft:`.
     pub fn block_set(&self, name: &str) -> BlockSet {
         let mut set = BlockSet::default();
         for id in self.tag("minecraft:block", &format!("minecraft:{name}")) {
@@ -608,17 +608,17 @@ impl GameData {
         self.loot[usize::from(self.block_of[usize::from(state)])].as_ref()
     }
 
-    /// Breite und Hoehe der Entitaetsart.
+    /// Width and height of the entity type.
     pub fn entity_size(&self, kind: i32) -> (f32, f32) {
         self.entities.get(kind as usize).map_or((0.25, 0.25), |e| (e.width, e.height))
     }
 
-    /// Beutetabelle nach Namen, etwa `chests/igloo_chest`.
+    /// Loot table by name, such as `chests/igloo_chest`.
     pub fn named_loot(&self, name: &str) -> Option<&LootTable> {
         self.tables.get(short(name))
     }
 
-    /// Platz und Uebertragungsart eines Merkmals wie `Sheep.DATA_WOOL_ID`.
+    /// Index and serializer of a metadata field such as `Sheep.DATA_WOOL_ID`.
     pub fn field(&self, name: &str) -> Option<(u8, i32)> {
         self.fields.get(name).copied()
     }
@@ -630,13 +630,13 @@ pub fn short(name: &str) -> &str {
 
 static DATA: OnceLock<GameData> = OnceLock::new();
 
-/// Global geladene Spieldaten. Vor dem ersten Aufruf muss [`init`] gelaufen sein.
+/// Globally loaded game data. [`init`] must have run before the first call.
 #[inline]
 pub fn data() -> &'static GameData {
-    DATA.get().expect("Spieldaten sind noch nicht geladen")
+    DATA.get().expect("Game data has not been loaded yet")
 }
 
-/// Laedt die Datendatei einmalig fuer den gesamten Prozess.
+/// Loads the data file once for the entire process.
 pub fn init(path: &Path) -> Result<&'static GameData, String> {
     if let Some(data) = DATA.get() {
         return Ok(data);
@@ -651,7 +651,7 @@ pub fn load(path: &Path) -> Result<RawData, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Schreibt erst in eine Nebendatei, damit ein Abbruch keine halbe Datei hinterlaesst.
+/// Writes to a side file first, so that an abort does not leave half a file behind.
 pub fn save(raw: &RawData, path: &Path) -> Result<(), String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(dir) = path.parent() {

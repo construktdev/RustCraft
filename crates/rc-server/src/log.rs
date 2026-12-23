@@ -1,4 +1,4 @@
-//! Protokollierung auf Konsole und in `logs/latest.log`.
+//! Logging to the console and to `logs/latest.log`.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -22,7 +22,7 @@ struct Sink {
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 
-/// Legt das Protokoll an und verschiebt das vorherige unter einen Zeitstempel.
+/// Creates the log and moves the previous one to a name with a timestamp.
 pub fn init(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let latest = dir.join("latest.log");
@@ -47,7 +47,7 @@ pub fn write(level: Level, message: fmt::Arguments<'_>) {
     let sink = SINK.get();
     let text = message.to_string();
     let mut out = io::stdout().lock();
-    // Eine geschlossene Konsole darf den Server nicht anhalten.
+    // A closed console must not stop the server.
     let _ = if sink.is_some_and(|s| s.colors) {
         writeln!(out, "{color}[{time} {name}]: {text}\x1b[0m")
     } else {
@@ -61,12 +61,12 @@ pub fn write(level: Level, message: fmt::Arguments<'_>) {
         })
     }) && let Err(e) = file
     {
-        eprintln!("Protokolldatei nicht beschreibbar: {e}");
+        eprintln!("Log file is not writable: {e}");
     }
 }
 
-/// Entfernt Farbcodes. Steuerzeichen aus fremden Texten werden dabei ebenfalls
-/// getilgt, damit niemand Zeilen faelschen oder die Konsole umstellen kann.
+/// Removes color codes. Control characters from foreign texts are removed as well, so that nobody
+/// can forge lines or reconfigure the console.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -84,7 +84,7 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// Macht einen Text von aussen gefahrlos protokollierbar.
+/// Makes a text from outside safe to log.
 pub fn clean(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
@@ -111,6 +111,6 @@ mod tests {
     #[test]
     fn foreign_text_cannot_forge_lines() {
         assert_eq!(clean("a\n[12:00:00 INFO]: b"), "a [12:00:00 INFO]: b");
-        assert_eq!(strip_ansi("\x1b[31mrot\x1b[0m\x07"), "rot");
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m\x07"), "red");
     }
 }

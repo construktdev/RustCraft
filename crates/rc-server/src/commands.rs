@@ -1,4 +1,4 @@
-//! Befehle von Spielern, Konsole, RCON und Erweiterungen sowie der Chat.
+//! Commands from players, console, RCON and extensions, as well as the chat.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -23,20 +23,20 @@ use crate::species;
 use crate::world::Pid;
 use crate::{Event, access};
 
-/// So viele Bloecke darf `/fill` auf einmal aendern.
+/// `/fill` may change this many blocks at once.
 const MAX_FILL: i64 = 32_768;
 const MAX_SUGGESTIONS: usize = 100;
 
-/// Wer einen Befehl gibt und die Antwort bekommt.
+/// Who issues a command and receives the answer.
 pub enum Source {
     Console,
-    /// RCON. Die Antwort ist vollstaendig, sobald der Kanal geschlossen wird.
+    /// RCON. The answer is complete once the channel is closed.
     Remote(UnboundedSender<String>),
     Player(Pid),
     Plugin,
 }
 
-/// Woerter hinter dem Befehlsnamen.
+/// Words after the command name.
 pub struct Args<'a> {
     pub words: Vec<&'a str>,
     text: &'a str,
@@ -51,10 +51,10 @@ impl<'a> Args<'a> {
         self.words.get(index).copied()
     }
 
-    /// Unveraenderter Text ab dem genannten Wort.
+    /// Unchanged text starting at the given word.
     pub fn rest(&self, index: usize) -> &'a str {
         let Some(word) = self.words.get(index) else { return "" };
-        // Woerter sind Ausschnitte des Textes, ihr Abstand zum Anfang ist ihre Position.
+        // Words are slices of the text, their distance to the start is their position.
         let start = word.as_ptr() as usize - self.text.as_ptr() as usize;
         self.text[start..].trim_end()
     }
@@ -62,7 +62,7 @@ impl<'a> Args<'a> {
 
 type Outcome = Result<(), String>;
 
-/// Was an einer Stelle erwartet wird, fuer Vorschlaege beim Tippen.
+/// What is expected at a position, for suggestions while typing.
 #[derive(Clone, Copy)]
 enum Arg {
     Player,
@@ -111,67 +111,67 @@ macro_rules! commands {
 }
 
 const COMMANDS: &[Command] = commands! {
-    "help" ["?"] 0 "[Befehl]" "Zeigt verfuegbare Befehle" [Arg::Any] => cmd_help;
-    "list" 0 "" "Zeigt, wer online ist" [] => cmd_list;
-    "tps" 0 "" "Zeigt die Tickrate" [] => cmd_tps;
-    "mspt" ["perf"] 2 "" "Zeigt Rechenzeit und Auslastung" [] => cmd_mspt;
-    "version" ["ver", "about"] 0 "" "Zeigt die Serverversion" [] => cmd_version;
-    "plugins" ["pl"] 0 "" "Zeigt geladene Erweiterungen" [] => cmd_plugins;
-    "spawn" 0 "" "Bringt dich zum Einstiegspunkt" [] => cmd_spawn;
-    "me" 0 "<Text>" "Beschreibt eine Handlung" [Arg::Any] => cmd_me;
-    "msg" ["tell", "w"] 0 "<Spieler> <Text>" "Schickt eine private Nachricht" [Arg::Player, Arg::Any] => cmd_msg;
-    "say" 2 "<Text>" "Nachricht an alle" [Arg::Any] => cmd_say;
-    "gamemode" ["gm"] 2 "<Modus> [Spieler]" "Aendert den Spielmodus" [MODES, Arg::Player] => cmd_gamemode;
-    "tp" ["teleport"] 2 "[Spieler] <Ziel | x y z>" "Versetzt Spieler"
+    "help" ["?"] 0 "[command]" "Shows the available commands" [Arg::Any] => cmd_help;
+    "list" 0 "" "Shows who is online" [] => cmd_list;
+    "tps" 0 "" "Shows the tick rate" [] => cmd_tps;
+    "mspt" ["perf"] 2 "" "Shows computing time and load" [] => cmd_mspt;
+    "version" ["ver", "about"] 0 "" "Shows the server version" [] => cmd_version;
+    "plugins" ["pl"] 0 "" "Shows loaded extensions" [] => cmd_plugins;
+    "spawn" 0 "" "Takes you to the spawn point" [] => cmd_spawn;
+    "me" 0 "<text>" "Describes an action" [Arg::Any] => cmd_me;
+    "msg" ["tell", "w"] 0 "<player> <text>" "Sends a private message" [Arg::Player, Arg::Any] => cmd_msg;
+    "say" 2 "<text>" "Message to everyone" [Arg::Any] => cmd_say;
+    "gamemode" ["gm"] 2 "<mode> [player]" "Changes the game mode" [MODES, Arg::Player] => cmd_gamemode;
+    "tp" ["teleport"] 2 "[player] <target | x y z>" "Teleports players"
         [Arg::Player, Arg::Player, Arg::Position, Arg::Position] => cmd_tp;
-    "give" 2 "<Spieler> <Item[potion_contents=Trank]> [Anzahl]" "Gibt Gegenstaende" [Arg::Player, Arg::Item, Arg::Any] => cmd_give;
-    "clear" 2 "[Spieler] [Item]" "Leert ein Inventar" [Arg::Player, Arg::Item] => cmd_clear;
-    "enchant" 2 "<Spieler> <Verzauberung> [Stufe]" "Verzaubert den gehaltenen Gegenstand"
+    "give" 2 "<player> <item[potion_contents=potion]> [count]" "Gives items" [Arg::Player, Arg::Item, Arg::Any] => cmd_give;
+    "clear" 2 "[player] [item]" "Clears an inventory" [Arg::Player, Arg::Item] => cmd_clear;
+    "enchant" 2 "<player> <enchantment> [level]" "Enchants the held item"
         [Arg::Player, Arg::Enchantment, Arg::Any] => cmd_enchant;
-    "effect" 2 "<give|clear> <Spieler> [Wirkung] [Sekunden|infinite] [Stufe]" "Gibt oder nimmt Statuswirkungen"
+    "effect" 2 "<give|clear> <player> [effect] [seconds|infinite] [level]" "Gives or removes status effects"
         [Arg::Choice(&["give", "clear"]), Arg::Player, Arg::Effect, Arg::Choice(&["infinite"]), Arg::Any] => cmd_effect;
-    "xp" ["experience"] 2 "<add|set> <Spieler> <Menge> [levels|points]" "Aendert Erfahrung"
+    "xp" ["experience"] 2 "<add|set> <player> <amount> [levels|points]" "Changes experience"
         [Arg::Choice(&["add", "set"]), Arg::Player, Arg::Any, Arg::Choice(&["levels", "points"])] => cmd_xp;
-    "kill" 2 "[Spieler | @e | Wesen]" "Toetet Spieler oder alle Wesen einer Art" [Arg::Player] => cmd_kill;
-    "summon" 2 "<Wesen> [x y z]" "Ruft ein Tier oder Monster herbei"
+    "kill" 2 "[player | @e | creature]" "Kills players or all creatures of a kind" [Arg::Player] => cmd_kill;
+    "summon" 2 "<creature> [x y z]" "Summons an animal or monster"
         [Arg::Creature, Arg::Position, Arg::Position, Arg::Position] => cmd_summon;
-    "title" 2 "<Spieler> <Text> [| Untertitel]" "Blendet einen Titel ein" [Arg::Player, Arg::Any] => cmd_title;
-    "time" 2 "<set|add|query> [Wert]" "Stellt die Tageszeit"
+    "title" 2 "<player> <text> [| subtitle]" "Shows a title" [Arg::Player, Arg::Any] => cmd_title;
+    "time" 2 "<set|add|query> [value]" "Sets the time of day"
         [Arg::Choice(&["set", "add", "query"]), Arg::Choice(&["day", "noon", "night", "midnight"])] => cmd_time;
-    "weather" 2 "<clear|rain|thunder> [Sekunden]" "Aendert das Wetter"
+    "weather" 2 "<clear|rain|thunder> [seconds]" "Changes the weather"
         [Arg::Choice(&["clear", "rain", "thunder"]), Arg::Any] => cmd_weather;
-    "difficulty" 2 "[Stufe]" "Zeigt oder aendert die Schwierigkeit" [Arg::Choice(&level::DIFFICULTIES)] => cmd_difficulty;
-    "gamerule" 2 "[Regel] [Wert]" "Zeigt oder aendert Spielregeln"
+    "difficulty" 2 "[level]" "Shows or changes the difficulty" [Arg::Choice(&level::DIFFICULTIES)] => cmd_difficulty;
+    "gamerule" 2 "[rule] [value]" "Shows or changes game rules"
         [Arg::Rule, Arg::Choice(&["true", "false"])] => cmd_gamerule;
-    "seed" 2 "" "Zeigt den Startwert der Welt" [] => cmd_seed;
-    "setblock" 2 "<x y z> <Block>" "Setzt einen Block"
+    "seed" 2 "" "Shows the seed of the world" [] => cmd_seed;
+    "setblock" 2 "<x y z> <block>" "Places a block"
         [Arg::Position, Arg::Position, Arg::Position, Arg::Block] => cmd_setblock;
-    "fill" 2 "<x y z> <x y z> <Block>" "Fuellt einen Bereich"
+    "fill" 2 "<x y z> <x y z> <block>" "Fills an area"
         [Arg::Position, Arg::Position, Arg::Position, Arg::Position, Arg::Position, Arg::Position, Arg::Block] => cmd_fill;
-    "setworldspawn" 2 "[x y z]" "Legt den Einstiegspunkt fest"
+    "setworldspawn" 2 "[x y z]" "Sets the spawn point"
         [Arg::Position, Arg::Position, Arg::Position] => cmd_setworldspawn;
-    "spawnpoint" 2 "[Spieler] [x y z]" "Legt den eigenen Wiedereinstieg fest"
+    "spawnpoint" 2 "[player] [x y z]" "Sets a player's own respawn point"
         [Arg::Player, Arg::Position, Arg::Position, Arg::Position] => cmd_spawnpoint;
-    "kick" 3 "<Spieler> [Grund]" "Trennt einen Spieler" [Arg::Player, Arg::Any] => cmd_kick;
-    "ban" 3 "<Spieler> [Grund]" "Sperrt einen Spieler" [Arg::Player, Arg::Any] => cmd_ban;
-    "ban-ip" 3 "<Adresse|Spieler> [Grund]" "Sperrt eine Adresse" [Arg::Player, Arg::Any] => cmd_ban_ip;
-    "pardon" ["unban"] 3 "<Spieler>" "Hebt eine Sperre auf" [Arg::Any] => cmd_pardon;
-    "pardon-ip" ["unban-ip"] 3 "<Adresse>" "Hebt eine Adresssperre auf" [Arg::Any] => cmd_pardon_ip;
-    "banlist" 3 "" "Zeigt alle Sperren" [] => cmd_banlist;
-    "whitelist" 3 "<on|off|list|add|remove> [Spieler]" "Verwaltet die Whitelist"
+    "kick" 3 "<player> [reason]" "Disconnects a player" [Arg::Player, Arg::Any] => cmd_kick;
+    "ban" 3 "<player> [reason]" "Bans a player" [Arg::Player, Arg::Any] => cmd_ban;
+    "ban-ip" 3 "<address|player> [reason]" "Bans an address" [Arg::Player, Arg::Any] => cmd_ban_ip;
+    "pardon" ["unban"] 3 "<player>" "Lifts a ban" [Arg::Any] => cmd_pardon;
+    "pardon-ip" ["unban-ip"] 3 "<address>" "Lifts an address ban" [Arg::Any] => cmd_pardon_ip;
+    "banlist" 3 "" "Shows all bans" [] => cmd_banlist;
+    "whitelist" 3 "<on|off|list|add|remove> [player]" "Manages the whitelist"
         [Arg::Choice(&["on", "off", "list", "add", "remove"]), Arg::Player] => cmd_whitelist;
-    "op" 3 "<Spieler>" "Macht jemanden zum Operator" [Arg::Player] => cmd_op;
-    "deop" 3 "<Spieler>" "Entzieht Operatorrechte" [Arg::Player] => cmd_deop;
-    "reload" ["rl"] 3 "" "Laedt Chat- und Spieleinstellungen, Listen und Skripte neu" [] => cmd_reload;
-    "save-all" 4 "" "Speichert Welt und Spieler" [] => cmd_save;
-    "stop" 4 "" "Beendet den Server" [] => cmd_stop;
+    "op" 3 "<player>" "Makes someone an operator" [Arg::Player] => cmd_op;
+    "deop" 3 "<player>" "Revokes operator rights" [Arg::Player] => cmd_deop;
+    "reload" ["rl"] 3 "" "Reloads chat and game settings, lists and scripts" [] => cmd_reload;
+    "save-all" 4 "" "Saves the world and players" [] => cmd_save;
+    "stop" 4 "" "Stops the server" [] => cmd_stop;
 };
 
 fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name || c.aliases.contains(&name))
 }
 
-/// Ersetzt eine Marke im bereits formatierten Text. Farbcodes in `value` bleiben Text.
+/// Replaces a marker in already formatted text. Color codes in `value` remain text.
 fn fill(text: &mut Text, marker: char, value: &str) {
     if text.text.contains(marker) {
         text.text = text.text.replace(marker, value);
@@ -184,11 +184,11 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
 }
 
 fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
-    text.parse().map_err(|_| format!("`{text}` ist keine gueltige Zahl"))
+    text.parse().map_err(|_| format!("`{text}` is not a valid number"))
 }
 
 impl Server {
-    // ---- Ausfuehrung ---------------------------------------------------------------------
+    // ---- Execution -----------------------------------------------------------------------
 
     fn level_of(&self, source: &Source) -> u8 {
         match source {
@@ -200,9 +200,9 @@ impl Server {
     fn name_of(&self, source: &Source) -> String {
         match source {
             Source::Player(pid) => self.players.get(*pid).map_or_else(String::new, |p| p.name().to_owned()),
-            Source::Console => "Konsole".into(),
+            Source::Console => "Console".into(),
             Source::Remote(_) => "RCON".into(),
-            Source::Plugin => "Erweiterung".into(),
+            Source::Plugin => "Extension".into(),
         }
     }
 
@@ -222,11 +222,11 @@ impl Server {
     }
 
     pub fn run_player_command(&mut self, pid: Pid, line: &str) {
-        info!("{} nutzt /{}", self.players[pid].name(), crate::log::clean(line));
+        info!("{} uses /{}", self.players[pid].name(), crate::log::clean(line));
         self.execute(&mut Source::Player(pid), line);
     }
 
-    /// Fuehrt eine Befehlszeile aus, mit oder ohne fuehrenden Schraegstrich.
+    /// Executes a command line, with or without a leading slash.
     pub fn execute(&mut self, source: &mut Source, line: &str) {
         let line = line.trim().trim_start_matches('/');
         let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -237,21 +237,21 @@ impl Server {
         let args = Args::new(rest);
         let level = self.level_of(source);
         let result = if let Some(extra) = self.plugins.commands().iter().find(|c| c.name == name).map(|c| c.level) {
-            // Erweiterungen duerfen eingebaute Befehle ersetzen.
+            // Extensions may replace built-in commands.
             if level < extra {
-                Err("Dafuer fehlt dir die Berechtigung".into())
+                Err("You do not have permission to do that".into())
             } else {
                 let mut done = false;
                 self.with_plugins(|plugin, server| {
                     done = done || plugin.on_command(server, source, &name, &args.words)
                 });
-                if done { Ok(()) } else { Err(format!("/{name} hat nicht reagiert")) }
+                if done { Ok(()) } else { Err(format!("/{name} did not respond")) }
             }
         } else {
             match find(&name) {
                 Some(command) if level >= command.level => (command.run)(self, source, &args),
-                Some(_) => Err("Dafuer fehlt dir die Berechtigung".into()),
-                None => Err(format!("Unbekannter Befehl /{name}. Eine Uebersicht zeigt /help")),
+                Some(_) => Err("You do not have permission to do that".into()),
+                None => Err(format!("Unknown command /{name}. /help shows an overview")),
             }
         };
         if let Err(message) = result {
@@ -259,7 +259,7 @@ impl Server {
         }
     }
 
-    /// Baum aller Befehle, die mit dieser Rechtestufe nutzbar sind.
+    /// Tree of all commands usable with this permission level.
     pub fn command_tree(&self, level: u8) -> Buf {
         let mut names: Vec<&str> = COMMANDS
             .iter()
@@ -272,11 +272,11 @@ impl Server {
         let mut out = Vec::with_capacity(names.len() * 16);
         out.varint(self.data.packets.play_out.commands);
         out.varint(names.len() as i32 + 2);
-        // Knoten 0: Wurzel mit allen Befehlen als Kindern
+        // Node 0: root with all commands as children
         out.push(0);
         out.varint(names.len() as i32);
         (0..names.len()).for_each(|i| out.varint(i as i32 + 2));
-        // Knoten 1: gemeinsamer Parameter, dessen Vorschlaege der Server liefert
+        // Node 1: shared parameter whose suggestions the server provides
         out.push(2 | 4 | 0x10);
         out.varint(0);
         out.string("args");
@@ -294,7 +294,7 @@ impl Server {
         out
     }
 
-    /// Erneuert die Befehlsliste, etwa nach dem Laden von Erweiterungen.
+    /// Refreshes the command list, for example after loading extensions.
     pub fn refresh_commands(&mut self) {
         self.tree = (0..=4).map(|level| self.command_tree(level)).collect();
         for (_, player) in self.players.iter_mut() {
@@ -302,7 +302,7 @@ impl Server {
         }
     }
 
-    /// Vorschlaege fuer das Wort, das gerade getippt wird.
+    /// Suggestions for the word currently being typed.
     pub fn complete(&mut self, pid: Pid, id: i32, text: &str) {
         let start = text.rfind(' ').map_or(0, |i| i + 1);
         let (before, word) = text.split_at(start);
@@ -348,7 +348,7 @@ impl Server {
             Arg::Any => Vec::new(),
         };
         found.truncate(MAX_SUGGESTIONS);
-        // Der Client zaehlt in UTF-16-Einheiten.
+        // The client counts in UTF-16 units.
         let units = |text: &str| text.encode_utf16().count();
         let packet = packets::suggestions(id, units(before), units(word), &found);
         self.players[pid].out.send(packet);
@@ -364,7 +364,7 @@ impl Server {
         let player = &mut self.players[pid];
         if player.level == 0 {
             if player.chat_credit < 1.0 {
-                player.message(Text::from("Bitte schreibe etwas langsamer.").color(Color::Red));
+                player.message(Text::from("Please type a little slower.").color(Color::Red));
                 return;
             }
             player.chat_credit -= 1.0;
@@ -381,7 +381,7 @@ impl Server {
         let mut line = Text::legacy(&format);
         fill(&mut line, '\u{E000}', &name);
         if player.level >= 2 && message.contains('&') {
-            // Operatoren duerfen Farbcodes benutzen.
+            // Operators may use color codes.
             line = Text::legacy(&format.replace('\u{E000}', &name).replace('\u{E001}', &message));
         } else {
             fill(&mut line, '\u{E001}', &message);
@@ -389,13 +389,13 @@ impl Server {
         self.announce(&line);
     }
 
-    // ---- Hilfen fuer Befehle ---------------------------------------------------------------
+    // ---- Helpers for commands --------------------------------------------------------------
 
-    /// Spieler zu einem Namen oder einer Auswahl wie `@a`.
+    /// Players for a name or a selector such as `@a`.
     pub fn targets(&mut self, source: &Source, text: &str) -> Result<Vec<Pid>, String> {
         let me = if let Source::Player(pid) = source { Some(*pid) } else { None };
         let found = match text {
-            "@s" => vec![me.ok_or("@s gibt es nur fuer Spieler")?],
+            "@s" => vec![me.ok_or("@s is only available to players")?],
             "@a" | "@e" => self.players.ids(),
             "@p" => me.or_else(|| self.players.ids().first().copied()).into_iter().collect(),
             "@r" => {
@@ -405,25 +405,25 @@ impl Server {
             }
             name => self.players.by_name(name).into_iter().collect(),
         };
-        if found.is_empty() { Err(format!("Kein Spieler gefunden: {text}")) } else { Ok(found) }
+        if found.is_empty() { Err(format!("No player found: {text}")) } else { Ok(found) }
     }
 
     fn targets_or_self(&mut self, source: &Source, text: Option<&str>) -> Result<Vec<Pid>, String> {
         match (text, source) {
             (Some(text), _) => self.targets(source, text),
             (None, Source::Player(pid)) => Ok(vec![*pid]),
-            (None, _) => Err("Bitte einen Spieler nennen".into()),
+            (None, _) => Err("Please name a player".into()),
         }
     }
 
     fn listed(&self, pids: &[Pid]) -> String {
         match pids {
             [pid] => self.players.get(*pid).map_or_else(String::new, |p| p.name().to_owned()),
-            many => count(many.len(), "Spieler", "Spieler"),
+            many => count(many.len(), "player", "players"),
         }
     }
 
-    /// Liest drei Koordinaten, `~` meint den eigenen Ort.
+    /// Reads three coordinates, `~` means one's own position.
     fn coordinates(&self, source: &Source, words: &[&str]) -> Result<[f64; 3], String> {
         let origin = match source {
             Source::Player(pid) => Some(self.players[*pid].pos),
@@ -431,18 +431,18 @@ impl Server {
         };
         let mut out = [0.0; 3];
         for (axis, value) in out.iter_mut().enumerate() {
-            let word = words.get(axis).ok_or("Es fehlen Koordinaten: x y z")?;
+            let word = words.get(axis).ok_or("Coordinates missing: x y z")?;
             *value = match word.strip_prefix('~') {
                 Some(offset) => {
-                    let origin = origin.ok_or("~ gibt es nur fuer Spieler")?[axis];
+                    let origin = origin.ok_or("~ is only available to players")?[axis];
                     origin + if offset.is_empty() { 0.0 } else { number::<f64>(offset)? }
                 }
-                // Ganze Zahlen meinen die Mitte des Blocks.
+                // Integers mean the center of the block.
                 None if axis != 1 && !word.contains('.') => number::<f64>(word)? + 0.5,
                 None => number(word)?,
             };
             if !value.is_finite() || value.abs() > 3.0e7 {
-                return Err(format!("{word} liegt ausserhalb der Welt"));
+                return Err(format!("{word} is outside the world"));
             }
         }
         Ok(out)
@@ -453,7 +453,7 @@ impl Server {
         Ok(BlockPos::new(x, y, z))
     }
 
-    /// Findet die Kennung zu einem Namen, notfalls beim Anmeldedienst, und macht dann weiter.
+    /// Finds the ID for a name, asking the login service if necessary, and then continues.
     fn resolve(
         &mut self,
         source: &mut Source,
@@ -461,7 +461,7 @@ impl Server {
         then: impl FnOnce(&mut Self, &mut Source, Uuid, &str) -> Outcome + Send + 'static,
     ) -> Outcome {
         if !net::valid_name(name) {
-            return Err(format!("`{name}` ist kein gueltiger Spielername"));
+            return Err(format!("`{name}` is not a valid player name"));
         }
         let online =
             self.players.iter().find(|(_, p)| p.name().eq_ignore_ascii_case(name)).map(|(_, p)| p.profile.clone());
@@ -471,7 +471,7 @@ impl Server {
         if !self.config.online_mode && !self.config.settings.proxy.velocity {
             return then(self, source, Uuid::offline(name), name);
         }
-        // Die Anfrage dauert, also im Hintergrund stellen und das Ergebnis nachreichen.
+        // The request takes time, so send it in the background and deliver the result later.
         let (name, events) = (name.to_owned(), self.net.events.clone());
         let mut source = std::mem::replace(source, Source::Plugin);
         self.world.pool.spawn(Priority::Normal, move || {
@@ -479,8 +479,8 @@ impl Server {
             let _ = events.send(Event::Task(Box::new(move |server: &mut Self| {
                 let result = match found {
                     Ok(Some((id, name))) => then(server, &mut source, id, &name),
-                    Ok(None) => Err(format!("Es gibt keinen Spieler namens {name}")),
-                    Err(e) => Err(format!("Der Anmeldedienst antwortet nicht: {e}")),
+                    Ok(None) => Err(format!("There is no player named {name}")),
+                    Err(e) => Err(format!("The login service is not responding: {e}")),
                 };
                 if let Err(message) = result {
                     server.reply(&source, Text::new(message).color(Color::Red));
@@ -499,16 +499,16 @@ impl Server {
         player.out.send(tree);
     }
 
-    // ---- Auskunft -------------------------------------------------------------------------
+    // ---- Information ----------------------------------------------------------------------
 
     fn cmd_help(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         if let Some(name) = args.get(0) {
-            let command = find(name.trim_start_matches('/')).ok_or_else(|| format!("Unbekannter Befehl /{name}"))?;
+            let command = find(name.trim_start_matches('/')).ok_or_else(|| format!("Unknown command /{name}"))?;
             self.reply(from, command.describe());
             return Ok(());
         }
         let level = self.level_of(from);
-        self.reply(from, Text::from("Befehle:").color(Color::Gold));
+        self.reply(from, Text::from("Commands:").color(Color::Gold));
         for command in COMMANDS.iter().filter(|c| c.level <= level) {
             self.reply(from, command.describe().suggest(format!("/{} ", command.name)));
         }
@@ -525,7 +525,7 @@ impl Server {
 
     fn cmd_list(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         let names: Vec<&str> = self.players.iter().map(|(_, p)| p.name()).collect();
-        let text = format!("Online sind {} von {}: {}", names.len(), self.config.max_players, names.join(", "));
+        let text = format!("{} of {} online: {}", names.len(), self.config.max_players, names.join(", "));
         self.reply(from, text);
         Ok(())
     }
@@ -560,14 +560,14 @@ impl Server {
         let up = self.stats.started.elapsed().as_secs();
         let lines = [
             format!(
-                "&6Laufzeit&7: {} h {:02} min  &6Spieler&7: {}  &6Entitaeten&7: {}",
+                "&6Uptime&7: {} h {:02} min  &6Players&7: {}  &6Entities&7: {}",
                 up / 3600,
                 up / 60 % 60,
                 self.players.len(),
                 self.entities.len()
             ),
             format!(
-                "&6Chunks&7: {} geladen ({} MiB), {} in Arbeit, {} MiB fertige Pakete, {} erzeugt",
+                "&6Chunks&7: {} loaded ({} MiB), {} in progress, {} MiB finished packets, {} generated",
                 world.full,
                 world.memory >> 20,
                 world.pending,
@@ -575,7 +575,7 @@ impl Server {
                 self.world.generated
             ),
             format!(
-                "&6Aufgaben&7: {} offen auf {} Faeden, {} geplante Blockticks, {} Oefen",
+                "&6Jobs&7: {} pending on {} threads, {} scheduled block ticks, {} furnaces",
                 self.world.pool.open(),
                 self.world.pool.threads(),
                 self.world.scheduled(),
@@ -593,7 +593,7 @@ impl Server {
 
     fn cmd_version(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         let text = format!(
-            "RustCraft {} fuer Minecraft {} (Protokoll {})",
+            "RustCraft {} for Minecraft {} (protocol {})",
             env!("CARGO_PKG_VERSION"),
             self.data.version,
             self.data.protocol
@@ -604,17 +604,17 @@ impl Server {
 
     fn cmd_plugins(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         let names = self.plugins.names();
-        self.reply(from, format!("Erweiterungen ({}): {}", names.len(), names.join(", ")));
+        self.reply(from, format!("Extensions ({}): {}", names.len(), names.join(", ")));
         Ok(())
     }
 
     fn cmd_seed(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         let seed = self.level.seed;
-        self.reply(from, Text::from("Startwert: ").push(Text::new(seed.to_string()).color(Color::Green)));
+        self.reply(from, Text::from("Seed: ").push(Text::new(seed.to_string()).color(Color::Green)));
         Ok(())
     }
 
-    // ---- Nachrichten ----------------------------------------------------------------------
+    // ---- Messages -------------------------------------------------------------------------
 
     fn cmd_me(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let text = Text::new(format!("* {} {}", self.name_of(from), args.rest(0)));
@@ -629,23 +629,23 @@ impl Server {
     }
 
     fn cmd_msg(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let targets = self.targets(from, args.get(0).ok_or("Wem moechtest du schreiben?")?)?;
+        let targets = self.targets(from, args.get(0).ok_or("Who do you want to write to?")?)?;
         let text = args.rest(1);
         if text.is_empty() {
-            return Err("Die Nachricht fehlt".into());
+            return Err("The message is missing".into());
         }
         let line = |head: String| Text::new(head).color(Color::Gray).push(Text::new(text).color(Color::White));
         let sender = self.name_of(from);
         for pid in &targets {
-            self.players[*pid].message(line(format!("{sender} an dich: ")));
+            self.players[*pid].message(line(format!("{sender} to you: ")));
         }
         let names = self.listed(&targets);
-        self.reply(from, line(format!("Du an {names}: ")));
+        self.reply(from, line(format!("You to {names}: ")));
         Ok(())
     }
 
     fn cmd_title(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let targets = self.targets(from, args.get(0).ok_or("Fuer wen?")?)?;
+        let targets = self.targets(from, args.get(0).ok_or("For whom?")?)?;
         let (title, subtitle) = args.rest(1).split_once('|').unwrap_or((args.rest(1), ""));
         let parts = packets::title(&Text::legacy(title.trim()), &Text::legacy(subtitle.trim()), [10, 70, 20]);
         for pid in targets {
@@ -654,21 +654,21 @@ impl Server {
         Ok(())
     }
 
-    // ---- Spieler --------------------------------------------------------------------------
+    // ---- Players --------------------------------------------------------------------------
 
     fn cmd_gamemode(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let mode =
-            args.get(0).and_then(GameMode::parse).ok_or("Moegliche Modi: survival, creative, adventure, spectator")?;
+            args.get(0).and_then(GameMode::parse).ok_or("Possible modes: survival, creative, adventure, spectator")?;
         let targets = self.targets_or_self(from, args.get(1))?;
         targets.iter().for_each(|pid| self.set_mode(*pid, mode));
         let names = self.listed(&targets);
-        self.reply(from, format!("Spielmodus von {names}: {}", mode.name()));
+        self.reply(from, format!("Game mode of {names}: {}", mode.name()));
         Ok(())
     }
 
     fn cmd_tp(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let (who, place) = match args.words.len() {
-            0 => return Err("Nutzung: /tp [Spieler] <Ziel | x y z>".into()),
+            0 => return Err("Usage: /tp [player] <target | x y z>".into()),
             1 | 3 => (self.targets_or_self(from, None)?, 0),
             _ => (self.targets(from, args.words[0])?, 1),
         };
@@ -686,14 +686,14 @@ impl Server {
             self.teleport(*pid, pos, yaw, pitch);
         }
         let names = self.listed(&who);
-        self.reply(from, format!("{names} nach {:.1} {:.1} {:.1} versetzt", pos[0], pos[1], pos[2]));
+        self.reply(from, format!("Teleported {names} to {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
         Ok(())
     }
 
     fn cmd_spawn(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
-        let Source::Player(pid) = *from else { return Err("Das geht nur als Spieler".into()) };
+        let Source::Player(pid) = *from else { return Err("Only players can do that".into()) };
         if !self.is_alive(pid) {
-            return Err("Dafuer musst du am Leben sein".into());
+            return Err("You must be alive to do that".into());
         }
         let (pos, yaw) = (self.spawn_position(None), self.level.spawn_yaw);
         self.teleport(pid, pos, yaw, 0.0);
@@ -701,13 +701,13 @@ impl Server {
     }
 
     fn cmd_give(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let targets = self.targets(from, args.get(0).ok_or("Wem?")?)?;
-        let name = args.get(1).ok_or("Was?")?;
+        let targets = self.targets(from, args.get(0).ok_or("To whom?")?)?;
+        let name = args.get(1).ok_or("What?")?;
         let sample = self.parse_item(name)?;
         let item = sample.id;
         let amount: i32 = args.get(2).map_or(Ok(1), number)?;
         if !(1..=6400).contains(&amount) {
-            return Err("Die Anzahl muss zwischen 1 und 6400 liegen".into());
+            return Err("The count must be between 1 and 6400".into());
         }
         for pid in &targets {
             let mut left = amount;
@@ -719,22 +719,22 @@ impl Server {
             }
         }
         let names = self.listed(&targets);
-        self.reply(from, format!("{amount}x {} an {names} gegeben", self.data.item(item).short_name()));
+        self.reply(from, format!("Gave {amount}x {} to {names}", self.data.item(item).short_name()));
         Ok(())
     }
 
-    /// Liest `stone` oder `splash_potion[potion_contents=swiftness]`.
+    /// Reads `stone` or `splash_potion[potion_contents=swiftness]`.
     fn parse_item(&self, text: &str) -> Result<ItemStack, String> {
         let text = text.to_ascii_lowercase();
         let (name, extra) = text.split_once('[').map_or((text.as_str(), None), |(name, extra)| (name, Some(extra)));
         let id = self.data.item_id(name).filter(|id| *id > 0);
-        let mut stack = ItemStack::new(id.ok_or_else(|| format!("Unbekannter Gegenstand: {name}"))?, 1);
+        let mut stack = ItemStack::new(id.ok_or_else(|| format!("Unknown item: {name}"))?, 1);
         if let Some(extra) = extra {
             let value = extra.strip_suffix(']').and_then(|e| rc_data::short(e).strip_prefix("potion_contents="));
-            let value = value.ok_or("In eckigen Klammern ist nur potion_contents=<Trank> moeglich")?;
+            let value = value.ok_or("Only potion_contents=<potion> is allowed in square brackets")?;
             let kind = value.trim_matches(|c: char| !c.is_ascii_alphanumeric());
             let kind = self.data.registry_id("minecraft:potion", &format!("minecraft:{}", rc_data::short(kind)));
-            stack.set_potion(kind.ok_or_else(|| format!("Unbekannter Trank: {value}"))?);
+            stack.set_potion(kind.ok_or_else(|| format!("Unknown potion: {value}"))?);
         }
         Ok(stack)
     }
@@ -743,12 +743,12 @@ impl Server {
         let give = match args.get(0) {
             Some("give") => true,
             Some("clear") => false,
-            _ => return Err("Nutzung: /effect <give|clear> <Spieler> [Wirkung] [Sekunden|infinite] [Stufe]".into()),
+            _ => return Err("Usage: /effect <give|clear> <player> [effect] [seconds|infinite] [level]".into()),
         };
         let targets = self.targets_or_self(from, args.get(1))?;
         let names = self.listed(&targets);
         let kind = match args.get(2) {
-            Some(name) => Some(self.data.effect_id(name).ok_or_else(|| format!("Unbekannte Wirkung: {name}"))?),
+            Some(name) => Some(self.data.effect_id(name).ok_or_else(|| format!("Unknown effect: {name}"))?),
             None => None,
         };
         if !give {
@@ -758,28 +758,28 @@ impl Server {
                     None => _ = self.clear_effects(pid),
                 }
             }
-            self.reply(from, format!("Wirkungen von {names} entfernt"));
+            self.reply(from, format!("Removed effects from {names}"));
             return Ok(());
         }
-        let kind = kind.ok_or("Welche Wirkung?")?;
+        let kind = kind.ok_or("Which effect?")?;
         let ticks = match args.get(3) {
             Some("infinite") => ENDLESS,
             Some(text) => number::<i32>(text)?.clamp(1, 1_000_000) * 20,
             None => 600,
         };
-        // Wie im Original zaehlt der Befehl die Stufe ab 0.
+        // As in the original, the command counts the level from 0.
         let level: u8 = args.get(4).map_or(Ok(0), number)?;
         for pid in targets {
             self.add_effect(pid, Effect::new((kind, ticks, level)), 1.0, None);
         }
-        self.reply(from, format!("{} an {names} gegeben", self.data.effects[kind as usize].name));
+        self.reply(from, format!("Gave {} to {names}", self.data.effects[kind as usize].name));
         Ok(())
     }
 
     fn cmd_clear(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let targets = self.targets_or_self(from, args.get(0))?;
         let item = match args.get(1) {
-            Some(name) => Some(self.data.item_id(name).ok_or_else(|| format!("Unbekannter Gegenstand: {name}"))?),
+            Some(name) => Some(self.data.item_id(name).ok_or_else(|| format!("Unknown item: {name}"))?),
             None => None,
         };
         let mut removed = 0;
@@ -792,35 +792,35 @@ impl Server {
                 }
             }
         }
-        self.reply(from, format!("{removed} Gegenstaende entfernt"));
+        self.reply(from, format!("Removed {removed} items"));
         Ok(())
     }
 
     fn cmd_enchant(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let targets = self.targets(from, args.get(0).ok_or("Wen?")?)?;
-        let name = args.get(1).ok_or("Welche Verzauberung?")?;
+        let targets = self.targets(from, args.get(0).ok_or("Whom?")?)?;
+        let name = args.get(1).ok_or("Which enchantment?")?;
         let full = if name.contains(':') { name.to_owned() } else { format!("minecraft:{name}") };
         let id = self.data.registry_id("minecraft:enchantment", &full);
-        let id = id.ok_or_else(|| format!("Unbekannte Verzauberung: {name}"))?;
+        let id = id.ok_or_else(|| format!("Unknown enchantment: {name}"))?;
         let level: i32 = args.get(2).map_or(Ok(1), number)?;
         if !(0..=255).contains(&level) {
-            return Err("Die Stufe muss zwischen 0 und 255 liegen".into());
+            return Err("The level must be between 0 and 255".into());
         }
         for pid in &targets {
             let hand = self.players[*pid].hand_mut(false);
             if hand.is_empty() {
-                return Err("Die Hand ist leer".into());
+                return Err("The hand is empty".into());
             }
             hand.enchant(id, level);
             self.update_attributes(*pid);
         }
-        self.reply(from, format!("{} {level} vergeben", rc_data::short(&full)));
+        self.reply(from, format!("Applied {} {level}", rc_data::short(&full)));
         Ok(())
     }
 
     fn cmd_xp(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let (Some(action), Some(who), Some(amount)) = (args.get(0), args.get(1), args.get(2)) else {
-            return Err("Nutzung: /xp <add|set> <Spieler> <Menge> [levels|points]".into());
+            return Err("Usage: /xp <add|set> <player> <amount> [levels|points]".into());
         };
         let (targets, amount) = (self.targets(from, who)?, number::<i32>(amount)?.clamp(-1_000_000, 1_000_000));
         let levels = args.get(3) == Some("levels");
@@ -831,7 +831,7 @@ impl Server {
                 ("add", true) => player.xp_level = (player.xp_level + amount).max(0),
                 ("set", false) => (player.xp_level, player.xp_progress, player.xp_total) = (0, 0.0, 0),
                 ("add", false) => {}
-                _ => return Err("Nutzung: /xp <add|set> <Spieler> <Menge> [levels|points]".into()),
+                _ => return Err("Usage: /xp <add|set> <player> <amount> [levels|points]".into()),
             }
             player.out.send(packets::experience(player.xp_progress, player.xp_level, player.xp_total));
             if !levels {
@@ -839,20 +839,20 @@ impl Server {
             }
         }
         let names = self.listed(&targets);
-        self.reply(from, format!("Erfahrung von {names} geaendert"));
+        self.reply(from, format!("Changed the experience of {names}"));
         Ok(())
     }
 
     fn cmd_summon(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let name = args.get(0).ok_or("Nutzung: /summon <Wesen> [x y z]")?;
-        let species = species::by_name(name).ok_or_else(|| format!("Das Wesen `{name}` gibt es hier nicht"))?;
+        let name = args.get(0).ok_or("Usage: /summon <creature> [x y z]")?;
+        let species = species::by_name(name).ok_or_else(|| format!("The creature `{name}` does not exist here"))?;
         let words: Vec<&str> = (1..4).filter_map(|i| args.get(i)).collect();
         let pos = self.coordinates(from, if words.is_empty() { &["~", "~", "~"] } else { &words })?;
         if self.level.difficulty == 0 && species.monster() {
-            return Err("Auf friedlicher Schwierigkeit gibt es keine Monster".into());
+            return Err("There are no monsters on peaceful difficulty".into());
         }
-        self.spawn_mob(species, pos, |_| {}).ok_or("Dort ist die Welt nicht geladen")?;
-        self.reply(from, format!("{} herbeigerufen", species.name));
+        self.spawn_mob(species, pos, |_| {}).ok_or("The world is not loaded there")?;
+        self.reply(from, format!("Summoned {}", species.name));
         Ok(())
     }
 
@@ -869,7 +869,7 @@ impl Server {
                     self.remove_entity(*index);
                 }
             }
-            self.reply(from, format!("{} Wesen und Gegenstaende entfernt", found.len()));
+            self.reply(from, format!("Removed {} creatures and items", found.len()));
             return Ok(());
         }
         let targets = self.targets_or_self(from, args.get(0))?;
@@ -877,11 +877,11 @@ impl Server {
         for pid in targets {
             self.hurt(pid, "generic_kill", f32::MAX, None);
         }
-        self.reply(from, format!("{names} getoetet"));
+        self.reply(from, format!("Killed {names}"));
         Ok(())
     }
 
-    // ---- Welt -----------------------------------------------------------------------------
+    // ---- World ----------------------------------------------------------------------------
 
     fn cmd_time(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let today = self.level.clock.div_euclid(DAY) * DAY;
@@ -899,13 +899,13 @@ impl Server {
                 self.level.clock = (self.level.clock + number::<i64>(value)?).clamp(0, i64::from(i32::MAX));
             }
             (Some("query") | None, _) => {}
-            _ => return Err("Nutzung: /time <set|add|query> [Wert]".into()),
+            _ => return Err("Usage: /time <set|add|query> [value]".into()),
         }
         self.broadcast(&self.time_packet());
         let clock = self.level.clock;
         let minutes = (clock.rem_euclid(DAY) + 6000) % DAY * 60 / 1000;
         let text = format!(
-            "Tag {}, {:02}:{:02} Uhr ({})",
+            "Day {}, {:02}:{:02} ({})",
             clock.div_euclid(DAY),
             minutes / 60,
             minutes % 60,
@@ -916,27 +916,27 @@ impl Server {
     }
 
     fn cmd_weather(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let kind = args.get(0).ok_or("Moeglich sind clear, rain und thunder")?;
+        let kind = args.get(0).ok_or("Possible values are clear, rain and thunder")?;
         (self.level.raining, self.level.thundering) = match kind {
             "clear" => (false, false),
             "rain" => (true, false),
             "thunder" => (true, true),
-            _ => return Err("Moeglich sind clear, rain und thunder".into()),
+            _ => return Err("Possible values are clear, rain and thunder".into()),
         };
         let seconds: i32 = args.get(1).map_or(Ok(600), number)?;
         self.level.weather_timer = seconds.clamp(1, 1_000_000) * 20;
-        self.reply(from, format!("Wetter: {kind}"));
+        self.reply(from, format!("Weather: {kind}"));
         Ok(())
     }
 
     fn cmd_difficulty(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         if let Some(text) = args.get(0) {
             self.level.difficulty =
-                level::parse_difficulty(text).ok_or("Moeglich sind peaceful, easy, normal und hard")?;
+                level::parse_difficulty(text).ok_or("Possible values are peaceful, easy, normal and hard")?;
             self.broadcast(&packets::difficulty(self.level.difficulty));
         }
         let name = level::DIFFICULTIES[self.level.difficulty as usize];
-        self.reply(from, format!("Schwierigkeit: {name}"));
+        self.reply(from, format!("Difficulty: {name}"));
         Ok(())
     }
 
@@ -953,12 +953,12 @@ impl Server {
             self.level.rules.set(&name, value)?;
             self.apply_rule(&name);
         }
-        let value = self.level.rules.get(&name).ok_or_else(|| format!("Unbekannte Spielregel `{name}`"))?;
+        let value = self.level.rules.get(&name).ok_or_else(|| format!("Unknown game rule `{name}`"))?;
         self.reply(from, format!("{name} = {value}"));
         Ok(())
     }
 
-    /// Meldet Clients Regeln, deren Wirkung sie selbst berechnen.
+    /// Reports rules to clients whose effect they compute themselves.
     fn apply_rule(&mut self, name: &str) {
         match name {
             "immediate_respawn" => {
@@ -971,27 +971,27 @@ impl Server {
     }
 
     fn parse_block(&self, text: &str) -> Result<u16, String> {
-        self.data.parse_state(&text.to_ascii_lowercase()).ok_or_else(|| format!("Unbekannter Block: {text}"))
+        self.data.parse_state(&text.to_ascii_lowercase()).ok_or_else(|| format!("Unknown block: {text}"))
     }
 
     fn cmd_setblock(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let pos = self.block_coordinates(from, &args.words)?;
-        let state = self.parse_block(args.get(3).ok_or("Welcher Block?")?)?;
+        let state = self.parse_block(args.get(3).ok_or("Which block?")?)?;
         if self.world.get(pos).is_none() {
-            return Err("Dieser Bereich ist nicht geladen".into());
+            return Err("This area is not loaded".into());
         }
         if self.world.block(pos) == state {
-            return Err("Dort steht dieser Block bereits".into());
+            return Err("That block is already there".into());
         }
-        self.world.place(pos, state).ok_or("Ausserhalb der Bauhoehe")?;
-        self.reply(from, format!("Block bei {pos} gesetzt"));
+        self.world.place(pos, state).ok_or("Outside the build height")?;
+        self.reply(from, format!("Placed block at {pos}"));
         Ok(())
     }
 
     fn cmd_fill(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let a = self.block_coordinates(from, &args.words)?;
         let b = self.block_coordinates(from, args.words.get(3..).unwrap_or_default())?;
-        let state = self.parse_block(args.get(6).ok_or("Welcher Block?")?)?;
+        let state = self.parse_block(args.get(6).ok_or("Which block?")?)?;
         let (low, high) = (
             BlockPos::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)),
             BlockPos::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)),
@@ -999,13 +999,13 @@ impl Server {
         let volume =
             [high.x - low.x, high.y - low.y, high.z - low.z].iter().map(|d| i64::from(*d) + 1).product::<i64>();
         if volume > MAX_FILL {
-            return Err(format!("{volume} Bloecke sind zu viele, erlaubt sind {MAX_FILL}"));
+            return Err(format!("{volume} blocks are too many, {MAX_FILL} are allowed"));
         }
         let corners = [ChunkPos::of(low), ChunkPos::of(high)];
         let mut loaded =
             (corners[0].z..=corners[1].z).flat_map(|z| (corners[0].x..=corners[1].x).map(move |x| ChunkPos::new(x, z)));
         if !loaded.all(|pos| self.world.is_loaded(pos)) {
-            return Err("Der Bereich ist nicht vollstaendig geladen".into());
+            return Err("The area is not fully loaded".into());
         }
         let mut changed = 0;
         for y in low.y..=high.y {
@@ -1016,7 +1016,7 @@ impl Server {
                 }
             }
         }
-        self.reply(from, count(changed, "Block geaendert", "Bloecke geaendert"));
+        self.reply(from, count(changed, "block changed", "blocks changed"));
         Ok(())
     }
 
@@ -1024,16 +1024,16 @@ impl Server {
         let words: &[&str] = if args.words.is_empty() { &["~", "~", "~"] } else { &args.words };
         let pos = self.block_coordinates(from, words)?;
         if self.data.has(self.world.block(pos), state_flags::FULL_OPAQUE) {
-            return Err("Dort steht ein Block".into());
+            return Err("There is a block in the way".into());
         }
-        // Die neue Umgebung bleibt geladen, die alte darf entladen werden.
+        // The new surroundings stay loaded, the old ones may be unloaded.
         let radius = self.config.settings.performance.pregenerate_spawn_radius.clamp(0, 32);
         crate::view::square(ChunkPos::of(pos), radius).for_each(|p| self.world.retain(p));
         crate::view::square(ChunkPos::of(self.level.spawn), radius).for_each(|p| self.world.release(p));
         self.level.spawn = pos;
         self.broadcast(&packets::spawn_point(crate::server::OVERWORLD, pos, self.level.spawn_yaw));
         self.save_level();
-        self.reply(from, format!("Einstiegspunkt: {pos}"));
+        self.reply(from, format!("Spawn point: {pos}"));
         Ok(())
     }
 
@@ -1042,42 +1042,42 @@ impl Server {
         let words = args.words.get(1..).filter(|w| !w.is_empty()).unwrap_or(&["~", "~", "~"]);
         let pos = self.block_coordinates(from, words)?;
         targets.iter().for_each(|pid| self.players[*pid].respawn = Some(pos));
-        self.reply(from, format!("Wiedereinstieg bei {pos} (nur an einem Bett)"));
+        self.reply(from, format!("Respawn at {pos} (only at a bed)"));
         Ok(())
     }
 
-    // ---- Verwaltung -----------------------------------------------------------------------
+    // ---- Administration -------------------------------------------------------------------
 
     fn cmd_kick(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let targets = self.targets(from, args.get(0).ok_or("Wen?")?)?;
+        let targets = self.targets(from, args.get(0).ok_or("Whom?")?)?;
         let names = self.listed(&targets);
-        let reason = if args.rest(1).is_empty() { "Du wurdest vom Server getrennt" } else { args.rest(1) };
+        let reason = if args.rest(1).is_empty() { "You were disconnected by the server" } else { args.rest(1) };
         targets.into_iter().for_each(|pid| self.kick(pid, &Text::legacy(reason)));
-        self.reply(from, format!("{names} getrennt: {reason}"));
+        self.reply(from, format!("Disconnected {names}: {reason}"));
         Ok(())
     }
 
     fn cmd_ban(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let name = args.get(0).ok_or("Wen?")?;
+        let name = args.get(0).ok_or("Whom?")?;
         let (by, reason) = (self.name_of(from), args.rest(1).to_owned());
         self.resolve(from, name, move |server, from, id, name| {
             server.access.write().ban(id, name, &by, &reason)?;
             let online = server.players.iter().find(|(_, p)| p.profile.id == id).map(|(pid, _)| pid);
             if let Some(pid) = online {
-                let reason = if reason.is_empty() { "Vom Server gesperrt" } else { &reason };
-                server.kick(pid, &Text::new(format!("Du bist auf diesem Server gesperrt.\nGrund: {reason}")));
+                let reason = if reason.is_empty() { "Banned by the server" } else { &reason };
+                server.kick(pid, &Text::new(format!("You are banned from this server.\nReason: {reason}")));
             }
-            server.reply(from, format!("{name} ist gesperrt"));
+            server.reply(from, format!("{name} is banned"));
             Ok(())
         })
     }
 
     fn cmd_ban_ip(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let text = args.get(0).ok_or("Welche Adresse?")?;
+        let text = args.get(0).ok_or("Which address?")?;
         let ip: IpAddr = match text.parse() {
             Ok(ip) => ip,
             Err(_) => {
-                let pid = self.players.by_name(text).ok_or("Weder eine Adresse noch ein Spieler")?;
+                let pid = self.players.by_name(text).ok_or("Neither an address nor a player")?;
                 self.players[pid].link.addr.ip()
             }
         };
@@ -1086,39 +1086,39 @@ impl Server {
         let same = |p: &crate::player::Player| p.link.addr.ip().to_canonical() == ip.to_canonical();
         let affected: Vec<Pid> = self.players.iter().filter(|(_, p)| same(p)).map(|(pid, _)| pid).collect();
         for pid in affected {
-            self.kick(pid, &Text::new("Deine Adresse ist auf diesem Server gesperrt."));
+            self.kick(pid, &Text::new("Your address is banned from this server."));
         }
-        self.reply(from, format!("{ip} ist gesperrt"));
+        self.reply(from, format!("{ip} is banned"));
         Ok(())
     }
 
     fn cmd_pardon(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let name = args.get(0).ok_or("Wen?")?;
+        let name = args.get(0).ok_or("Whom?")?;
         let found = self.access.write().pardon(name)?;
         if !found {
-            return Err(format!("{name} ist nicht gesperrt"));
+            return Err(format!("{name} is not banned"));
         }
-        self.reply(from, format!("{name} ist nicht mehr gesperrt"));
+        self.reply(from, format!("{name} is no longer banned"));
         Ok(())
     }
 
     fn cmd_pardon_ip(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let ip = args.get(0).ok_or("Welche Adresse?")?;
+        let ip = args.get(0).ok_or("Which address?")?;
         let found = self.access.write().pardon_ip(ip)?;
         if !found {
-            return Err(format!("{ip} ist nicht gesperrt"));
+            return Err(format!("{ip} is not banned"));
         }
-        self.reply(from, format!("{ip} ist nicht mehr gesperrt"));
+        self.reply(from, format!("{ip} is no longer banned"));
         Ok(())
     }
 
     fn cmd_banlist(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         let lines: Vec<String> = {
             let access = self.access.read();
-            let players = access.players.iter().map(|b| format!("{} von {}: {}", b.name, b.source, b.reason));
-            players.chain(access.ips.iter().map(|b| format!("{} von {}: {}", b.ip, b.source, b.reason))).collect()
+            let players = access.players.iter().map(|b| format!("{} by {}: {}", b.name, b.source, b.reason));
+            players.chain(access.ips.iter().map(|b| format!("{} by {}: {}", b.ip, b.source, b.reason))).collect()
         };
-        self.reply(from, count(lines.len(), "Sperre", "Sperren"));
+        self.reply(from, count(lines.len(), "ban", "bans"));
         lines.into_iter().for_each(|line| self.reply(from, line));
         Ok(())
     }
@@ -1129,7 +1129,7 @@ impl Server {
                 let on = state == "on";
                 self.access.write().enforce_whitelist = on;
                 Config::set_property(&self.dir, "white-list", if on { "true" } else { "false" })?;
-                self.reply(from, format!("Whitelist {}", if on { "eingeschaltet" } else { "ausgeschaltet" }));
+                self.reply(from, format!("Whitelist {}", if on { "on" } else { "off" }));
             }
             (Some("list"), _) => {
                 let names: Vec<String> = self.access.read().whitelist.iter().map(|w| w.name.clone()).collect();
@@ -1138,44 +1138,43 @@ impl Server {
             (Some("add"), Some(name)) => {
                 return self.resolve(from, name, |server, from, id, name| {
                     let new = server.access.write().whitelist_add(id, name)?;
-                    server
-                        .reply(from, format!("{name} steht {} auf der Whitelist", if new { "nun" } else { "bereits" }));
+                    server.reply(from, format!("{name} is {} on the whitelist", if new { "now" } else { "already" }));
                     Ok(())
                 });
             }
             (Some("remove"), Some(name)) => {
                 let found = self.access.write().whitelist_remove(name)?;
                 if !found {
-                    return Err(format!("{name} steht nicht auf der Whitelist"));
+                    return Err(format!("{name} is not on the whitelist"));
                 }
-                self.reply(from, format!("{name} von der Whitelist entfernt"));
+                self.reply(from, format!("Removed {name} from the whitelist"));
             }
-            _ => return Err("Nutzung: /whitelist <on|off|list|add|remove> [Spieler]".into()),
+            _ => return Err("Usage: /whitelist <on|off|list|add|remove> [player]".into()),
         }
         Ok(())
     }
 
     fn cmd_op(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let level = self.config.op_level;
-        self.resolve(from, args.get(0).ok_or("Wen?")?, move |server, from, id, name| {
+        self.resolve(from, args.get(0).ok_or("Whom?")?, move |server, from, id, name| {
             let new = server.access.write().op(id, name, level)?;
             server.set_level(id, level);
-            server.reply(from, format!("{name} ist {} Operator", if new { "nun" } else { "bereits" }));
+            server.reply(from, format!("{name} is {} an operator", if new { "now" } else { "already" }));
             Ok(())
         })
     }
 
     fn cmd_deop(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let name = args.get(0).ok_or("Wen?")?;
+        let name = args.get(0).ok_or("Whom?")?;
         let id = self.access.read().ops.iter().find(|op| op.name.eq_ignore_ascii_case(name)).map(|op| op.uuid.clone());
         let found = self.access.write().deop(name)?;
         if !found {
-            return Err(format!("{name} ist kein Operator"));
+            return Err(format!("{name} is not an operator"));
         }
         if let Some(id) = id.and_then(|id| Uuid::parse(&id)) {
             self.set_level(id, 0);
         }
-        self.reply(from, format!("{name} ist kein Operator mehr"));
+        self.reply(from, format!("{name} is no longer an operator"));
         Ok(())
     }
 
@@ -1194,12 +1193,12 @@ impl Server {
         };
         levels.into_iter().for_each(|(id, level)| self.set_level(id, level));
         if self.plugins_busy {
-            // Skripte koennen sich nicht selbst austauschen, waehrend sie laufen.
+            // Scripts cannot replace themselves while they are running.
             self.reload_plugins = true;
-            self.reply(from, "Einstellungen und Listen neu geladen, Skripte folgen im naechsten Tick");
+            self.reply(from, "Reloaded settings and lists, scripts follow in the next tick");
         } else {
             self.reload_scripts();
-            self.reply(from, "Einstellungen, Listen und Skripte neu geladen");
+            self.reply(from, "Reloaded settings, lists and scripts");
         }
         Ok(())
     }
@@ -1209,9 +1208,9 @@ impl Server {
         self.reply(
             from,
             format!(
-                "Speichere {} und {}",
-                count(chunks, "Chunk", "Chunks"),
-                count(self.players.len(), "Spieler", "Spieler")
+                "Saving {} and {}",
+                count(chunks, "chunk", "chunks"),
+                count(self.players.len(), "player", "players")
             ),
         );
         Ok(())
@@ -1219,9 +1218,9 @@ impl Server {
 
     fn cmd_stop(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         if matches!(from, Source::Remote(_)) {
-            self.reply(from, "Server wird beendet");
+            self.reply(from, "Stopping the server");
         }
-        self.stop = Some("Server wird beendet".into());
+        self.stop = Some("Stopping the server".into());
         Ok(())
     }
 }
@@ -1232,8 +1231,8 @@ mod tests {
 
     #[test]
     fn rest_keeps_the_original_spacing() {
-        let args = Args::new("Anna  hallo   du  ");
-        assert_eq!((args.get(0), args.rest(1), args.rest(9)), (Some("Anna"), "hallo   du", ""));
+        let args = Args::new("Anna  hello   you  ");
+        assert_eq!((args.get(0), args.rest(1), args.rest(9)), (Some("Anna"), "hello   you", ""));
     }
 
     #[test]
@@ -1250,7 +1249,7 @@ mod tests {
     fn chat_placeholders_do_not_parse_foreign_codes() {
         let mut line = Text::legacy("&7<\u{E000}> &f\u{E001}");
         fill(&mut line, '\u{E000}', "Anna");
-        fill(&mut line, '\u{E001}', "&challo {name}");
-        assert_eq!(line.plain(), "<Anna> &challo {name}");
+        fill(&mut line, '\u{E001}', "&chello {name}");
+        assert_eq!(line.plain(), "<Anna> &chello {name}");
     }
 }

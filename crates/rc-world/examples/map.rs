@@ -1,6 +1,7 @@
-//! Zeichnet Kartenausschnitt und Querschnitt des Generators als PNG und misst das Tempo.
+//! Draws a map section and a cross-section of the generator as a PNG and measures the speed.
 //!
-//! `cargo run --release -p rc-world --example map -- <seed> <ausgabe.png> [chunks] [bloecke je pixel]`
+//! `cargo run --release -p rc-world --example map -- <seed> <output.png> [chunks] [blocks per
+//! pixel]`
 
 use std::io::Write as _;
 use std::time::Instant;
@@ -95,20 +96,20 @@ fn main() {
     let path = args.get(1).map_or("map.png", String::as_str);
     let size: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(48);
     let data = rc_data::init(std::path::Path::new("data/26.3.rcdata")).unwrap();
-    let generator = Generator::terrain(data, seed).unwrap();
+    let generator = Generator::terrain(data, seed, true).unwrap();
     let zoom: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
     let spawn = generator.find_spawn();
-    println!("Einstieg: {spawn:?}");
+    println!("Spawn: {spawn:?}");
     let origin = ChunkPos::of(spawn).offset(-size / 2, -size / 2);
 
     let start = Instant::now();
     for i in 0..200 {
         std::hint::black_box(generator.generate(data, origin.offset(i % 20 * 3, i / 20 * 3)));
     }
-    println!("Erzeugung: {:.0} us je Chunk auf einem Kern", start.elapsed().as_secs_f64() * 1e6 / 200.0);
+    println!("Generation: {:.0} us per chunk on one core", start.elapsed().as_secs_f64() * 1e6 / 200.0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let start = Instant::now();
-    // Zeile fuer Zeile, damit Nachbarn ihre Vorarbeit teilen wie beim Laden im Spiel
+    // Row by row, so that neighbors share their preparatory work as when loading in the game
     let next = std::sync::atomic::AtomicI32::new(0);
     let mut chunks: Vec<(i32, Chunk)> = std::thread::scope(|scope| {
         let work = || {
@@ -121,7 +122,7 @@ fn main() {
     });
     chunks.sort_unstable_by_key(|(i, _)| *i);
     let chunks: Vec<Chunk> = chunks.into_iter().map(|(_, chunk)| chunk).collect();
-    println!("{} Chunks in {:.2} s auf {threads} Faeden", chunks.len(), start.elapsed().as_secs_f64());
+    println!("{} chunks in {:.2} s on {threads} threads", chunks.len(), start.elapsed().as_secs_f64());
 
     let at = |x: i32, z: i32| &chunks[(z * size + x) as usize];
     let start = Instant::now();
@@ -133,7 +134,7 @@ fn main() {
             lights += 1;
         }
     }
-    println!("Licht: {:.0} us je Chunk", start.elapsed().as_secs_f64() * 1e6 / f64::from(lights));
+    println!("Light: {:.0} us per chunk", start.elapsed().as_secs_f64() * 1e6 / f64::from(lights));
     let mut out = Vec::new();
     let start = Instant::now();
     let biomes = data.registry("minecraft:worldgen/biome").len();
@@ -145,12 +146,12 @@ fn main() {
     }
     let count = chunks.len().min(400);
     println!(
-        "Kodierung: {:.0} us, {} Bytes je Chunk",
+        "Encoding: {:.0} us, {} bytes per chunk",
         start.elapsed().as_secs_f64() * 1e6 / count as f64,
         bytes / count
     );
     let memory: usize = chunks.iter().map(Chunk::memory).sum();
-    println!("Speicher: {} KiB je Chunk ohne Licht", memory / chunks.len() / 1024);
+    println!("Memory: {} KiB per chunk without light", memory / chunks.len() / 1024);
 
     let width = (size * 16 / zoom) as usize;
     let mut pixels = Vec::with_capacity(width * (width + 400));
@@ -167,7 +168,7 @@ fn main() {
             pixels.push(c);
         }
     }
-    // Querschnitt durch die Mitte in voller Aufloesung
+    // Cross-section through the center in full resolution
     let z = size * 8;
     for y in (MIN_Y..220).rev() {
         for x in (0..width as i32).map(|x| x + (size * 16 - width as i32) / 2) {

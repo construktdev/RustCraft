@@ -1,4 +1,4 @@
-//! Merkmale der kalten Gegenden: Schneedecke, Blaueis, Eisberge und Eisnadeln.
+//! Features of the cold regions: snow cover, blue ice, icebergs and ice spikes.
 
 use rc_protocol::BlockPos;
 use serde_json::Value;
@@ -14,7 +14,7 @@ use super::{MIN_Y, SEA_LEVEL, block_state};
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Vereist Gewaesser und legt Schnee auf alles, was offen liegt.
+/// Freezes bodies of water and puts snow on everything that lies open.
 pub struct Freeze;
 
 impl Freeze {
@@ -88,10 +88,10 @@ pub struct Iceberg {
     state: u16,
 }
 
-/// Masse eines Eisbergs: rund oder laenglich.
+/// Dimensions of an iceberg: round or elongated.
 struct Berg {
     center: BlockPos,
-    /// Halbachsen und Drehung eines laenglichen Eisbergs
+    /// Semi-axes and rotation of an elongated iceberg
     ellipse: Option<([i32; 2], f64)>,
     snowy: bool,
     width: i32,
@@ -102,7 +102,7 @@ impl Iceberg {
         Ok(Self { state: block_state(library.data, field(json, "state")?)? })
     }
 
-    /// Setzt einen Block, wenn er im Umriss dieser Schicht liegt.
+    /// Places a block if it lies within the outline of this layer.
     fn block(
         &self,
         region: &mut Region<'_>,
@@ -146,7 +146,7 @@ impl Iceberg {
         region.set(p, if snow { blocks.snow_block } else { self.state });
     }
 
-    /// Entfernt schwebende und duenne Stellen ueber Wasser.
+    /// Removes floating and thin spots above water.
     fn smooth(region: &mut Region<'_>, berg: &Berg, height: i32) {
         let blocks = region.tables.blocks;
         let a = berg.ellipse.map_or(berg.width / 2, |(axes, _)| axes[0]);
@@ -172,7 +172,7 @@ impl Iceberg {
         }
     }
 
-    /// Schneidet eine Bucht hinein.
+    /// Cuts a bay into it.
     fn cut(region: &mut Region<'_>, random: &mut Random, berg: &Berg, axes: [i32; 2], height: i32) {
         let width = berg.width;
         let sx = if random.coin() { -1 } else { 1 };
@@ -190,7 +190,7 @@ impl Iceberg {
             random.f64() * 2.0 * std::f64::consts::PI
         };
         let (dx, dz) = (sx * dx, sz * dz);
-        let mut carve = |region: &mut Region<'_>, radius: i32, y: i32| {
+        let carve = |region: &mut Region<'_>, radius: i32, y: i32| {
             let a = radius + 1 + axes[0] / 3;
             let c = (radius - 3).min(3) + axes[1] / 2 - 1;
             for x in -a..a {
@@ -303,7 +303,7 @@ impl Feature for Iceberg {
     }
 }
 
-/// Eisnadeln der Eiszapfentundra.
+/// Ice spikes of the ice spikes biome.
 pub struct Spike {
     state: u16,
     ground: Test,

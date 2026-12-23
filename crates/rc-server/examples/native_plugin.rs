@@ -1,5 +1,4 @@
-//! Eine einkompilierte Erweiterung: Schleimbloecke als Sprungfelder und eine Rangliste
-//! der abgebauten Bloecke.
+//! A compiled-in extension: slime blocks as jump pads and a leaderboard of mined blocks.
 //!
 //! Start: `cargo run --release --example native_plugin -- --dir run`
 
@@ -18,11 +17,11 @@ struct Playground {
 
 impl Plugin for Playground {
     fn name(&self) -> &str {
-        "Spielplatz"
+        "Playground"
     }
 
     fn commands(&self) -> Vec<PluginCommand> {
-        vec![PluginCommand { name: "rangliste".into(), about: "Wer hat am meisten abgebaut?".into(), level: 0 }]
+        vec![PluginCommand { name: "leaderboard".into(), about: "Who has mined the most?".into(), level: 0 }]
     }
 
     fn on_tick(&mut self, server: &mut Server) {
@@ -43,7 +42,7 @@ impl Plugin for Playground {
     }
 
     fn on_command(&mut self, server: &mut Server, source: &mut Source, name: &str, _: &[&str]) -> bool {
-        if name != "rangliste" {
+        if name != "leaderboard" {
             return false;
         }
         let mut list: Vec<_> = self.broken.iter().collect();

@@ -1,10 +1,10 @@
-//! Lesen und Schreiben der Grundtypen des Netzwerkprotokolls.
+//! Reading and writing the basic types of the network protocol.
 
 use std::fmt;
 
 use bytes::BufMut;
 
-/// Blockposition in Weltkoordinaten.
+/// Block position in world coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockPos {
     pub x: i32,
@@ -23,13 +23,13 @@ impl BlockPos {
         Self { x: self.x + dx, y: self.y + dy, z: self.z + dz }
     }
 
-    /// Nachbar an einer Seite: 0 unten, 1 oben, 2 Nord, 3 Sued, 4 West, 5 Ost.
+    /// Neighbor at a face: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east.
     #[inline]
     pub const fn step(self, face: usize) -> Self {
         self.steps(face, 1)
     }
 
-    /// Ort `count` Bloecke in Richtung einer Seite.
+    /// Position `count` blocks in the direction of a face.
     #[inline]
     pub const fn steps(self, face: usize, count: i32) -> Self {
         match face {
@@ -42,7 +42,7 @@ impl BlockPos {
         }
     }
 
-    /// Verpackt als 26 Bit x, 26 Bit z, 12 Bit y.
+    /// Packed as 26 bits x, 26 bits z, 12 bits y.
     #[inline]
     pub const fn pack(self) -> i64 {
         ((self.x as i64 & 0x3FF_FFFF) << 38) | ((self.z as i64 & 0x3FF_FFFF) << 12) | (self.y as i64 & 0xFFF)
@@ -60,12 +60,12 @@ impl fmt::Display for BlockPos {
     }
 }
 
-/// Eindeutige Spieler- und Entitaetskennung.
+/// Unique player and entity ID.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Uuid(pub u128);
 
 impl Uuid {
-    /// Offline-Kennung: MD5 ueber `OfflinePlayer:<Name>`, markiert als Version 3.
+    /// Offline ID: MD5 of `OfflinePlayer:<name>`, marked as version 3.
     pub fn offline(name: &str) -> Self {
         use md5::Digest;
         let mut hash: [u8; 16] = md5::Md5::digest(format!("OfflinePlayer:{name}").as_bytes()).into();
@@ -81,7 +81,7 @@ impl Uuid {
         Self(u128::from_be_bytes(raw))
     }
 
-    /// Akzeptiert die Schreibweise mit und ohne Bindestriche.
+    /// Accepts the notation with and without hyphens.
     pub fn parse(text: &str) -> Option<Self> {
         let hex: String = text.chars().filter(|c| *c != '-').collect();
         if hex.len() != 32 {
@@ -110,7 +110,7 @@ impl fmt::Debug for Uuid {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// Es fehlen Daten.
+    /// Data is missing.
     Eof,
     VarIntTooLong,
     StringTooLong,
@@ -121,11 +121,11 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Eof => f.write_str("unerwartetes Ende der Daten"),
-            Self::VarIntTooLong => f.write_str("VarInt zu lang"),
-            Self::StringTooLong => f.write_str("Zeichenkette zu lang"),
-            Self::InvalidUtf8 => f.write_str("ungueltiges UTF-8"),
-            Self::Invalid(what) => write!(f, "ungueltiger Wert: {what}"),
+            Self::Eof => f.write_str("unexpected end of data"),
+            Self::VarIntTooLong => f.write_str("VarInt too long"),
+            Self::StringTooLong => f.write_str("String too long"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8"),
+            Self::Invalid(what) => write!(f, "invalid value: {what}"),
         }
     }
 }
@@ -134,7 +134,7 @@ impl std::error::Error for DecodeError {}
 
 pub type Result<T> = std::result::Result<T, DecodeError>;
 
-/// Leser ueber einem Byte-Puffer. Alle Zugriffe sind laengengeprueft.
+/// Reader over a byte buffer. All accesses are length-checked.
 #[derive(Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
@@ -208,16 +208,16 @@ impl<'a> Reader<'a> {
         Err(DecodeError::VarIntTooLong)
     }
 
-    /// Laengenangabe, gegen `max` und die vorhandenen Daten geprueft.
+    /// Length prefix, checked against `max` and the data present.
     pub fn len(&mut self, max: usize) -> Result<usize> {
         let len = self.varint()?;
         if len < 0 || len as usize > max {
-            return Err(DecodeError::Invalid("Laenge"));
+            return Err(DecodeError::Invalid("length"));
         }
         Ok(len as usize)
     }
 
-    /// Zeichenkette mit hoechstens `max` UTF-16-Einheiten.
+    /// String with at most `max` UTF-16 units.
     pub fn string(&mut self, max: usize) -> Result<&'a str> {
         let len = self.varint()?;
         if len < 0 || len as usize > max * 3 {
@@ -240,19 +240,19 @@ impl<'a> Reader<'a> {
         self.i64().map(BlockPos::unpack)
     }
 
-    /// Endlicher Fliesskommawert. NaN und Unendlich werden abgewiesen.
+    /// Finite floating-point value. NaN and infinity are rejected.
     pub fn finite_f64(&mut self) -> Result<f64> {
         let v = self.f64()?;
-        if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("nicht endliche Zahl")) }
+        if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("non-finite number")) }
     }
 
     pub fn finite_f32(&mut self) -> Result<f32> {
         let v = self.f32()?;
-        if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("nicht endliche Zahl")) }
+        if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("non-finite number")) }
     }
 }
 
-/// Anzahl der Bytes, die `v` als VarInt belegt.
+/// Number of bytes `v` occupies as a VarInt.
 #[inline]
 pub const fn varint_len(v: i32) -> usize {
     match v as u32 {
@@ -264,7 +264,7 @@ pub const fn varint_len(v: i32) -> usize {
     }
 }
 
-/// Schreibende Seite. Fuer jeden `BufMut` verfuegbar, etwa `Vec<u8>` oder `BytesMut`.
+/// Writing side. Available for every `BufMut`, such as `Vec<u8>` or `BytesMut`.
 pub trait Write: BufMut {
     #[inline]
     fn boolean(&mut self, v: bool) {
@@ -311,20 +311,19 @@ pub trait Write: BufMut {
         self.put_i64(v.pack());
     }
 
-    /// Winkel in Schritten von 1/256 Umdrehung.
+    /// Angle in steps of 1/256 turn.
     #[inline]
     fn angle(&mut self, degrees: f32) {
         self.put_u8(angle_byte(degrees));
     }
 
-    /// Bitmenge als Bytefolge, niederwertigstes Byte zuerst, ohne Nullbytes am Ende.
+    /// Bit set as a byte sequence, least significant byte first, without trailing zero bytes.
     fn bitset(&mut self, bits: u64) {
         let used = 8 - bits.leading_zeros() as usize / 8;
         self.byte_array(&bits.to_le_bytes()[..used]);
     }
 
-    /// Kompakter Vektor fuer kleine Geschwindigkeiten: 15 Bit je Achse und ein
-    /// gemeinsamer ganzzahliger Skalierungsfaktor.
+    /// Compact vector for small velocities: 15 bits per axis and a shared integer scale factor.
     fn low_precision_vec(&mut self, x: f64, y: f64, z: f64) {
         const LIMIT: f64 = 1.717_986_918_3e10;
         const EPSILON: f64 = 3.051_944_088_384_301e-5;

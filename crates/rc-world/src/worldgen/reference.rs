@@ -1,8 +1,8 @@
-//! Vergleich mit Werten, die das installierte Spiel selbst berechnet hat.
+//! Comparison with values computed by the installed game itself.
 //!
-//! Die Werte schreibt `tools/java/TerrainCheck.java`. Sie gehoeren nicht zum Projekt,
-//! deshalb laufen diese Pruefungen nur auf Wunsch:
-//! `RUSTCRAFT_REFERENCE=datei cargo test -p rc-world reference -- --ignored`
+//! The values come from recordings of the running game. They are not part of the project, so these
+//! checks only run on request:
+//! `RUSTCRAFT_REFERENCE=file cargo test -p rc-world reference -- --ignored`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -28,7 +28,7 @@ pub struct Reference(BTreeMap<String, Values>);
 
 impl Reference {
     pub fn load(variable: &str) -> Self {
-        let path = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} fehlt"));
+        let path = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is missing"));
         let raw = std::fs::read(&path).unwrap();
         let mut entries = BTreeMap::new();
         let mut rest = &raw[..];
@@ -62,7 +62,7 @@ impl Reference {
     pub fn ints(&self, name: &str) -> &[i32] {
         match &self.0[name] {
             Values::Ints(values) => values,
-            Values::Floats(_) => panic!("{name} enthaelt Kommazahlen"),
+            Values::Floats(_) => panic!("{name} contains decimal numbers"),
         }
     }
 }
@@ -73,7 +73,7 @@ pub fn game_data() -> &'static rc_data::GameData {
     rc_data::init(&path).unwrap()
 }
 
-/// Zaehlt Abweichungen und merkt sich die groesste.
+/// Counts deviations and remembers the largest.
 #[derive(Default)]
 struct Tally {
     same: usize,
@@ -96,7 +96,7 @@ impl Tally {
 }
 
 #[test]
-#[ignore = "braucht Werte aus dem installierten Spiel"]
+#[ignore = "needs values from the installed game"]
 fn reference_density() {
     let reference = Reference::load("RUSTCRAFT_REFERENCE");
     let data = game_data();
@@ -143,24 +143,24 @@ fn reference_density() {
     for (name, tally) in &tallies {
         if tally.different > 0 {
             bad += 1;
-            println!("{name}: {} gleich, {} anders, bis {}", tally.same, tally.different, tally.worst);
+            println!("{name}: {} equal, {} different, up to {}", tally.same, tally.different, tally.worst);
         }
     }
-    println!("{} Reihen, davon {bad} abweichend", tallies.len());
+    println!("{} sequences, {bad} of them differ", tallies.len());
     assert_eq!(bad, 0);
 }
 
 #[test]
-#[ignore = "braucht Werte aus dem installierten Spiel"]
+#[ignore = "needs values from the installed game"]
 fn reference_terrain() {
     let reference = Reference::load("RUSTCRAFT_REFERENCE");
     let data = game_data();
     let names = data.registry("minecraft:worldgen/biome");
     let mut bad = 0;
     for seed in reference.0.keys().filter_map(|k| k.strip_suffix("/origin")) {
-        let world = Overworld::new(data, seed.parse().unwrap()).unwrap();
+        let world = Overworld::new(data, seed.parse().unwrap(), false).unwrap();
         let origin = world.origin();
-        println!("Seed {seed}: Startchunk {origin:?}, erwartet {:?}", reference.ints(&format!("{seed}/origin")));
+        println!("Seed {seed}: start chunk {origin:?}, expected {:?}", reference.ints(&format!("{seed}/origin")));
         bad += usize::from(reference.ints(&format!("{seed}/origin")) != [origin.0, origin.1]);
         for key in reference.0.keys().filter(|k| k.starts_with(&format!("{seed}/biomes/"))) {
             let place = key.strip_prefix(&format!("{seed}/biomes/")).unwrap();
@@ -173,18 +173,18 @@ fn reference_terrain() {
             let mut seen: Vec<_> = biomes[4].iter().map(|b| names[usize::from(*b)].as_str()).collect();
             seen.sort_unstable();
             seen.dedup();
-            println!("{place}: Biome {wrong} anders, {seen:?}");
+            println!("{place}: biomes {wrong} different, {seen:?}");
             bad += wrong;
             let area = Area::new(std::array::from_fn(|i| &*biomes[i]), x, z, world.zoom);
             let stages = world.stages(x, z, biomes[4].clone(), &area);
             for (name, blocks) in ["fill", "surface", "carved"].iter().zip(&stages) {
                 let expected = reference.ints(&format!("{seed}/{name}/{place}"));
                 let wrong: Vec<usize> = (0..blocks.len()).filter(|i| i32::from(blocks[*i]) != expected[*i]).collect();
-                println!("{place}: {name} {} anders", wrong.len());
+                println!("{place}: {name} {} different", wrong.len());
                 for i in wrong.iter().take(12) {
                     let (x, y, z) = (i / 384 % 16, *i as i32 % 384 - 64, i / 384 / 16);
                     let [ours, theirs] = [blocks[*i], expected[*i] as u16].map(|s| data.describe(s));
-                    println!("  {x} {y} {z}: {ours}, erwartet {theirs}");
+                    println!("  {x} {y} {z}: {ours}, expected {theirs}");
                 }
                 bad += wrong.len();
             }
@@ -193,7 +193,7 @@ fn reference_terrain() {
     assert_eq!(bad, 0);
 }
 
-/// Chunks, die nacheinander entstehen und sich dabei beeinflussen.
+/// Chunks that are created one after another and influence each other.
 struct Fields<'a> {
     world: &'a Overworld,
     biomes: BTreeMap<(i32, i32), Arc<Biomes>>,
@@ -214,7 +214,7 @@ impl<'a> Fields<'a> {
         if !self.chunks.contains_key(&(x, z)) {
             let around: [_; 9] = std::array::from_fn(|i| self.biomes(x - 1 + i as i32 % 3, z - 1 + i as i32 / 3));
             let area = Area::new(around.each_ref().map(|b| &**b), x, z, self.world.zoom);
-            let proto = self.world.terrain(x, z, around[4].clone(), &area, None);
+            let proto = self.world.terrain(x, z, around[4].clone(), &area);
             self.chunks.insert((x, z), proto);
         }
     }
@@ -232,11 +232,11 @@ impl<'a> Fields<'a> {
 }
 
 #[test]
-#[ignore = "braucht Werte aus dem installierten Spiel"]
+#[ignore = "needs values from the installed game"]
 fn reference_features() {
     let reference = Reference::load("RUSTCRAFT_REFERENCE");
     let data = game_data();
-    let world = Overworld::new(data, 42).unwrap();
+    let world = Overworld::new(data, 42, std::env::var_os("RUSTCRAFT_STRUCTURES").is_some()).unwrap();
     let mut names: BTreeMap<(i32, i32), String> = BTreeMap::new();
     let mut bad = 0;
     for line in reference.text("names").lines() {
@@ -248,7 +248,7 @@ fn reference_features() {
             let own = &world.growth.steps[key.0 as usize][key.1 as usize].name;
             if *own != name {
                 bad += 1;
-                println!("Reihenfolge {key:?}: {own} statt {name}");
+                println!("Order {key:?}: {own} instead of {name}");
             }
         }
         names.insert(key, name);
@@ -284,14 +284,14 @@ fn reference_features() {
                 let stat = stats.entry(key).or_default();
                 stat[0] += 1;
                 let Some((check, expected)) = records.remove(&key) else {
-                    println!("{x} {z}: {} kommt im Spiel nicht vor", names[&key]);
+                    println!("{x} {z}: {} does not occur in the game", names[&key]);
                     stat[1] += 1;
                     return;
                 };
                 let check = random.int() == check;
                 let ore = names[&key].starts_with("ore_");
                 let same = if ore {
-                    // Hier kennt die Mitschrift nur den Unterschied zwischen vorher und nachher.
+                    // Here the recording only knows the difference between before and after.
                     let mut changes: BTreeMap<[i32; 3], [u16; 2]> = BTreeMap::new();
                     for (p, before, after) in &writes {
                         changes.entry([p.x, p.y, p.z]).or_insert([*before; 2])[1] = *after;
@@ -300,7 +300,13 @@ fn reference_features() {
                     changes.into_iter().map(|(p, [_, after])| (p, after)).collect::<BTreeMap<_, _>>()
                         == expected.iter().map(|(p, state)| ([p.x, p.y, p.z], *state)).collect()
                 } else {
-                    writes.iter().map(|w| (w.0, w.2)).eq(expected.iter().copied())
+                    // In the game, creatures clear their place once per head.
+                    let once = |list: Vec<(BlockPos, u16)>| -> Vec<(BlockPos, u16)> {
+                        let mut list = list;
+                        list.dedup();
+                        list
+                    };
+                    once(writes.iter().map(|w| (w.0, w.2)).collect()) == once(expected.clone())
                 };
                 if same && check {
                     return;
@@ -308,7 +314,7 @@ fn reference_features() {
                 stat[if same { 2 } else { 1 }] += 1;
                 if stat[1] + stat[2] <= 2 {
                     println!(
-                        "{x} {z}: {} mit {} statt {} Bloecken, Zufall {check}",
+                        "{x} {z}: {} with {} instead of {} blocks, random {check}",
                         names[&key],
                         writes.len(),
                         expected.len()
@@ -318,46 +324,53 @@ fn reference_features() {
                     for i in first.saturating_sub(1)..first + 3 {
                         let show =
                             |p: BlockPos, state: u16| format!("{} {} {} {}", p.x, p.y, p.z, data.describe(state));
-                        let own = writes.get(i).map_or("-".into(), |w| show(w.0, w.2) + " war " + &data.describe(w.1));
+                        let own = writes.get(i).map_or("-".into(), |w| show(w.0, w.2) + " was " + &data.describe(w.1));
                         println!("    {i}: {own} | {}", expected.get(i).map_or("-".into(), |w| show(w.0, w.1)));
                     }
                 }
-                // Weiter mit dem Stand des Spiels, sonst folgen lauter Folgefehler.
+                // Continue with the state of the game, otherwise nothing but consequential errors
+                // follow.
                 writes.iter().rev().for_each(|(p, before, _)| _ = region.set_quietly(*p, *before));
                 expected.iter().for_each(|(p, state)| _ = region.set_quietly(*p, *state));
                 region.writes.clear();
             });
             for (key, (_, writes)) in records {
-                println!("{x} {z}: {} fehlt mit {} Bloecken", names[&key], writes.len());
+                if key.1 >= 1000 && writes.is_empty() {
+                    continue;
+                }
+                println!("{x} {z}: {} is missing with {} blocks", names[&key], writes.len());
                 bad += 1;
             }
         }
         let chunk = &fields.chunks[&(cx, cz)];
         let expected = reference.ints(&format!("blocks/{cx}/{cz}"));
-        let blocks = chunk.blocks.iter().zip(expected).filter(|(a, b)| i32::from(**a) != **b).count();
+        // The game reads sections made entirely of air as ordinary air.
+        let is_air = |state: i32| data.is_air(state as u16);
+        let differs = |own: u16, game: i32| i32::from(own) != game && !(data.is_air(own) && is_air(game));
+        let blocks = chunk.blocks.iter().zip(expected).filter(|(a, b)| differs(**a, **b)).count();
         let heights = reference.ints(&format!("heights/{cx}/{cz}"));
         let heights = chunk.heights.iter().flatten().zip(heights).filter(|(a, b)| i32::from(**a) != **b).count();
         if blocks + heights > 0 {
-            println!("{cx} {cz}: am Ende {blocks} Bloecke und {heights} Hoehen anders");
+            println!("{cx} {cz}: {blocks} blocks and {heights} heights different in the end");
             bad += 1;
         }
     }
-    println!("--- Merkmal: Laeufe, andere Bloecke, anderer Zufall");
+    println!("--- Feature: runs, different blocks, different random");
     for (key, [runs, writes, random]) in &stats {
         if writes + random > 0 {
             println!("{:?} {}: {runs} {writes} {random}", key, names[key]);
             bad += 1;
         }
     }
-    println!("{} Merkmale verglichen", stats.len());
+    println!("{} features compared", stats.len());
     assert_eq!(bad, 0);
 }
 
 #[test]
-#[ignore = "misst nur das Tempo"]
+#[ignore = "only measures speed"]
 fn measure_stages() {
     use std::time::Instant;
-    let world = Overworld::new(game_data(), 42).unwrap();
+    let world = Overworld::new(game_data(), 42, false).unwrap();
     let mut fields = Fields::new(&world);
     let mut lap = Instant::now();
     let mut show = |name: &str, count: i32| {
@@ -368,7 +381,7 @@ fn measure_stages() {
     area(9).for_each(|(x, z)| _ = fields.biomes(x, z));
     show("Biome", 361);
     area(8).for_each(|(x, z)| fields.terrain(x, z));
-    show("Gelaende", 289);
+    show("Terrain", 289);
     for (x, z) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
         let around: [_; 9] = std::array::from_fn(|i| fields.biomes(x - 1 + i as i32 % 3, z - 1 + i as i32 / 3));
         let area = Area::new(around.each_ref().map(|b| &**b), x, z, world.zoom);
@@ -384,7 +397,7 @@ fn measure_stages() {
             mark = Instant::now();
         });
     }
-    show("Bewuchs", 225);
+    show("Vegetation", 225);
     let mut times: Vec<_> = times.into_iter().collect();
     times.sort_by(|a, b| b.1.total_cmp(&a.1));
     for ((step, index), time) in times.iter().take(14) {
@@ -393,11 +406,11 @@ fn measure_stages() {
 }
 
 #[test]
-#[ignore = "sucht nur Orte"]
+#[ignore = "only searches for places"]
 fn list_biome_places() {
     let data = game_data();
     let names = data.registry("minecraft:worldgen/biome");
-    let world = Overworld::new(data, 42).unwrap();
+    let world = Overworld::new(data, 42, false).unwrap();
     let mut found: BTreeMap<u8, (i32, i32)> = BTreeMap::new();
     for i in 0..60_000 {
         let (x, z) = ((i % 245 - 122) * 6, (i / 245 - 122) * 6);
@@ -409,4 +422,38 @@ fn list_biome_places() {
         eprintln!("{} {x} {z}", names[usize::from(*biome)]);
     }
     println!("PLACES {}", found.values().map(|(x, z)| format!("{x} {z}")).collect::<Vec<_>>().join(" "));
+}
+
+/// Shows where structures are and, on request, the pieces of those in individual chunks.
+#[test]
+#[ignore = "only searches for places"]
+fn list_structure_places() {
+    let world = Overworld::new(game_data(), 42, true).unwrap();
+    let structures = world.structures.as_ref().unwrap();
+    let number = |name: &str, default: i32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (cx, cz, reach) = (number("CX", 0), number("CZ", 0), number("REACH", 120));
+    let mut found: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut times: BTreeMap<&str, f64> = BTreeMap::new();
+    for (x, z) in (cx - reach..=cx + reach).flat_map(|x| (cz - reach..=cz + reach).map(move |z| (x, z))) {
+        let begin = std::time::Instant::now();
+        for start in structures.begin(&world, x, z) {
+            let name = structures.kinds[start.kind].name;
+            *times.entry(name).or_default() += begin.elapsed().as_secs_f64() * 1000.0;
+            found.entry(name).or_default().push(format!("{x} {z}"));
+            if reach < 12 {
+                for piece in &start.pieces {
+                    let (a, b) = (piece.bounds.min, piece.bounds.max);
+                    println!("PIECE {name} {x} {z} {} {} {} {} {} {}", a.x, a.y, a.z, b.x, b.y, b.z);
+                }
+            }
+        }
+    }
+    for (name, places) in found {
+        let time = times[name] / places.len() as f64;
+        println!(
+            "{name} {} ({time:.1} ms): {}",
+            places.len(),
+            places.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
 }

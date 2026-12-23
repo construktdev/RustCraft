@@ -1,7 +1,7 @@
-//! Oberflaeche: welcher Block an die Stelle des nackten Steins tritt.
+//! Surface: which block takes the place of the bare stone.
 //!
-//! Die Regeln stehen als Daten im Spiel. Sie laufen fuer jeden festen Block von oben nach
-//! unten durch, mit Wissen ueber Biom, Abstand zur Luft darueber und Wasserstand.
+//! The rules are data in the game. They run for every solid block from top to bottom, with
+//! knowledge of the biome, the distance to the air above and the water level.
 
 use std::sync::Arc;
 
@@ -30,7 +30,7 @@ enum Rule {
 #[derive(Debug)]
 enum Test {
     Biome(BiomeSet),
-    /// Nicht in Hoehlen weit unter der Oberflaeche
+    /// Not in caves far below the surface
     Exposed,
     Hole,
     Steep,
@@ -66,7 +66,7 @@ enum Test {
     },
 }
 
-/// Erzader, die sich durch das Gestein zieht
+/// Ore vein that runs through the rock
 #[derive(Debug)]
 struct Vein {
     density: Function,
@@ -78,7 +78,7 @@ struct Vein {
     filler: u16,
 }
 
-/// Zwischenspeicher fuer Rauschen, das je Spalte gleich bleibt
+/// Cache for noise that stays the same per column
 const SLOTS: usize = 24;
 
 pub struct Surface {
@@ -105,14 +105,14 @@ struct Builder<'a, 'b> {
 }
 
 impl<'a> Builder<'a, '_> {
-    /// Loest den Namen einer anderswo abgelegten Regel auf.
+    /// Resolves the name of a rule stored elsewhere.
     fn named<'v>(&self, section: &str, json: &'v Value) -> Result<&'v Value>
     where
         'a: 'v,
     {
         let Some(name) = json.as_str() else { return Ok(json) };
         let entries: &'a _ = &self.data.worldgen.entries[section];
-        entries.get(rc_data::short(name)).ok_or_else(|| format!("Unbekannt: {section} {name}"))
+        entries.get(rc_data::short(name)).ok_or_else(|| format!("Unknown: {section} {name}"))
     }
 
     fn rule(&mut self, json: &Value) -> Result<Rule> {
@@ -139,7 +139,7 @@ impl<'a> Builder<'a, '_> {
                 });
                 Rule::Vein(self.veins.len() - 1)
             }
-            other => return Err(format!("Unbekannte Oberflaechenregel {other}")),
+            other => return Err(format!("Unknown surface rule {other}")),
         })
     }
 
@@ -160,9 +160,9 @@ impl<'a> Builder<'a, '_> {
                     self.noises.len() - 1
                 });
                 if slot >= SLOTS {
-                    return Err("Zu viele Rauschen in den Oberflaechenregeln".to_owned());
+                    return Err("Too many noises in the surface rules".to_owned());
                 }
-                let limit = |key: &str| field(json, key)?.as_f64().ok_or_else(|| format!("{key} ist keine Zahl"));
+                let limit = |key: &str| field(json, key)?.as_f64().ok_or_else(|| format!("{key} is not a number"));
                 let noise = self.compiler.noise(field(json, "noise")?)?;
                 Test::Noise { slot, noise, deep, min: limit("min_threshold")?, max: limit("max_threshold")? }
             }
@@ -187,12 +187,12 @@ impl<'a> Builder<'a, '_> {
                 range: int(json, "secondary_depth_range")?,
                 ceiling: text(json, "surface_type")? == "ceiling",
             },
-            other => return Err(format!("Unbekannte Oberflaechenbedingung {other}")),
+            other => return Err(format!("Unknown surface condition {other}")),
         })
     }
 }
 
-/// Alles, was die Regeln ueber die aktuelle Stelle wissen.
+/// Everything the rules know about the current position.
 struct Site<'a> {
     surface: &'a Surface,
     router: &'a Router,
@@ -200,7 +200,7 @@ struct Site<'a> {
     biomes: &'a mut dyn FnMut(i32, i32, i32) -> u8,
     present: BiomeSet,
     volume: Volume,
-    /// Dichte und Ergiebigkeit der Adern fuer das ganze Gebiet
+    /// Density and richness of the veins for the whole area
     veins: Vec<[Vec<f32>; 2]>,
     tops: Option<Vec<f32>>,
 
@@ -463,7 +463,7 @@ impl Surface {
         veins.into_iter().flatten().chain(tops).for_each(|buffer| context.give(buffer));
     }
 
-    /// Belag fuer einen Block, der erst durch eine Hoehle an die Luft gekommen ist.
+    /// Covering for a block that was only exposed to the air by a cave.
     pub fn top(
         &self,
         tables: &Tables,
@@ -482,7 +482,7 @@ impl Surface {
         site.apply(context, &self.rule)
     }
 
-    /// Steinsaeulen der zerkluefteten Tafelberge
+    /// Stone columns of the eroded badlands
     fn raise_pillar(&self, tables: &Tables, proto: &mut Proto, x: i32, z: i32, height: i32) {
         let (fx, fz) = (f64::from(x), f64::from(z));
         let [surface, pillar, roof] = &self.pillars;
@@ -512,7 +512,7 @@ impl Surface {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "alles beschreibt dieselbe Spalte")]
+    #[expect(clippy::too_many_arguments, reason = "everything describes the same column")]
     fn raise_iceberg(&self, tables: &Tables, proto: &mut Proto, biome: u8, x: i32, z: i32, height: i32, lowest: i32) {
         let (fx, fz) = (f64::from(x), f64::from(z));
         let [surface, pillar, roof] = &self.icebergs;
@@ -564,11 +564,11 @@ fn slope(proto: &Proto, x: i32, z: i32) -> [i32; 2] {
     [height((x + 1).min(15), z) - height((x - 1).max(0), z), height(x, (z + 1).min(15)) - height(x, (z - 1).max(0))]
 }
 
-/// Farbschichten der Tafelberge
+/// Color layers of the badlands
 fn bands(data: &GameData, random: &mut Random) -> Result<[u16; 192]> {
     let color = |name: &str| {
         let name = if name.is_empty() { "terracotta".to_owned() } else { format!("{name}_terracotta") };
-        data.parse_state(&name).ok_or_else(|| format!("Block {name} fehlt"))
+        data.parse_state(&name).ok_or_else(|| format!("Block {name} is missing"))
     };
     let mut bands = [color("")?; 192];
     let mut i = 0;

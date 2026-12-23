@@ -1,14 +1,13 @@
-//! Der Ausschnitt, in dem ein Chunk bewachsen wird: er selbst und seine acht Nachbarn.
+//! The window in which a chunk is decorated: itself and its eight neighbors.
 
 use rc_protocol::{BlockPos, Compound, Nbt};
 
 use super::climate::Zoom;
 use super::proto::{FINAL, Guest, Proto, index};
 use super::random::Random;
-use super::turn::Pose;
 use super::{MAX_Y, MIN_Y, Tables};
 
-/// Hoehen, in denen ein Hohlraum oben und unten endet.
+/// Heights at which a cavity ends at the top and bottom.
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
     pub floor: Option<i32>,
@@ -18,15 +17,15 @@ pub struct Span {
 pub struct Region<'a> {
     pub tables: &'a Tables,
     pub seed: i64,
-    /// Der mittlere Chunk
+    /// The middle chunk
     pub x: i32,
     pub z: i32,
-    /// Zeilenweise nach z, darin nach x
+    /// Row by row in z, within that in x
     chunks: [&'a mut Proto; 9],
     zoom: Zoom,
-    /// Eigene Zufallsquelle neben der des gerade gesetzten Merkmals
+    /// A random source of its own besides that of the feature currently being placed
     pub random: Random,
-    /// Mitschrift fuer den Vergleich mit dem Spiel: Ort, vorher, nachher
+    /// Recording for the comparison with the game: position, before, after
     #[cfg(test)]
     pub writes: Vec<(BlockPos, u16, u16)>,
 }
@@ -53,7 +52,7 @@ impl<'a> Region<'a> {
         if dx >= 0 && dx < 3 && dz >= 0 && dz < 3 { Some((dx + dz * 3) as usize) } else { None }
     }
 
-    /// Ausserhalb des Ausschnitts ist alles Luft.
+    /// Outside the window everything is air.
     #[inline]
     pub fn get(&self, p: BlockPos) -> u16 {
         if p.y < MIN_Y || p.y >= MAX_Y {
@@ -62,10 +61,10 @@ impl<'a> Region<'a> {
         self.slot(p.x, p.z).map_or(self.tables.blocks.air, |i| self.chunks[i].get(p.x, p.y, p.z))
     }
 
-    /// Setzt einen Block. Ausserhalb des Ausschnitts geschieht nichts.
+    /// Sets a block. Outside the window nothing happens.
     pub fn set(&mut self, p: BlockPos, state: u16) -> bool {
         self.set_quietly(p, state) && {
-            // Manche Bloecke stimmen erst, wenn die Umgebung fertig ist.
+            // Some blocks are only right once the surroundings are finished.
             match self.tables.shapes.revisits(state) {
                 Some(0) => self.mark(p),
                 Some(up) => self.mark(p.offset(0, up, 0)),
@@ -75,7 +74,7 @@ impl<'a> Region<'a> {
         }
     }
 
-    /// Wie [`Self::set`], merkt sich aber nichts fuer die Nachbearbeitung.
+    /// Like [`Self::set`], but notes nothing for postprocessing.
     pub fn set_quietly(&mut self, p: BlockPos, state: u16) -> bool {
         let Some(slot) = self.slot(p.x, p.z) else { return false };
         #[cfg(test)]
@@ -91,7 +90,7 @@ impl<'a> Region<'a> {
         true
     }
 
-    /// Erste freie Hoehe einer Karte.
+    /// First free height of a map.
     #[inline]
     pub fn height(&self, map: usize, x: i32, z: i32) -> i32 {
         self.slot(x, z).map_or(MIN_Y, |i| self.chunks[i].height(map, x, z))
@@ -105,13 +104,13 @@ impl<'a> Region<'a> {
         })
     }
 
-    /// Liegt der Ort in dem Ausschnitt, der veraendert werden darf?
+    /// Does the position lie in the window that may be changed?
     #[inline]
     pub const fn reaches(&self, p: BlockPos) -> bool {
         self.slot(p.x, p.z).is_some()
     }
 
-    /// Sucht von `p` aus nach oben und unten das Ende eines Hohlraums.
+    /// Searches from `p` upwards and downwards for the end of a cavity.
     pub fn scan(
         &self,
         p: BlockPos,
@@ -140,14 +139,14 @@ impl<'a> Region<'a> {
         Some((&mut *self.chunks[slot], index(p.x, p.y, p.z) as u32))
     }
 
-    /// Der Block wird noch einmal betrachtet, sobald der Chunk fertig ist.
+    /// The block is looked at again as soon as the chunk is finished.
     pub fn mark(&mut self, p: BlockPos) {
         if let Some((chunk, index)) = self.at(p) {
             chunk.marks.push(index);
         }
     }
 
-    /// Merkt bis zu zwei Bloecke ueber einem veraenderten vor.
+    /// Notes up to two blocks above a changed one.
     pub fn mark_above(&mut self, p: BlockPos) {
         for up in 1..=2 {
             let above = p.offset(0, up, 0);
@@ -158,28 +157,28 @@ impl<'a> Region<'a> {
         }
     }
 
-    /// Die Fluessigkeit hier geraet in Bewegung, sobald der Chunk fertig ist.
+    /// The fluid here starts moving as soon as the chunk is finished.
     pub fn flow(&mut self, p: BlockPos) {
         if let Some((chunk, index)) = self.at(p) {
             chunk.flows.push(index);
         }
     }
 
-    /// Der Block hier prueft seinen Halt, sobald der Chunk fertig ist.
+    /// The block here checks its support as soon as the chunk is finished.
     pub fn wake(&mut self, p: BlockPos) {
         if let Some((chunk, index)) = self.at(p) {
             chunk.wakes.push(index);
         }
     }
 
-    /// Hinterlegt Inhalt, etwa den einer Truhe.
+    /// Stores content, such as that of a chest.
     pub fn furnish(&mut self, p: BlockPos, content: Compound) {
         if let Some((chunk, index)) = self.at(p) {
             chunk.entities.insert(index, content);
         }
     }
 
-    /// Uebernimmt den Inhalt eines Blocks aus einer Vorlage. Behaelter bekommen neue Beute.
+    /// Takes over the content of a block from a template. Containers receive new loot.
     pub fn furnish_block(&mut self, p: BlockPos, state: u16, content: &Compound, random: &mut Random) {
         const CONTAINERS: [&str; 9] = [
             "chest",
@@ -193,7 +192,7 @@ impl<'a> Region<'a> {
             "decorated_pot",
         ];
         let data = self.tables.data;
-        let kind = i32::from(data.block(state).block_entity);
+        let kind = data.block(state).block_entity;
         let Some(name) = data.registry_name("minecraft:block_entity_type", kind) else { return };
         let mut content = content.clone();
         content.put("id", name);
@@ -203,15 +202,15 @@ impl<'a> Region<'a> {
         self.furnish(p, content);
     }
 
-    /// Bringt ein Wesen aus einer Vorlage in die Welt.
-    pub fn invite(&mut self, content: Compound, pos: [f64; 3], pose: &Pose) {
+    /// Brings a creature from a template into the world.
+    pub fn invite(&mut self, content: Compound, pos: [f64; 3]) {
         let cell = BlockPos::new(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
         if let Some(slot) = self.slot(cell.x, cell.z) {
-            self.chunks[slot].guests.push(Guest { content, pos, flip: pose.flip, turn: pose.turn });
+            self.chunks[slot].guests.push(Guest { content, pos });
         }
     }
 
-    // --- Haeufige Fragen an einen Ort
+    // --- Frequent questions about a position
 
     #[inline]
     pub fn is_air(&self, p: BlockPos) -> bool {
@@ -223,13 +222,13 @@ impl<'a> Region<'a> {
         self.tables.data.has(self.get(p), flag)
     }
 
-    /// Ist das Wasser, gleich ob Quelle oder fliessend?
+    /// Is this water, no matter whether source or flowing?
     #[inline]
     pub fn is_water(&self, p: BlockPos) -> bool {
         self.tables.data.fluid[usize::from(self.get(p))] == 1
     }
 
-    /// Steht hier eine Wasserquelle, auch in einem gefluteten Block?
+    /// Is there a water source here, also in a waterlogged block?
     #[inline]
     pub fn is_water_source(&self, p: BlockPos) -> bool {
         self.tables.is_water_source(self.get(p))
@@ -246,7 +245,7 @@ impl<'a> Region<'a> {
         self.tables.data.is_sturdy(self.get(p), face)
     }
 
-    /// Gefriert stehendes Wasser an diesem Ort?
+    /// Does still water freeze at this position?
     pub fn freezes(&self, biome: u8, p: BlockPos) -> bool {
         let state = self.get(p);
         self.tables.is(state, self.tables.blocks.water)
@@ -254,7 +253,7 @@ impl<'a> Region<'a> {
             && self.tables.temperatures.is_cold(biome, p.x, p.y, p.z)
     }
 
-    /// Bleibt an diesem Ort Schnee liegen?
+    /// Does snow stay at this position?
     pub fn snows(&self, biome: u8, p: BlockPos) -> bool {
         let (state, snow) = (self.get(p), self.tables.blocks.snow);
         (MIN_Y..MAX_Y).contains(&p.y)

@@ -1,4 +1,4 @@
-//! Was an und unter Baeumen waechst: Ranken, Kakao, Bienennester, Pilze und Laub.
+//! What grows on and under trees: vines, cocoa, bee nests, mushrooms and leaves.
 
 use std::sync::Arc;
 
@@ -19,14 +19,14 @@ use super::values::{float, int, int_or, kind, list};
 type Result<T> = std::result::Result<T, String>;
 
 pub enum Decorator {
-    /// Boden rings um den Stamm, etwa Podsol unter Riesenfichten
+    /// Ground around the trunk, such as podzol under spruces
     Ground(Provider),
     Leaves {
         chance: f32,
-        /// Abstand, in dem kein zweites Stueck waechst
+        /// Distance within which no second piece grows
         apart: [i32; 2],
         states: Provider,
-        /// So viele freie Bloecke braucht es darunter.
+        /// This many free blocks are needed below it.
         room: i32,
         faces: Vec<usize>,
     },
@@ -40,9 +40,9 @@ pub enum Decorator {
     CreakingHeart(f32, BlockSet),
     LeafVines(f32),
     TrunkVines,
-    /// Haengemoos an Blaettern und Stamm, Moosflaeche am Boden
+    /// Hanging moss on leaves and trunk, moss patch on the ground
     PaleMoss([f32; 3], Arc<dyn Feature>),
-    /// Laub und Blumen am Boden
+    /// Leaves and flowers on the ground
     Litter {
         tries: i32,
         radius: i32,
@@ -52,7 +52,7 @@ pub enum Decorator {
     ShelfMushrooms(f32),
 }
 
-/// Der fertige Baum, wie ihn die Verzierungen sehen, jeweils von unten nach oben.
+/// The finished tree as the decorations see it, always from bottom to top.
 pub struct Scene<'a, 'r> {
     region: &'a mut Region<'r>,
     random: &'a mut Random,
@@ -88,7 +88,7 @@ impl<'a, 'r> Scene<'a, 'r> {
         list
     }
 
-    /// Unterste Bloecke von Stamm oder Wurzeln, die niedrigsten zuerst.
+    /// Bottom blocks of the trunk or roots, the lowest first.
     fn feet(&self) -> Vec<BlockPos> {
         match (self.logs.first(), self.roots.first()) {
             (_, None) => self.logs.clone(),
@@ -105,7 +105,7 @@ impl<'a, 'r> Scene<'a, 'r> {
         self.region.tables.is(self.region.get(p), sample)
     }
 
-    /// Haengt Moos an, das zufaellig weit herabreicht.
+    /// Attaches moss that hangs down a random distance.
     fn hang_moss(&mut self, mut p: BlockPos) {
         let (data, moss) = (self.region.tables.data, self.region.tables.blocks.pale_hanging_moss);
         while self.region.is_air(p.step(DOWN)) && self.random.f32() >= 0.5 {
@@ -203,7 +203,7 @@ impl<'a, 'r> Scene<'a, 'r> {
 }
 
 fn faces(json: &Value) -> Result<Vec<usize>> {
-    let face = |name: &Value| name.as_str().and_then(face_of).ok_or_else(|| format!("Unbekannte Richtung {name}"));
+    let face = |name: &Value| name.as_str().and_then(face_of).ok_or_else(|| format!("Unknown direction {name}"));
     list(json, "directions")?.iter().map(face).collect()
 }
 
@@ -247,7 +247,7 @@ impl Decorator {
                 states: library.provider(json, "block_state_provider")?,
             },
             "shelf_mushroom" => Self::ShelfMushrooms(float(json, "probability")?),
-            other => return Err(format!("Unbekannter Baumschmuck {other}")),
+            other => return Err(format!("Unknown tree decoration {other}")),
         })
     }
 

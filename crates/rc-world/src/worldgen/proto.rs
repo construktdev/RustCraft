@@ -1,4 +1,4 @@
-//! Ein Chunk im Bau.
+//! A chunk under construction.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -8,10 +8,9 @@ use rc_protocol::nbt::Compound;
 use rustc_hash::FxHashMap;
 
 use super::climate::Biomes;
-use super::turn::{Flip, Turn};
 use super::{HEIGHT, MAX_Y, MIN_Y};
 
-/// Hoehenkarten: die beiden ersten halten den Stand vor dem Bewuchs fest.
+/// Height maps: the first two hold the state before decoration.
 pub const RAW_SURFACE: usize = 0;
 pub const RAW_FLOOR: usize = 1;
 pub const SURFACE: usize = 2;
@@ -21,7 +20,7 @@ pub const NO_LEAVES: usize = 5;
 pub const RAW: Range<usize> = 0..2;
 pub const FINAL: Range<usize> = 2..6;
 
-/// Welche Hoehenkarten ein Blockzustand abschliesst, ein Bit je Karte.
+/// Which height maps a block state closes off, one bit per map.
 pub struct Opaque(Vec<u8>);
 
 impl Opaque {
@@ -47,35 +46,32 @@ impl Opaque {
     }
 }
 
-/// Spalten liegen am Stueck, das passt zum Gelaende wie zu den Hoehenkarten.
+/// Columns are contiguous, which suits both the terrain and the height maps.
 pub struct Proto {
     pub x: i32,
     pub z: i32,
     pub blocks: Box<[u16]>,
     pub biomes: Arc<Biomes>,
-    /// Je Karte und Spalte die erste freie Hoehe
+    /// The first free height per map and column
     pub heights: [[i16; 256]; 6],
-    /// Orte, die noch einmal betrachtet werden, sobald die Umgebung fertig ist
+    /// Positions that are looked at again as soon as the surroundings are finished
     pub marks: Vec<u32>,
-    /// Fluessigkeiten, die dann in Bewegung geraten
+    /// Fluids that start moving then
     pub flows: Vec<u32>,
-    /// Bloecke, die dann ihren Halt pruefen
+    /// Blocks that check their support then
     pub wakes: Vec<u32>,
-    /// Inhalt von Truhen, Mobkaefigen und dergleichen
+    /// Content of chests, spawners and the like
     pub entities: FxHashMap<u32, Compound>,
     pub guests: Vec<Guest>,
 }
 
-/// Ein Wesen, das mit einem Bauwerk in die Welt kommt.
+/// A creature that comes into the world with a structure.
 pub struct Guest {
     pub content: Compound,
     pub pos: [f64; 3],
-    /// So lag das Bauteil, sein Bewohner dreht sich mit.
-    pub flip: Flip,
-    pub turn: Turn,
 }
 
-/// Spalte innerhalb des Chunks aus beliebigen Blockkoordinaten.
+/// Column within the chunk from arbitrary block coordinates.
 #[inline]
 pub const fn column(x: i32, z: i32) -> usize {
     ((z & 15) << 4 | x & 15) as usize
@@ -112,7 +108,7 @@ impl Proto {
         &self.blocks[column(x, z) * HEIGHT as usize..][..HEIGHT as usize]
     }
 
-    /// Setzt einen Block und fuehrt die angegebenen Hoehenkarten nach.
+    /// Sets a block and updates the given height maps.
     #[inline]
     pub fn set(&mut self, opaque: &Opaque, maps: Range<usize>, x: i32, y: i32, z: i32, state: u16) {
         debug_assert!((MIN_Y..MAX_Y).contains(&y));
@@ -133,7 +129,7 @@ impl Proto {
         }
     }
 
-    /// Oberster abschliessender Block unterhalb von `below`, plus eins.
+    /// Topmost closing block below `below`, plus one.
     fn search(&self, opaque: &Opaque, map: usize, column: usize, below: i32) -> i16 {
         let blocks = &self.blocks[column * HEIGHT as usize..][..(below - MIN_Y) as usize];
         let found = blocks.iter().rposition(|state| opaque.closes(*state, map));

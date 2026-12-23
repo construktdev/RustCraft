@@ -1,4 +1,4 @@
-//! Tropfstein und Schwefelspitzen: einzeln, in Gruppen und als Saeulen.
+//! Dripstone and sulfur spikes: single, in clusters and as columns.
 
 use std::f32::consts::{PI, TAU};
 use std::ops::{Add, Div, Mul, Sub};
@@ -19,7 +19,7 @@ use super::values::{Floats, Ints, between, field, float, float_or, int, int_or, 
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Gestein, auf dem Spitzen wachsen, und die Spitzen selbst.
+/// Rock on which spikes grow, and the spikes themselves.
 struct Material {
     base: u16,
     point: u16,
@@ -49,7 +49,7 @@ impl Material {
         }
     }
 
-    /// Laesst eine Spitze von `p` aus in Richtung `tip` wachsen.
+    /// Lets a spike grow from `p` in the direction `tip`.
     fn grow(&self, region: &mut Region<'_>, p: BlockPos, tip: usize, length: i32, merged: bool) {
         if !self.is_base(region, p.step(opposite(tip))) {
             return;
@@ -137,7 +137,7 @@ pub struct Cluster {
     center_reach: i32,
 }
 
-/// Bildet `0..=end` auf den Bereich `to` ab, ohne ihn zu verlassen.
+/// Maps `0..=end` to the range `to` without leaving it.
 fn ramp<T>(value: T, end: T, to: [T; 2]) -> T
 where
     T: Copy + PartialOrd + From<u8> + Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Div<Output = T>,
@@ -181,7 +181,7 @@ impl Cluster {
         normal(random, mean as f32, self.deviation as f32).max(0.0).min(max as f32) as i32
     }
 
-    /// Kann an dieser Stelle des Bodens eine Pfuetze liegen?
+    /// Can there be a puddle at this place on the ground?
     fn holds_pool(&self, region: &Region<'_>, p: BlockPos) -> bool {
         let state = region.get(p);
         let taken = [region.tables.blocks.water, self.material.base, self.material.point];
@@ -257,7 +257,7 @@ impl Cluster {
         if let Some((ceiling, floor)) = ceiling.zip(floor)
             && ceiling - upper <= floor + lower
         {
-            // Beide wuerden sich ueberschneiden, also treffen sie sich dazwischen.
+            // Both would overlap, so they meet in between.
             let (lowest, highest) = ((ceiling - upper).max(floor + 1), (floor + lower).min(ceiling - 1));
             let bottom = random.between(lowest, highest + 1);
             (upper, lower) = (ceiling - bottom, bottom - 1 - floor);
@@ -292,7 +292,7 @@ impl Feature for Cluster {
     }
 }
 
-/// Maechtige Saeulen aus Tropfstein.
+/// Mighty columns of dripstone.
 pub struct Pillar {
     search: i32,
     radius: Ints,
@@ -307,7 +307,7 @@ pub struct Pillar {
 
 struct Cone {
     root: BlockPos,
-    /// Haengt von der Decke
+    /// Hangs from the ceiling
     hangs: bool,
     radius: i32,
     bluntness: f64,
@@ -315,7 +315,7 @@ struct Cone {
 }
 
 impl Cone {
-    /// Laenge im Abstand `distance` von der Mitte.
+    /// Length at the distance `distance` from the center.
     fn length(&self, distance: f32) -> i32 {
         let radius = f64::from(self.radius);
         let r = f64::from(distance).max(self.bluntness) / radius * 0.384;
@@ -323,7 +323,7 @@ impl Cone {
         ((self.scale * curve).max(0.0) / 0.384 * radius) as i32
     }
 
-    /// Rueckt die Wurzel ins Gestein, bis der Rand rundum eingebettet ist.
+    /// Moves the root into the rock until the rim is embedded all around.
     fn embed(&mut self, region: &Region<'_>, wind: &Wind) -> bool {
         while self.radius > 1 {
             let mut root = self.root;
@@ -376,7 +376,7 @@ impl Cone {
     }
 }
 
-/// Wind drueckt Saeulen zur Seite.
+/// Wind pushes columns to the side.
 struct Wind {
     origin: i32,
     speed: Option<[f64; 2]>,

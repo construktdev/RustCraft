@@ -1,8 +1,7 @@
-//! Fensterlogik: was ein Klick in einem Inventar bewirkt.
+//! Window logic: what a click in an inventory does.
 //!
-//! Der Server legt den Fensterinhalt auf ein [`Board`], laesst den Klick darauf wirken
-//! und schreibt Geaendertes zurueck. Das Regelwerk kommt dadurch ohne Zugriff auf Welt
-//! und Netzwerk aus.
+//! The server lays the window content on a [`Board`], lets the click act on it and writes back what
+//! changed. The rules therefore get by without access to the world or the network.
 
 use rc_data::GameData;
 use rc_protocol::BlockPos;
@@ -10,8 +9,8 @@ use rc_world::ItemStack;
 
 use crate::recipes::Recipes;
 
-/// Plaetze des Spielerinventars in der Zaehlung des Inventarfensters:
-/// 0 Ergebnis, 1-4 Handwerk, 5-8 Ruestung, 9-35 Rucksack, 36-44 Leiste, 45 Nebenhand
+/// Slots of the player inventory as counted by the inventory window: 0 result, 1-4 crafting, 5-8
+/// armor, 9-35 backpack, 36-44 hotbar, 45 off hand
 pub const SLOTS: usize = 46;
 pub const ARMOR: usize = 5;
 pub const MAIN: usize = 9;
@@ -21,20 +20,20 @@ const OUTSIDE: i16 = -999;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
-    /// Das eigene Inventar
+    /// The player's own inventory
     Own,
     Crafting,
-    /// Behaelter mit so vielen Reihen zu neun Plaetzen
+    /// Container with this many rows of nine slots
     Chest(u8),
     Furnace(u8),
-    /// Werfer und Spender
+    /// Dropper and dispenser
     Dispenser,
     Hopper,
     Shulker,
 }
 
 impl Kind {
-    /// Plaetze vor dem Spielerinventar.
+    /// Slots before the player inventory.
     pub fn size(self) -> usize {
         match self {
             Self::Own => 9,
@@ -63,21 +62,21 @@ impl Kind {
     }
 }
 
-/// Geoeffnetes Fenster eines Spielers.
+/// Open window of a player.
 pub struct Window {
     pub id: i32,
     pub kind: Kind,
-    /// Angeklickter Block und seine Art. Aendert sie sich, schliesst das Fenster.
+    /// Clicked block and its kind. If it changes, the window closes.
     pub source: (BlockPos, u16),
-    /// Bloecke mit dem Inhalt, bei Doppeltruhen zwei. Leer bei der Endertruhe.
+    /// Blocks with the content, two for double chests. Empty for the ender chest.
     pub blocks: Vec<BlockPos>,
-    /// Handwerksfeld samt Ergebnis, nur bei Werkbaenken
+    /// Crafting grid including the result, only for crafting tables
     pub grid: Vec<ItemStack>,
     pub shown: Vec<ItemStack>,
     pub values: [i32; 4],
 }
 
-/// Laufendes Verteilen durch Ziehen mit gedrueckter Taste.
+/// Distribution in progress by dragging with the button held down.
 #[derive(Default, Debug)]
 pub struct Drag {
     active: bool,
@@ -89,14 +88,14 @@ pub struct Board<'a> {
     pub data: &'a GameData,
     pub recipes: &'a Recipes,
     pub kind: Kind,
-    /// Inhalt des Fensters. Ausser beim eigenen Inventar folgt die Nebenhand als
-    /// zusaetzlicher, im Fenster unsichtbarer Platz.
+    /// Content of the window. Except for the player's own inventory, the off hand follows as an
+    /// additional slot that is invisible in the window.
     pub slots: Vec<ItemStack>,
     pub cursor: ItemStack,
     pub creative: bool,
-    /// Vom Spieler hinausgeworfene Stapel
+    /// Stacks thrown out by the player
     pub dropped: Vec<ItemStack>,
-    /// Aus einem Ofen entnommene Stueckzahl
+    /// Number of pieces taken from a furnace
     pub smelted: i32,
 }
 
@@ -113,7 +112,7 @@ impl Board<'_> {
         self.hotbar() + 9
     }
 
-    /// Erstes Feld und Breite des Handwerksfelds.
+    /// First cell and width of the crafting grid.
     fn grid(&self) -> Option<(usize, usize)> {
         match self.kind {
             Kind::Own => Some((1, 2)),
@@ -130,7 +129,7 @@ impl Board<'_> {
         self.is_result(slot) || slot == 2 && matches!(self.kind, Kind::Furnace(_))
     }
 
-    /// Ruestungsplatz (0 Kopf bis 3 Fuesse), den dieses Item belegt.
+    /// Armor slot (0 head to 3 feet) this item occupies.
     fn armor_slot(&self, item: &ItemStack) -> Option<usize> {
         let slot = self.data.item(item.id).equip.as_deref()?;
         ["head", "chest", "legs", "feet"].iter().position(|name| *name == slot)
@@ -155,7 +154,7 @@ impl Board<'_> {
         if single { 1 } else { item.max_stack() }
     }
 
-    /// Fluch der Bindung haelt Ruestung fest.
+    /// Curse of binding holds armor in place.
     fn locked(&self, slot: usize) -> bool {
         self.kind == Kind::Own
             && (ARMOR..ARMOR + 4).contains(&slot)
@@ -169,7 +168,7 @@ impl Board<'_> {
         }
     }
 
-    /// Verbraucht die Zutaten eines entnommenen Ergebnisses.
+    /// Uses up the ingredients of a result that was taken.
     fn craft(&mut self) {
         let Some((start, width)) = self.grid() else { return };
         for slot in start..start + width * width {
@@ -193,7 +192,7 @@ impl Board<'_> {
         }
     }
 
-    /// Nimmt bis zu `amount` Stueck heraus, bei Ergebnissen immer alles.
+    /// Takes out up to `amount` pieces, for results always everything.
     fn take(&mut self, slot: usize, amount: i32) -> ItemStack {
         if self.is_result(slot) {
             let item = self.slots[slot].clone();
@@ -209,7 +208,7 @@ impl Board<'_> {
         item
     }
 
-    /// Verteilt einen Stapel auf einen Bereich: erst auffuellen, dann freie Plaetze.
+    /// Distributes a stack over a range: first fill up, then free slots.
     fn shift(&mut self, item: &mut ItemStack, range: std::ops::Range<usize>, reverse: bool) {
         let order: Vec<usize> = if reverse { range.rev().collect() } else { range.collect() };
         for fill in [true, false] {
@@ -225,11 +224,11 @@ impl Board<'_> {
         }
     }
 
-    /// Verschiebt einen Stapel per Umschaltklick in den jeweils anderen Teil.
+    /// Moves a stack to the respective other part by shift-click.
     fn quick_move(&mut self, slot: usize) {
         let (main, hotbar, end) = (self.main(), self.hotbar(), self.offhand());
         if self.is_result(slot) {
-            // Das ganze Ergebnis muss unterkommen, sonst bleibt es liegen.
+            // The entire result has to fit, otherwise it stays.
             let kind = self.slots[slot].id;
             while !self.slots[slot].is_empty() && self.slots[slot].id == kind {
                 let mut item = self.slots[slot].clone();
@@ -274,7 +273,7 @@ impl Board<'_> {
                 _ => self.shift(&mut item, 0..main, false),
             }
             if item.count == count {
-                // Kein Platz drueben: zwischen Rucksack und Leiste tauschen.
+                // No room over there: swap between backpack and hotbar.
                 match slot {
                     s if s >= end => self.shift(&mut item, main..end, false),
                     s if s >= hotbar => self.shift(&mut item, main..hotbar, false),
@@ -369,7 +368,7 @@ impl Board<'_> {
         }
     }
 
-    /// Tauscht mit einem Platz der Leiste (Tasten 1-9) oder der Nebenhand (F).
+    /// Swaps with a slot of the hotbar (keys 1-9) or the off hand (F).
     fn swap(&mut self, slot: usize, button: i8) {
         let other = match button {
             0..=8 => self.hotbar() + button as usize,
@@ -391,7 +390,7 @@ impl Board<'_> {
         } else if self.accepts(slot, &held) && held.count <= self.limit(slot, &held) {
             self.slots.swap(slot, other);
         } else if self.is_output(slot) && self.shiftable(slot) {
-            // Belegter Platz und Ergebnisfeld: den alten Inhalt woanders unterbringen.
+            // Occupied slot and result cell: put the old content elsewhere.
             self.slots[other] = self.take(slot, i32::MAX);
             let mut held = held;
             self.give(&mut held);
@@ -402,7 +401,7 @@ impl Board<'_> {
         !self.slots[slot].is_empty() && self.slots[self.main()..self.offhand()].iter().any(ItemStack::is_empty)
     }
 
-    /// Doppelklick: gleiche Stapel zum Mauszeiger holen, angebrochene zuerst.
+    /// Double-click: gather identical stacks on the cursor, partial ones first.
     fn gather(&mut self, slot: usize, button: i8) {
         if self.cursor.is_empty() || !self.slots[slot].is_empty() {
             return;
@@ -444,7 +443,7 @@ impl Board<'_> {
                 *drag = Drag::default();
                 match slots[..] {
                     [] => {}
-                    // Ein einzelnes Feld ist ein gewoehnlicher Klick.
+                    // A single cell is an ordinary click.
                     [slot] if kind < 2 => self.pick(slot, kind),
                     _ if self.cursor.is_empty() => {}
                     _ => {

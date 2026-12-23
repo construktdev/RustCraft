@@ -1,4 +1,4 @@
-//! Vorlagen: gespeicherte Bauteile, die gedreht, verwittert und geflutet in die Welt kommen.
+//! Templates: stored pieces that come into the world rotated, weathered and flooded.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -12,11 +12,12 @@ use serde_json::Value;
 use super::block_state;
 use super::cells::Bounds;
 use super::feature::{Feature, Library};
+use super::jigsaw::Joint;
 use super::placement::height_map;
 use super::predicate::block_set;
 use super::random::{Random, position_seed};
 use super::region::Region;
-use super::shape::{AXES, EAST, FACES, Filled, HORIZONTAL, NORTH, SOUTH, UP, WEST};
+use super::shape::{AXES, DOWN, EAST, FACES, Filled, HORIZONTAL, NORTH, SOUTH, UP, WEST, face_of};
 use super::tables::Tables;
 pub use super::turn::{Pose, Turn};
 use super::values::{Ints, Weighted, field, float, int, list, text};
@@ -25,13 +26,13 @@ type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone)]
 pub struct Block {
-    /// In der Vorlage relativ zu ihrer Ecke, beim Setzen der Ort in der Welt
+    /// In the template relative to its corner, when placing the position in the world
     pub p: BlockPos,
     pub state: u16,
     pub nbt: Option<Arc<Compound>>,
 }
 
-/// Wesen oder Gegenstand, der mit der Vorlage kommt.
+/// Creature or item that comes with the template.
 struct Guest {
     pos: [f64; 3],
     cell: BlockPos,
@@ -40,9 +41,30 @@ struct Guest {
 
 pub struct Template {
     pub size: [i32; 3],
-    /// Fassungen desselben Bauteils, etwa Schiffe aus verschiedenem Holz
+    /// Versions of the same piece, such as ships made of different wood
     versions: Vec<Vec<Block>>,
+    /// The connectors per version
+    joints: Vec<Vec<Joint>>,
     guests: Vec<Guest>,
+}
+
+fn read_joint(data: &GameData, block: &Block) -> Option<Joint> {
+    let (front, top) = data.prop(block.state, "orientation")?.split_once('_')?;
+    let (front, top) = (face_of(front)?, face_of(top)?);
+    let nbt = block.nbt.as_ref()?;
+    let name = |key: &str| Arc::from(rc_data::short(nbt.string(key).unwrap_or("empty")));
+    let rollable = nbt.string("joint").map_or(front == UP || front == DOWN, |joint| joint == "rollable");
+    Some(Joint {
+        p: block.p,
+        front,
+        top,
+        rollable,
+        name: Some(name("name")),
+        pool: name("pool"),
+        target: name("target"),
+        placement: nbt.int("placement_priority").unwrap_or(0) as i32,
+        selection: nbt.int("selection_priority").unwrap_or(0) as i32,
+    })
 }
 
 fn triple(nbt: Option<&[Nbt]>) -> [i32; 3] {
@@ -62,12 +84,12 @@ fn read_state(data: &GameData, nbt: &Compound) -> u16 {
 
 impl Template {
     pub fn load(data: &GameData, name: &str) -> Result<Self> {
-        let packed = data.worldgen.templates.get(name).ok_or_else(|| format!("Es fehlt die Vorlage {name}"))?;
+        let packed = data.worldgen.templates.get(name).ok_or_else(|| format!("The template {name} is missing"))?;
         let packed = base64::engine::general_purpose::STANDARD.decode(&**packed).map_err(|e| format!("{name}: {e}"))?;
         let mut raw = Vec::new();
         GzDecoder::new(&packed[..]).read_to_end(&mut raw).map_err(|e| format!("{name}: {e}"))?;
         let nbt = Nbt::read_named(&mut Reader::new(&raw)).map_err(|e| format!("{name}: {e}"))?;
-        let root = nbt.as_compound().ok_or_else(|| format!("{name}: kein gueltiger Inhalt"))?;
+        let root = nbt.as_compound().ok_or_else(|| format!("{name}: no valid content"))?;
 
         let palette = |list: &[Nbt]| -> Vec<u16> {
             list.iter().filter_map(Nbt::as_compound).map(|entry| read_state(data, entry)).collect()
@@ -105,10 +127,66 @@ impl Template {
                     nbt: guest.compound("nbt")?.clone(),
                 })
             });
-        Ok(Self { size: triple(root.list("size")), versions: versions.collect(), guests: guests.collect() })
+        let versions: Vec<Vec<Block>> = versions.collect();
+        let jigsaw = data.block_id("jigsaw");
+        let joints = versions.iter().map(|blocks| {
+            let own = blocks.iter().filter(|b| Some(data.block_of[usize::from(b.state)]) == jigsaw);
+            own.filter_map(|block| read_joint(data, block)).collect()
+        });
+        Ok(Self { size: triple(root.list("size")), joints: joints.collect(), versions, guests: guests.collect() })
     }
 
-    /// Belegter Raum, wenn die Vorlage bei `p` steht.
+    pub const fn empty() -> Self {
+        Self { size: [0; 3], versions: Vec::new(), joints: Vec::new(), guests: Vec::new() }
+    }
+
+    /// Connectors of the template when it stands rotated at `p`.
+    pub fn joints(&self, p: BlockPos, turn: Turn) -> Vec<Joint> {
+        let Some(version) = self.joints.get(own_random(p).below(self.joints.len().max(1) as i32) as usize) else {
+            return Vec::new();
+        };
+        let pose = Pose::from(turn);
+        let joint = |joint: &Joint| {
+            let by = pose.apply(joint.p);
+            Joint {
+                p: p.offset(by.x, by.y, by.z),
+                front: turn.face(joint.front),
+                top: turn.face(joint.top),
+                ..joint.clone()
+            }
+        };
+        version.iter().map(joint).collect()
+    }
+
+    /// Named markers and where they lie in the world.
+    pub fn markers(&self, p: BlockPos, pose: &Pose) -> Vec<(String, BlockPos)> {
+        if self.versions.is_empty() {
+            return Vec::new();
+        }
+        let marker = |block: &Block| {
+            let nbt = block.nbt.as_ref().filter(|nbt| nbt.string("mode") == Some("DATA"))?;
+            let by = pose.apply(block.p);
+            Some((nbt.string("metadata")?.to_owned(), p.offset(by.x, by.y, by.z)))
+        };
+        self.version(&mut own_random(p)).iter().filter_map(marker).collect()
+    }
+
+    /// What takes the place of the connectors when the template stands at `p`.
+    pub fn plugs(&self, data: &GameData, p: BlockPos, pose: &Pose) -> Vec<(BlockPos, u16)> {
+        if self.versions.is_empty() || self.joints.iter().all(Vec::is_empty) {
+            return Vec::new();
+        }
+        let jigsaw = data.block_id("jigsaw");
+        let plug = |block: &Block| {
+            let nbt = block.nbt.as_ref().filter(|_| Some(data.block_of[usize::from(block.state)]) == jigsaw)?;
+            let by = pose.apply(block.p);
+            let state = data.parse_state(nbt.string("final_state").unwrap_or("air")).unwrap_or(0);
+            Some((p.offset(by.x, by.y, by.z), state))
+        };
+        self.version(&mut own_random(p)).iter().filter_map(plug).collect()
+    }
+
+    /// Occupied space when the template stands at `p`.
     pub fn bounds(&self, p: BlockPos, pose: &Pose) -> Bounds {
         let [x, y, z] = self.size;
         let a = pose.apply(BlockPos::new(0, 0, 0));
@@ -119,12 +197,12 @@ impl Template {
         }
     }
 
-    /// Die Fassung, die an diesem Ort gewaehlt wird.
+    /// The version chosen at this position.
     pub fn version(&self, random: &mut Random) -> &[Block] {
         &self.versions[random.below(self.versions.len() as i32) as usize]
     }
 
-    /// Setzt die Vorlage bei `p`. Bereiche in den Regeln messen ihren Abstand von `reference`.
+    /// Places the template at `p`. Ranges in the rules measure their distance from `reference`.
     pub fn place(
         &self,
         region: &mut Region<'_>,
@@ -174,7 +252,7 @@ impl Template {
                 }
             }
         }
-        // Wasser fliesst aus der Umgebung in alles nach, was es fassen kann.
+        // Water flows from the surroundings into everything that can hold it.
         loop {
             let before = thirsty.len();
             thirsty.retain(|p| {
@@ -213,7 +291,7 @@ impl Template {
                 if settings.reaches(p.offset(cell.x, cell.y, cell.z)) {
                     let [x, y, z] = settings.pose.apply_point(guest.pos);
                     let pos = [x + f64::from(p.x), y + f64::from(p.y), z + f64::from(p.z)];
-                    region.invite(guest.nbt.clone(), pos, &settings.pose);
+                    region.invite(guest.nbt.clone(), pos);
                 }
             }
         }
@@ -221,7 +299,7 @@ impl Template {
     }
 }
 
-/// Laesst Wasser in einen Block, der es fassen kann. Feuer und Kerzen gehen dabei aus.
+/// Lets water into a block that can hold it. Fire and candles go out in the process.
 fn flood(region: &mut Region<'_>, p: BlockPos, state: u16) {
     let data = region.tables.data;
     if data.prop(state, "waterlogged") == Some("false") && data.prop(state, "type") != Some("double") {
@@ -234,20 +312,20 @@ const fn own_random(p: BlockPos) -> Random {
     Random::linear(position_seed(p.x, p.y, p.z))
 }
 
-/// Wie eine Vorlage in die Welt kommt.
+/// How a template comes into the world.
 pub struct Settings<'a> {
     pub pose: Pose,
-    /// Nur dieser Bereich darf veraendert werden.
+    /// Only this area may be changed.
     pub clip: Option<Bounds>,
     pub processors: Vec<&'a Processor>,
-    /// Wasser am Ort fuellt Bloecke, die es fassen koennen.
+    /// Water at the position fills blocks that can hold it.
     pub floods: bool,
-    /// Bloecke bleiben genau so, wie sie in der Vorlage stehen.
+    /// Blocks stay exactly as they are in the template.
     pub keeps_shape: bool,
     pub guests: bool,
-    /// Verwitterung zieht aus der uebergebenen Zufallsquelle statt aus einer je Ort.
+    /// Weathering draws from the given random source instead of from one per position.
     pub shares_random: bool,
-    /// Setzt Bloecke, ohne sie fuer die Nachbearbeitung vorzumerken.
+    /// Places blocks without noting them for postprocessing.
     pub quiet: bool,
 }
 
@@ -283,7 +361,7 @@ struct Site<'a, 's> {
 }
 
 impl Site<'_, '_> {
-    /// Rechnet die Bloecke in Weltorte um und laesst sie durch alle Regeln laufen.
+    /// Converts the blocks to world positions and runs them through all rules.
     fn process(&self, region: &Region<'_>, random: &mut Random, blocks: &[Block]) -> Vec<Block> {
         let whole = self.settings.processors.iter().any(|p| matches!(p, Processor::Capped(..)));
         let mut out = Vec::with_capacity(blocks.len());
@@ -312,7 +390,7 @@ impl Site<'_, '_> {
         out
     }
 
-    /// Wendet eine Regel nur auf wenige, zufaellig gewaehlte Bloecke an.
+    /// Applies a rule to only a few, randomly chosen blocks.
     fn cap(
         &self,
         inner: &Processor,
@@ -388,7 +466,7 @@ impl Site<'_, '_> {
                 });
                 kept(state, block)
             }
-            // Wirkt erst, wenn alle Bloecke feststehen.
+            // Only takes effect once all blocks are settled.
             Processor::Capped(..) => Some(block),
             Processor::Gravity(map, offset) => {
                 let y = region.height(*map, p.x, p.z) + offset + height;
@@ -411,22 +489,22 @@ impl Site<'_, '_> {
     }
 }
 
-/// Aenderung an den Bloecken einer Vorlage.
+/// Change to the blocks of a template.
 pub enum Processor {
     Rules(Vec<Rule>),
-    /// Laesst Bloecke wegfallen, alle oder nur bestimmte.
+    /// Drops blocks, all or only certain ones.
     Rot(Option<BlockSet>, f32),
-    /// Verwittertes Mauerwerk mit einem Anteil Moos
+    /// Weathered masonry with a share of moss
     Age(Box<Ruins>, f32),
     Ignore(BlockSet),
     Blackstone(Vec<(u16, u16)>),
     Capped(Box<Processor>, Ints),
-    /// Folgt der Oberflaeche.
+    /// Follows the surface.
     Gravity(usize, i32),
-    /// Ersetzt Verbundbloecke durch das, was an ihrer Stelle stehen soll.
+    /// Replaces jigsaw blocks with what should be in their place.
     Jigsaw,
     Lava,
-    /// Schon Vorhandenes, das nicht ersetzt wird
+    /// Existing blocks that are not replaced
     Protected(BlockSet),
 }
 
@@ -467,7 +545,7 @@ impl Processor {
             "jigsaw_replacement" => Self::Jigsaw,
             "lava_submerged_block" => Self::Lava,
             "protected_blocks" => Self::Protected(block_set(data, field(json, "value")?)?),
-            other => return Err(format!("Unbekannte Bearbeitung {other}")),
+            other => return Err(format!("Unknown processor {other}")),
         })
     }
 
@@ -481,7 +559,7 @@ impl Processor {
         Ok(Self::Age(Box::new(Ruins::new(data)?), mossiness))
     }
 
-    /// Ersetzt Mauerwerk durch sein Gegenstueck aus Schwarzstein.
+    /// Replaces masonry with its blackstone counterpart.
     pub fn blackstone(data: &GameData) -> Result<Self> {
         const PAIRS: [(&str, &str); 23] = [
             ("cobblestone", "blackstone"),
@@ -509,14 +587,14 @@ impl Processor {
             ("iron_bars", "iron_chain"),
         ];
         let pairs = PAIRS.iter().map(|(from, to)| {
-            let from = data.block_id(from).ok_or_else(|| format!("Unbekannter Block {from}"))?;
-            Ok((from, data.parse_state(to).ok_or_else(|| format!("Unbekannter Block {to}"))?))
+            let from = data.block_id(from).ok_or_else(|| format!("Unknown block {from}"))?;
+            Ok((from, data.parse_state(to).ok_or_else(|| format!("Unknown block {to}"))?))
         });
         pairs.collect::<Result<_>>().map(Self::Blackstone)
     }
 }
 
-/// Bloecke, zu denen Mauerwerk verwittert.
+/// Blocks that masonry weathers into.
 pub struct Ruins {
     solid: BlockSet,
     stairs: BlockSet,
@@ -535,7 +613,7 @@ pub struct Ruins {
 
 impl Ruins {
     fn new(data: &GameData) -> Result<Self> {
-        let state = |name: &str| data.parse_state(name).ok_or_else(|| format!("Unbekannter Block {name}"));
+        let state = |name: &str| data.parse_state(name).ok_or_else(|| format!("Unknown block {name}"));
         let blocks = |names: &[&str]| {
             let mut set = BlockSet::default();
             names.iter().filter_map(|name| data.block_id(name)).for_each(|block| set.insert(block));
@@ -564,7 +642,7 @@ impl Ruins {
             if random.f32() >= 0.5 {
                 return None;
             }
-            // Beide Treppen werden ausgewuerfelt, auch wenn am Ende keine gewinnt.
+            // Both stairs are rolled, even if neither wins in the end.
             let [plain, mossy] = [self.brick_stairs, self.mossy_stairs].map(|stairs| {
                 let facing = FACES[*random.pick(&HORIZONTAL)];
                 data.with(data.with(stairs, "facing", facing), "half", random.pick(&["top", "bottom"]))
@@ -590,13 +668,13 @@ impl Ruins {
     }
 }
 
-/// Ersetzt einen Block, wenn er selbst, sein Ort und das dort Vorhandene passen.
+/// Replaces a block if it itself, its position and what exists there match.
 pub struct Rule {
     input: Match,
     place: Match,
     range: Option<Range>,
     state: u16,
-    /// Beutetabelle, die der neue Block bekommt
+    /// Loot table the new block receives
     loot: Option<Box<str>>,
 }
 
@@ -606,7 +684,7 @@ impl Rule {
         let loot = match modifier.map(|m| text(m, "type").map(rc_data::short)).transpose()? {
             None | Some("passthrough") => None,
             Some("append_loot") => Some(text(field(json, "block_entity_modifier")?, "loot_table")?.into()),
-            Some(other) => return Err(format!("Unbekannter Zusatz {other}")),
+            Some(other) => return Err(format!("Unknown modifier {other}")),
         };
         Ok(Self {
             input: Match::parse(data, field(json, "input_predicate")?)?,
@@ -640,7 +718,7 @@ pub enum Match {
     Always,
     Blocks(BlockSet),
     State(u16),
-    /// Trifft nur in einem Teil der Faelle zu.
+    /// Applies only in some of the cases.
     Chance(Box<Match>, f32),
     Height(i32, i32),
     Any(Vec<Match>),
@@ -663,7 +741,7 @@ impl Match {
             "any_of" => Self::Any(rules()?),
             "all_of" => Self::All(rules()?),
             "not" => Self::Not(Box::new(Self::parse(data, field(json, "rule")?)?)),
-            other => return Err(format!("Unbekannte Regel {other}")),
+            other => return Err(format!("Unknown rule {other}")),
         })
     }
 
@@ -681,11 +759,11 @@ impl Match {
     }
 }
 
-/// Wahrscheinlichkeit, die sich mit dem Abstand entlang einer Achse aendert.
+/// Probability that changes with the distance along an axis.
 struct Range {
     chance: [f32; 2],
     distance: [i32; 2],
-    /// Ohne Achse zaehlen alle drei Richtungen.
+    /// Without an axis all three directions count.
     axis: Option<usize>,
 }
 
@@ -696,9 +774,9 @@ impl Range {
             "linear_pos" => None,
             "axis_aligned_linear_pos" => {
                 let name = json["axis"].as_str().unwrap_or("y");
-                Some(AXES.iter().position(|axis| *axis == name).ok_or_else(|| format!("Unbekannte Achse {name}"))?)
+                Some(AXES.iter().position(|axis| *axis == name).ok_or_else(|| format!("Unknown axis {name}"))?)
             }
-            other => return Err(format!("Unbekannte Regel {other}")),
+            other => return Err(format!("Unknown rule {other}")),
         };
         let number = |key: &str| json[key].as_f64().unwrap_or_default();
         Ok(Some(Self {
@@ -709,7 +787,7 @@ impl Range {
     }
 
     fn fits(&self, random: &mut Random, p: BlockPos, reference: BlockPos) -> bool {
-        // Reihenfolge wie in `AXES`
+        // Order as in `AXES`
         let by = [p.y - reference.y, p.z - reference.z, p.x - reference.x].map(i32::abs);
         let distance = self.axis.map_or_else(|| by.iter().sum(), |axis| by[axis]);
         let ([min, max], [from, to]) = (self.distance, self.chance);
@@ -718,7 +796,7 @@ impl Range {
     }
 }
 
-/// Setzt eine von mehreren Vorlagen, zufaellig gedreht, etwa Bruchstuecke von Lagern.
+/// Places one of several templates, randomly rotated, such as fragments of camps.
 pub struct Placement {
     templates: Weighted<(Arc<Template>, Vec<Turn>)>,
     processors: Vec<Processor>,
@@ -744,7 +822,7 @@ pub fn parse_turn(name: Option<&str>) -> Result<Turn> {
         Some("clockwise_90") => Turn::RIGHT,
         Some("180") => Turn::HALF,
         Some("counterclockwise_90") => Turn::LEFT,
-        other => return Err(format!("Unbekannte Drehung {other:?}")),
+        other => return Err(format!("Unknown rotation {other:?}")),
     })
 }
 

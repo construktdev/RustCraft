@@ -1,4 +1,4 @@
-//! Formatierter Text fuer Chat, Titel, Fenster und Konsole.
+//! Formatted text for chat, titles, windows and console.
 
 use serde_json::{Map, Value, json};
 
@@ -64,11 +64,11 @@ impl Color {
     }
 }
 
-/// Textkomponente. Kinder erben die Formatierung ihres Elternteils.
+/// Text component. Children inherit the formatting of their parent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Text {
     pub text: String,
-    /// Uebersetzungsschluessel. Der Client setzt den Text in seiner Sprache ein.
+    /// Translation key. The client inserts the text in its own language.
     pub translate: Option<(String, Vec<Text>)>,
     pub color: Option<Color>,
     pub bold: Option<bool>,
@@ -77,7 +77,7 @@ pub struct Text {
     pub strikethrough: Option<bool>,
     pub obfuscated: Option<bool>,
     pub hover: Option<Box<Text>>,
-    /// Befehl, der beim Anklicken in die Eingabezeile geschrieben wird.
+    /// Command that is written to the input line when clicked.
     pub suggest: Option<String>,
     pub extra: Vec<Text>,
 }
@@ -133,7 +133,7 @@ impl Text {
         self
     }
 
-    /// Liest `&`- und `§`-Codes sowie `&#RRGGBB`. Ein Farbcode setzt Stile zurueck.
+    /// Reads `&` and `§` codes as well as `&#RRGGBB`. A color code resets styles.
     pub fn legacy(input: &str) -> Self {
         let mut root = Self::default();
         let mut current = Self::default();
@@ -187,7 +187,7 @@ impl Text {
         }
     }
 
-    /// Reiner Text ohne Formatierung.
+    /// Plain text without formatting.
     pub fn plain(&self) -> String {
         let mut out = String::new();
         self.walk(&mut |part| match &part.translate {
@@ -208,7 +208,7 @@ impl Text {
         self.extra.iter().for_each(|child| child.walk(visit));
     }
 
-    /// Darstellung mit ANSI-Farben fuer das Terminal.
+    /// Representation with ANSI colors for the terminal.
     pub fn ansi(&self) -> String {
         let mut out = String::new();
         self.write_ansi("", &mut out);
@@ -236,7 +236,7 @@ impl Text {
         self.extra.iter().for_each(|child| child.write_ansi(&style, out));
     }
 
-    /// Unformatierter Text ohne Kinder passt in ein einfaches Zeichenketten-Tag.
+    /// Unformatted text without children fits into a simple string tag.
     fn is_plain(&self) -> bool {
         *self == Self::new(self.text.clone())
     }
@@ -277,7 +277,7 @@ impl Text {
         Nbt::Compound(c)
     }
 
-    /// Immer ein Verbund, damit Listen einheitliche Elemente haben.
+    /// Always a compound, so that lists have uniform elements.
     fn to_compound(&self) -> Compound {
         match self.to_nbt() {
             Nbt::Compound(c) => c,
@@ -320,7 +320,7 @@ impl Text {
         Value::Object(m)
     }
 
-    /// Haengt die Komponente in Netzwerkform an.
+    /// Appends the component in network form.
     pub fn write(&self, out: &mut Vec<u8>) {
         self.to_nbt().write_network(out);
     }
@@ -332,8 +332,8 @@ mod tests {
 
     #[test]
     fn legacy_codes_become_components() {
-        let text = Text::legacy("&aHallo &lWelt&r! &#ff8800Orange & mehr");
-        assert_eq!(text.plain(), "Hallo Welt! Orange & mehr");
+        let text = Text::legacy("&aHello &lWorld&r! &#ff8800Orange & more");
+        assert_eq!(text.plain(), "Hello World! Orange & more");
         assert_eq!(text.extra[0].color, Some(Color::Green));
         assert_eq!((text.extra[1].bold, text.extra[1].color), (Some(true), Some(Color::Green)));
         assert_eq!((text.extra[2].bold, text.extra[2].color), (None, None));
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(Text::from("Hi").to_nbt(), Nbt::from("Hi"));
         assert!(matches!(Text::from("Hi").color(Color::Red).to_nbt(), Nbt::Compound(_)));
         let mixed = Text::from("a").push("b").push(Text::from("c").bold());
-        let Nbt::Compound(c) = mixed.to_nbt() else { panic!("Verbund erwartet") };
+        let Nbt::Compound(c) = mixed.to_nbt() else { panic!("Compound expected") };
         assert!(c.list("extra").unwrap().iter().all(|e| matches!(e, Nbt::Compound(_))));
     }
 }

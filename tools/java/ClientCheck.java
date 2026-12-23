@@ -56,21 +56,21 @@ import net.minecraft.world.level.storage.TagValueInput;
 import net.minecraft.world.phys.*;
 
 /**
- * Prueft einen laufenden Server mit den Protokollklassen einer lokal installierten Spielversion.
+ * Checks a running server with the protocol classes of a locally installed game version.
  *
- * Aufrufe: play HOST PORT WELTORDNER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | crypto HOST PORT
+ * Usage: play HOST PORT WORLD_FOLDER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | crypto HOST PORT
  *
- * Eigener Quelltext. Er benutzt die Klassen der Installation nur zur Laufzeit und enthaelt nichts daraus.
+ * Original source code. It uses the classes of the installation only at runtime and contains nothing from them.
  */
 public final class ClientCheck {
     static final List<String> PROBLEMS = Collections.synchronizedList(new ArrayList<>());
     static int checks;
-    /** Das Spiel leitet System.out in sein eigenes Protokoll um, deshalb ein direkter Ausgang. */
+    /** The game redirects System.out to its own log, hence a direct output. */
     static final java.io.PrintStream OUT = new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, java.nio.charset.StandardCharsets.UTF_8);
 
     static void check(boolean ok, String what) {
         checks++;
-        OUT.println((ok ? "  ok      " : "  FEHLER  ") + what);
+        OUT.println((ok ? "  ok      " : "  ERROR   ") + what);
         if (!ok) PROBLEMS.add(what);
     }
 
@@ -79,7 +79,7 @@ public final class ClientCheck {
         PROBLEMS.add(what);
     }
 
-    /** Erwartete Metadaten je Entitaetsart: Index auf Serialisierer. */
+    /** Expected metadata per entity type: index to serializer. */
     static Map<Integer, EntityDataSerializer<?>> layout(Class<?> type) throws Exception {
         var out = new HashMap<Integer, EntityDataSerializer<?>>();
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
@@ -93,11 +93,11 @@ public final class ClientCheck {
         return out;
     }
 
-    /** Ein Client ohne Darstellung. */
+    /** A client without rendering. */
     static final class Client implements InvocationHandler {
         final String name;
         final int view;
-        /** Nur fuer die Serverliste: nimmt Antworten entgegen, statt sie auszuwerten. */
+        /** Only for the server list: accepts answers instead of evaluating them. */
         Consumer<Packet<?>> sink;
         Connection connection;
         final RegistryDataCollector collector = new RegistryDataCollector();
@@ -153,14 +153,14 @@ public final class ClientCheck {
             switch (method.getName()) {
                 case "flow": return PacketFlow.CLIENTBOUND;
                 case "isAcceptingMessages": return connection.isConnected();
-                case "toString": return "Pruefer " + name;
+                case "toString": return "Checker " + name;
                 case "hashCode": return System.identityHashCode(this);
                 case "equals": return proxy == args[0];
                 case "onDisconnect":
                     closed = ((DisconnectionDetails) args[0]).reason().getString();
                     return null;
                 case "createDisconnectionInfo":
-                    problem(name + ": Verbindung bricht ab: " + trace((Throwable) args[1]));
+                    problem(name + ": Connection drops: " + trace((Throwable) args[1]));
                     break;
                 case "onPacketError":
                     problem(name + ": " + args[0].getClass().getSimpleName() + ": " + trace((Throwable) args[1]));
@@ -173,7 +173,7 @@ public final class ClientCheck {
                 try {
                     on(packet);
                 } catch (Throwable e) {
-                    problem(name + ": Auswertung von " + packet.getClass().getSimpleName() + ": " + trace(e));
+                    problem(name + ": evaluation of " + packet.getClass().getSimpleName() + ": " + trace(e));
                 }
                 return null;
             }
@@ -196,14 +196,14 @@ public final class ClientCheck {
                 return;
             }
             switch (packet) {
-                // ---- Anmeldung
+                // ---- Login
                 case ClientboundHelloPacket p -> {
                     var key = Crypt.generateSecretKey();
                     var publicKey = p.getPublicKey();
                     serverHash = new java.math.BigInteger(Crypt.digestData(p.getServerId(), publicKey, key)).toString(16);
                     var decrypt = Crypt.getCipher(2, key);
                     var encrypt = Crypt.getCipher(1, key);
-                    OUT.println("  Schluessel: " + ((java.security.interfaces.RSAKey) publicKey).getModulus().bitLength() + " Bit, Anmeldung verlangt: " + p.shouldAuthenticate());
+                    OUT.println("  Keys: " + ((java.security.interfaces.RSAKey) publicKey).getModulus().bitLength() + " bits, login required: " + p.shouldAuthenticate());
                     connection.send(new ServerboundKeyPacket(key, publicKey, p.getChallenge()),
                         io.netty.channel.ChannelFutureListener.CLOSE_ON_FAILURE);
                     connection.setEncryptionKey(decrypt, encrypt);
@@ -219,12 +219,12 @@ public final class ClientCheck {
                     connection.send(new ServerboundClientInformationPacket(new ClientInformation("de_de", view,
                         ChatVisiblity.FULL, true, 127, HumanoidArm.RIGHT, false, true, ParticleStatus.ALL)));
                 }
-                // ---- Konfiguration
+                // ---- Configuration
                 case ClientboundRegistryDataPacket p -> collector.appendContents(p.registry(), p.entries());
                 case ClientboundUpdateTagsPacket p -> collector.appendTags(p.tags());
                 case ClientboundSelectKnownPacks p -> {
                     var chosen = packs.trySelectingPacks(p.knownPacks());
-                    if (chosen.isEmpty()) problem("Das Grunddatenpaket wird nicht erkannt: " + p.knownPacks());
+                    if (chosen.isEmpty()) problem("The core data pack is not recognized: " + p.knownPacks());
                     connection.send(new ServerboundSelectKnownPacks(chosen));
                 }
                 case ClientboundFinishConfigurationPacket p -> {
@@ -240,7 +240,7 @@ public final class ClientCheck {
                         public boolean canUseCommandBlocks() { return false; }
                     }));
                 }
-                // ---- Spiel
+                // ---- Game
                 case ClientboundLoginPacket p -> {
                     entityId = p.playerId();
                     mode = p.commonPlayerSpawnInfo().gameType();
@@ -265,7 +265,7 @@ public final class ClientCheck {
                     state = p.stateId();
                     cursor = p.carriedItem();
                     if (p.containerId() == 0) {
-                        if (p.items().size() != 46) problem("Eigenes Inventar mit " + p.items().size() + " Plaetzen");
+                        if (p.items().size() != 46) problem("Own inventory with " + p.items().size() + " slots");
                         for (int i = 0; i < 46; i++) inventory[i] = p.items().get(i);
                     } else {
                         window = new ArrayList<>(p.items());
@@ -288,14 +288,14 @@ public final class ClientCheck {
                 case ClientboundSetEntityDataPacket p -> metadata(p);
                 case ClientboundUpdateAttributesPacket p -> {
                     for (var a : p.getValues()) {
-                        if (!a.attribute().value().isClientSyncable()) problem("Attribut nicht fuer Clients: " + a.attribute());
+                        if (!a.attribute().value().isClientSyncable()) problem("Attribute not meant for clients: " + a.attribute());
                     }
                 }
                 case ClientboundCommandsPacket p -> commands = new CommandDispatcher<>(p.getRoot(
                     CommandBuildContext.simple(registries, FeatureFlags.DEFAULT_FLAGS), new ClientboundCommandsPacket.NodeBuilder<Object>() {
                         public ArgumentBuilder<Object, ?> createLiteral(String text) { return LiteralArgumentBuilder.literal(text); }
                         public ArgumentBuilder<Object, ?> createArgument(String text, ArgumentType<?> type, Identifier suggestions) {
-                            if (suggestions == null || !suggestions.toString().equals("minecraft:ask_server")) problem("Vorschlaege: " + suggestions);
+                            if (suggestions == null || !suggestions.toString().equals("minecraft:ask_server")) problem("Suggestions: " + suggestions);
                             return RequiredArgumentBuilder.argument(text, type);
                         }
                         public ArgumentBuilder<Object, ?> configure(ArgumentBuilder<Object, ?> node, boolean executable, boolean restricted) {
@@ -320,11 +320,11 @@ public final class ClientCheck {
                     case "spectral_arrow" -> net.minecraft.world.entity.projectile.arrow.SpectralArrow.class;
                     case "snowball", "egg", "ender_pearl", "splash_potion", "experience_bottle" ->
                         net.minecraft.world.entity.projectile.throwableitemprojectile.ThrowableItemProjectile.class;
-                    default -> throw new IllegalStateException("unerwartete Entitaet " + type);
+                    default -> throw new IllegalStateException("unexpected entity " + type);
                 });
             }
             for (var value : packet.packedItems()) {
-                if (layout.get(value.id()) != value.serializer()) problem("Metadatum " + value.id() + " hat den falschen Typ");
+                if (layout.get(value.id()) != value.serializer()) problem("Metadata " + value.id() + " has the wrong type");
             }
         }
 
@@ -341,26 +341,26 @@ public final class ClientCheck {
                 if (!sections[i].hasOnlyAir()) {
                     for (int j = 0; j < 4096; j++) real += sections[i].getBlockState(j & 15, j >> 8, j >> 4 & 15).isAir() ? 0 : 1;
                 }
-                if (announced != real) problem("Abschnitt " + i + ": " + announced + " Bloecke gemeldet, " + real + " vorhanden");
+                if (announced != real) problem("Section " + i + ": " + announced + " blocks reported, " + real + " present");
             }
-            if (buffer.isReadable()) problem("Chunk hat " + buffer.readableBytes() + " ueberzaehlige Bytes");
+            if (buffer.isReadable()) problem("Chunk has " + buffer.readableBytes() + " surplus bytes");
             packet.chunkData().getHeightmaps().forEach((type, data) -> {
-                if (!type.sendToClient() || data.length != 37) problem("Hoehenkarte " + type + " mit " + data.length + " Werten");
+                if (!type.sendToClient() || data.length != 37) problem("Height map " + type + " with " + data.length + " values");
             });
             packet.chunkData().forEachBlockEntityTag(packet.x(), packet.z(), (at, type, tag) -> {
                 var local = sections[(at.getY() + 64) >> 4].getBlockState(at.getX() & 15, at.getY() & 15, at.getZ() & 15);
-                if (!type.isValid(local)) problem("Zusatzdaten " + BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type) + " passen nicht zu " + local);
+                if (!type.isValid(local)) problem("Additional data " + BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type) + " do not match " + local);
             });
             var light = packet.lightData();
             if (light.skyYMask().cardinality() != light.skyUpdates().size() || light.blockYMask().cardinality() != light.blockUpdates().size()
                 || light.skyYMask().intersects(light.emptySkyYMask()) || light.blockYMask().intersects(light.emptyBlockYMask())
-                || light.skyYMask().length() > 26 || light.emptyBlockYMask().length() > 26) problem("Lichtmasken passen nicht zu den Daten");
+                || light.skyYMask().length() > 26 || light.emptyBlockYMask().length() > 26) problem("Light masks do not match the data");
             chunks.put(ChunkPos.pack(packet.x(), packet.z()), sections);
         }
 
         void set(BlockPos at, BlockState state) {
             var sections = chunks.get(ChunkPos.pack(at.getX() >> 4, at.getZ() >> 4));
-            if (sections == null) problem("Blockaenderung in unbekanntem Chunk bei " + at);
+            if (sections == null) problem("Block change in unknown chunk at " + at);
             else sections[(at.getY() + 64) >> 4].setBlockState(at.getX() & 15, at.getY() & 15, at.getZ() & 15, state);
         }
 
@@ -374,7 +374,7 @@ public final class ClientCheck {
             return state != null && state.is(block);
         }
 
-        /** Wie der echte Client: jeden Tick ein Abschluss, jede Sekunde der Ort. */
+        /** Like the real client: an end-of-tick packet every tick, the position every second. */
         void tick() {
             if (connection == null) return;
             connection.tick();
@@ -383,7 +383,7 @@ public final class ClientCheck {
             send(ServerboundClientTickEndPacket.INSTANCE);
         }
 
-        // ---- Handlungen
+        // ---- Actions
         void look(float yaw, float pitch) {
             this.yaw = yaw;
             this.pitch = pitch;
@@ -398,7 +398,7 @@ public final class ClientCheck {
             }
         }
 
-        /** Faellt wie der echte Client, ein Ort je Tick. */
+        /** Falls like the real client, one position per tick. */
         void fall(double floor) throws Exception {
             double speed = 0;
             while (pos.y > floor) {
@@ -409,7 +409,7 @@ public final class ClientCheck {
             }
         }
 
-        /** Blickt auf einen Block und benutzt den Gegenstand in der Hand. */
+        /** Looks at a block and uses the item in the hand. */
         void useAt(BlockPos at) {
             var to = Vec3.atCenterOf(at).subtract(pos.add(0, 1.62, 0));
             look((float) Math.toDegrees(Math.atan2(-to.x, to.z)), (float) Math.toDegrees(-Math.atan2(to.y, Math.hypot(to.x, to.z))));
@@ -426,19 +426,19 @@ public final class ClientCheck {
 
         void hold(int slot) { send(new ServerboundSetCarriedItemPacket(slot)); }
 
-        /** Benutzt den Gegenstand in der Hand in Blickrichtung. */
+        /** Uses the item in the hand in the view direction. */
         void useItem() { send(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, yaw, pitch)); }
 
-        /** Leert die Taschen und legt etwas in die Hand. */
+        /** Empties the pockets and puts something into the hand. */
         void take(String item, Item expected) throws Exception {
             command("clear");
             await(() -> inventory[36].isEmpty(), 2000);
             command("give @s " + item);
-            if (!await(() -> inventory[36].is(expected), 3000)) problem("Nicht erhalten: " + item);
+            if (!await(() -> inventory[36].is(expected), 3000)) problem("Not received: " + item);
             hold(0);
         }
 
-        /** Letzter gemeldeter Wert eines Metadatums. */
+        /** Last reported value of a metadata field. */
         Object shown(int entity, int index) {
             var packet = last(ClientboundSetEntityDataPacket.class, p -> p.id() == entity && p.packedItems().stream().anyMatch(v -> v.id() == index));
             return packet == null ? null : packet.packedItems().stream().filter(v -> v.id() == index).findFirst().get().value();
@@ -495,7 +495,7 @@ public final class ClientCheck {
             return last(ClientboundSystemChatPacket.class, p -> p.content().getString().contains(part)) != null;
         }
 
-        /** Unabhaengig davon, zu welcher Anmeldung die Registry-Eintraege gehoeren. */
+        /** Regardless of which login the registry entries belong to. */
         Tag encode(ItemStack stack) {
             return ItemStack.CODEC.encodeStart(registries.createSerializationContext(NbtOps.INSTANCE), stack).getOrThrow();
         }
@@ -529,7 +529,7 @@ public final class ClientCheck {
                 } catch (InterruptedException e) {
                     return;
                 } catch (Throwable e) {
-                    problem("Takt: " + Client.trace(e));
+                    problem("Tick rate: " + Client.trace(e));
                 }
             }
         });
@@ -546,16 +546,16 @@ public final class ClientCheck {
             default -> throw new IllegalArgumentException(args[0]);
             }
         } catch (Throwable e) {
-            problem("Abbruch: " + Client.trace(e));
+            problem("Aborted: " + Client.trace(e));
         }
-        OUT.println(checks + " Pruefungen, " + PROBLEMS.size() + " Probleme");
+        OUT.println(checks + " checks, " + PROBLEMS.size() + " problems");
         PROBLEMS.stream().distinct().limit(30).forEach(p -> OUT.println("  - " + p));
         OUT.flush();
         Runtime.getRuntime().halt(PROBLEMS.isEmpty() ? 0 : 1);
     }
 
     static void status(String host, int port) throws Exception {
-        OUT.println("Serverliste");
+        OUT.println("Server list");
         var answers = new ConcurrentLinkedQueue<Packet<?>>();
         var connection = Connection.connectToServer(new InetSocketAddress(host, port), EventLoopGroupHolder.remote(false), null);
         var client = new Client("Status", 2);
@@ -565,190 +565,190 @@ public final class ClientCheck {
         connection.send(ServerboundStatusRequestPacket.INSTANCE);
         connection.send(new ServerboundPingRequestPacket(4711L));
         client.await(() -> { connection.tick(); return answers.size() == 2; }, 3000);
-        check(answers.size() == 2, "Status und Ping beantwortet");
+        check(answers.size() == 2, "Status and ping answered");
         for (var answer : answers) {
             if (answer instanceof ClientboundStatusResponsePacket p) {
                 var version = p.status().version().orElseThrow();
-                check(version.protocol() == SharedConstants.getCurrentVersion().protocolVersion(), "Protokoll " + version.protocol() + " (" + version.name() + ")");
-                p.status().favicon().ifPresent(icon -> check(icon.iconBytes().length > 60, "Symbol mit " + icon.iconBytes().length + " Bytes"));
-                OUT.println("  Beschreibung: " + p.status().description().getString() + ", Spieler: " + p.status().players().map(x -> x.online() + "/" + x.max()).orElse("-"));
+                check(version.protocol() == SharedConstants.getCurrentVersion().protocolVersion(), "Protocol " + version.protocol() + " (" + version.name() + ")");
+                p.status().favicon().ifPresent(icon -> check(icon.iconBytes().length > 60, "Icon with " + icon.iconBytes().length + " Bytes"));
+                OUT.println("  Description: " + p.status().description().getString() + ", players: " + p.status().players().map(x -> x.online() + "/" + x.max()).orElse("-"));
             }
         }
-        connection.disconnect(Component.literal("fertig"));
+        connection.disconnect(Component.literal("done"));
     }
 
     static void enter(Client client) throws Exception {
         boolean ok = client.await(() -> client.closed != null || client.playing && client.pos != null && client.health > 0, 15000);
-        check(ok && client.closed == null, client.name + " ist im Spiel" + (client.closed == null ? "" : ", getrennt: " + client.closed));
+        check(ok && client.closed == null, client.name + " is in the game" + (client.closed == null ? "" : ", disconnected: " + client.closed));
         if (client.closed != null) throw new IllegalStateException(client.closed);
         client.send(new ServerboundPlayerLoadedPacket());
         int wanted = (2 * client.view + 1) * (2 * client.view + 1);
         client.await(() -> client.chunks.size() >= wanted, 15000);
-        check(client.chunks.size() >= wanted, client.chunks.size() + " Chunks erhalten, mindestens " + wanted + " erwartet");
+        check(client.chunks.size() >= wanted, client.chunks.size() + " chunks received, at least " + wanted + " expected");
     }
 
     static void play(String host, int port, String world) throws Exception {
-        OUT.println("Anmeldung");
-        var a = join(host, port, "Pruefer", 5);
+        OUT.println("Login");
+        var a = join(host, port, "Checker", 5);
         enter(a);
-        OUT.println("  Registries: " + a.registries.listRegistryKeys().count() + ", Ort: " + a.pos + ", Modus: " + a.mode);
+        OUT.println("  Registries: " + a.registries.listRegistryKeys().count() + ", place: " + a.pos + ", mode: " + a.mode);
         var feet = BlockPos.containing(a.pos);
-        check(a.block(feet).isAir() && !a.block(feet.below()).isAir(), "steht auf " + a.block(feet.below()));
-        a.expect("Befehlsliste enthaelt /gamemode", () -> a.commands != null && a.commands.getRoot().getChild("gamemode") != null);
-        check(!a.commands.parse("tp 1 2 3", new Object()).getReader().canRead(), "Befehle mit Angaben sind gueltig");
-        check(a.got(ClientboundSetDefaultSpawnPositionPacket.class) && a.got(ClientboundSetTimePacket.class) && a.got(ClientboundPlayerInfoUpdatePacket.class), "Einstiegspunkt, Zeit und Spielerliste da");
+        check(a.block(feet).isAir() && !a.block(feet.below()).isAir(), "stands on " + a.block(feet.below()));
+        a.expect("Command list contains /gamemode", () -> a.commands != null && a.commands.getRoot().getChild("gamemode") != null);
+        check(!a.commands.parse("tp 1 2 3", new Object()).getReader().canRead(), "Commands with arguments are valid");
+        check(a.got(ClientboundSetDefaultSpawnPositionPacket.class) && a.got(ClientboundSetTimePacket.class) && a.got(ClientboundPlayerInfoUpdatePacket.class), "Spawn point, time and player list present");
 
-        OUT.println("Befehle und Chat");
+        OUT.println("Commands and chat");
         a.command("gamemode creative");
-        a.expect("Kreativmodus", () -> a.mode == GameType.CREATIVE && a.got(ClientboundPlayerAbilitiesPacket.class));
+        a.expect("Creative mode", () -> a.mode == GameType.CREATIVE && a.got(ClientboundPlayerAbilitiesPacket.class));
         a.send(new ServerboundCommandSuggestionPacket(7, "/gamemode cr"));
-        a.expect("Vorschlaege", () -> {
+        a.expect("Suggestions", () -> {
             var s = a.last(ClientboundCommandSuggestionsPacket.class, p -> p.id() == 7);
             return s != null && s.start() == 10 && s.length() == 2 && s.suggestions().size() == 1 && s.suggestions().get(0).text().equals("creative");
         });
-        a.send(new ServerboundChatPacket("Hallo Welt, äöü €", Instant.now(), 0L, Optional.empty(), new LastSeenMessages.Update(0, new BitSet(20), (byte) 0)));
-        a.expect("Chat", () -> a.told("<Pruefer> Hallo Welt, äöü €"));
-        a.command("title @s &aTitel | Unterzeile");
-        a.expect("Titel", () -> a.got(ClientboundSetTitleTextPacket.class) && a.got(ClientboundSetSubtitleTextPacket.class) && a.got(ClientboundSetTitlesAnimationPacket.class));
+        a.send(new ServerboundChatPacket("Hello world, äöü €", Instant.now(), 0L, Optional.empty(), new LastSeenMessages.Update(0, new BitSet(20), (byte) 0)));
+        a.expect("Chat", () -> a.told("<Checker> Hello world, äöü €"));
+        a.command("title @s &aTitle | Subtitle");
+        a.expect("Title", () -> a.got(ClientboundSetTitleTextPacket.class) && a.got(ClientboundSetSubtitleTextPacket.class) && a.got(ClientboundSetTitlesAnimationPacket.class));
         a.command("weather thunder");
-        a.expect("Wetter", () -> a.last(ClientboundGameEventPacket.class, p -> p.getEvent() == ClientboundGameEventPacket.RAIN_LEVEL_CHANGE && p.getParam() > 0) != null);
+        a.expect("Weather", () -> a.last(ClientboundGameEventPacket.class, p -> p.getEvent() == ClientboundGameEventPacket.RAIN_LEVEL_CHANGE && p.getParam() > 0) != null);
         a.command("weather clear");
 
-        OUT.println("Bauen");
+        OUT.println("Building");
         int y = feet.getY();
         var ground = new BlockPos(feet.getX() + 2, y - 1, feet.getZ() + 2);
         a.give(36, stack(Items.STONE, 64));
         a.hold(0);
         int step = a.use(ground, Direction.UP);
-        a.expect("Block gesetzt und bestaetigt", () -> a.is(ground.above(), Blocks.STONE) && a.acked >= step);
+        a.expect("Block placed and confirmed", () -> a.is(ground.above(), Blocks.STONE) && a.acked >= step);
         int breaking = a.action(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, ground.above());
-        a.expect("Block im Kreativmodus entfernt", () -> a.block(ground.above()).isAir() && a.acked >= breaking);
+        a.expect("Block removed in creative mode", () -> a.block(ground.above()).isAir() && a.acked >= breaking);
         a.look(180, 20);
         a.give(37, stack(Items.OAK_STAIRS, 1));
         a.hold(1);
         a.use(ground, Direction.UP);
-        a.expect("Treppe zeigt nach Norden", () -> a.is(ground.above(), Blocks.OAK_STAIRS) && a.block(ground.above()).getValue(StairBlock.FACING) == Direction.NORTH);
+        a.expect("Stairs face north", () -> a.is(ground.above(), Blocks.OAK_STAIRS) && a.block(ground.above()).getValue(StairBlock.FACING) == Direction.NORTH);
         a.action(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, ground.above());
         a.give(37, stack(Items.OAK_DOOR, 1));
         a.use(ground, Direction.UP);
-        a.expect("Tuer mit zwei Haelften", () -> a.is(ground.above(), Blocks.OAK_DOOR) && a.is(ground.above(2), Blocks.OAK_DOOR));
+        a.expect("Door with two halves", () -> a.is(ground.above(), Blocks.OAK_DOOR) && a.is(ground.above(2), Blocks.OAK_DOOR));
         a.use(ground.above(), Direction.SOUTH);
-        a.expect("Tuer geoeffnet", () -> a.is(ground.above(), Blocks.OAK_DOOR) && a.block(ground.above()).getValue(DoorBlock.OPEN) && a.block(ground.above(2)).getValue(DoorBlock.OPEN));
+        a.expect("Door opened", () -> a.is(ground.above(), Blocks.OAK_DOOR) && a.block(ground.above()).getValue(DoorBlock.OPEN) && a.block(ground.above(2)).getValue(DoorBlock.OPEN));
         a.action(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, ground.above());
-        a.expect("Tuer ganz verschwunden", () -> a.block(ground.above()).isAir() && a.block(ground.above(2)).isAir());
+        a.expect("Door gone entirely", () -> a.block(ground.above()).isAir() && a.block(ground.above(2)).isAir());
 
-        OUT.println("Schild");
+        OUT.println("Sign");
         a.give(37, stack(Items.OAK_SIGN, 1));
         a.use(ground, Direction.UP);
-        a.expect("Schild gesetzt, Eingabe geoeffnet", () -> a.is(ground.above(), Blocks.OAK_SIGN) && a.last(ClientboundOpenSignEditorPacket.class, p -> p.slot() == SignTextSlot.FRONT) != null);
-        a.send(new ServerboundSignUpdatePacket(ground.above(), List.of("Zeile eins", "zwei", "", "vier"), SignTextSlot.FRONT));
-        a.expect("Schildtext kommt an", () -> {
+        a.expect("Sign placed, editor opened", () -> a.is(ground.above(), Blocks.OAK_SIGN) && a.last(ClientboundOpenSignEditorPacket.class, p -> p.slot() == SignTextSlot.FRONT) != null);
+        a.send(new ServerboundSignUpdatePacket(ground.above(), List.of("Line one", "two", "", "four"), SignTextSlot.FRONT));
+        a.expect("Sign text arrives", () -> {
             var data = a.last(ClientboundBlockEntityDataPacket.class, p -> p.getPos().equals(ground.above()));
             if (data == null) return false;
             var sign = new SignBlockEntity(ground.above(), a.block(ground.above()));
             sign.loadWithComponents(TagValueInput.create(ProblemReporter.DISCARDING, a.registries, data.getTag()));
             var lines = sign.getText(SignTextSlot.FRONT).getMessages(false);
-            return lines.get(0).getString().equals("Zeile eins") && lines.get(3).getString().equals("vier") && data.getType() == BlockEntityTypes.SIGN;
+            return lines.get(0).getString().equals("Line one") && lines.get(3).getString().equals("four") && data.getType() == BlockEntityTypes.SIGN;
         });
         a.action(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, ground.above());
 
-        OUT.println("Behaelter");
+        OUT.println("Containers");
         var blade = stack(Items.DIAMOND_SWORD, 1);
         blade.enchant(a.registries.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.SHARPNESS), 3);
-        blade.set(DataComponents.CUSTOM_NAME, Component.literal("Prüfklinge").withStyle(net.minecraft.ChatFormatting.AQUA));
+        blade.set(DataComponents.CUSTOM_NAME, Component.literal("Tëst Blade").withStyle(net.minecraft.ChatFormatting.AQUA));
         a.give(38, blade);
         a.give(37, stack(Items.CHEST, 1));
         a.use(ground, Direction.UP);
-        a.expect("Truhe steht", () -> a.is(ground.above(), Blocks.CHEST));
+        a.expect("Chest stands", () -> a.is(ground.above(), Blocks.CHEST));
         a.hold(5);
         a.use(ground.above(), Direction.UP);
-        a.expect("Truhe offen mit 63 Plaetzen", () -> a.menu == MenuType.GENERIC_9x3 && a.window.size() == 63);
-        a.expect("Deckel bewegt sich", () -> a.last(ClientboundBlockEventPacket.class, p -> p.getBlock() == Blocks.CHEST && p.getB1() == 1) != null);
-        check(ItemStack.matches(a.window.get(56), blade), "Fenster zeigt das Schwert mit allen Eigenschaften");
+        a.expect("Chest open with 63 slots", () -> a.menu == MenuType.GENERIC_9x3 && a.window.size() == 63);
+        a.expect("Lid moves", () -> a.last(ClientboundBlockEventPacket.class, p -> p.getBlock() == Blocks.CHEST && p.getB1() == 1) != null);
+        check(ItemStack.matches(a.window.get(56), blade), "Window shows the sword with all properties");
         a.click(56, 0, ContainerInput.QUICK_MOVE, Map.of(56, ItemStack.EMPTY, 0, blade));
-        a.expect("Schwert liegt in der Truhe", () -> ItemStack.matches(a.window.get(0), blade) && a.window.get(56).isEmpty());
+        a.expect("Sword is in the chest", () -> ItemStack.matches(a.window.get(0), blade) && a.window.get(56).isEmpty());
         a.click(0, 0, ContainerInput.PICKUP, Map.of(0, ItemStack.EMPTY));
-        a.expect("Schwert am Mauszeiger", () -> ItemStack.matches(a.cursor, blade) && a.window.get(0).isEmpty());
+        a.expect("Sword on the cursor", () -> ItemStack.matches(a.cursor, blade) && a.window.get(0).isEmpty());
         a.click(13, 0, ContainerInput.PICKUP, Map.of());
-        a.expect("Schwert abgelegt trotz falscher Vorhersage", () -> ItemStack.matches(a.window.get(13), blade) && a.cursor.isEmpty());
+        a.expect("Sword put down despite a wrong prediction", () -> ItemStack.matches(a.window.get(13), blade) && a.cursor.isEmpty());
         a.send(new ServerboundContainerClosePacket(a.windowId));
         a.windowId = 0;
-        a.expect("Deckel schliesst", () -> a.last(ClientboundBlockEventPacket.class, p -> true).getB1() == 0);
-        a.expect("Schwert nicht mehr im Inventar", () -> a.inventory[38].isEmpty());
+        a.expect("Lid closes", () -> a.last(ClientboundBlockEventPacket.class, p -> true).getB1() == 0);
+        a.expect("Sword no longer in the inventory", () -> a.inventory[38].isEmpty());
 
-        OUT.println("Werkbank und Ofen");
+        OUT.println("Crafting table and furnace");
         var bench = ground.east(2);
         a.give(37, stack(Items.CRAFTING_TABLE, 1));
         a.hold(1);
         a.use(bench, Direction.UP);
-        a.expect("Werkbank steht", () -> a.is(bench.above(), Blocks.CRAFTING_TABLE));
+        a.expect("Crafting table stands", () -> a.is(bench.above(), Blocks.CRAFTING_TABLE));
         a.give(37, stack(Items.OAK_LOG, 5));
         a.hold(5);
         a.use(bench.above(), Direction.UP);
-        a.expect("Werkbank offen", () -> a.menu == MenuType.CRAFTING && a.window.size() == 46);
+        a.expect("Crafting table open", () -> a.menu == MenuType.CRAFTING && a.window.size() == 46);
         a.click(38, 0, ContainerInput.PICKUP, Map.of());
-        a.expect("Staemme aufgenommen", () -> a.cursor.is(Items.OAK_LOG) && a.cursor.getCount() == 5);
+        a.expect("Logs picked up", () -> a.cursor.is(Items.OAK_LOG) && a.cursor.getCount() == 5);
         a.click(5, 1, ContainerInput.PICKUP, Map.of());
-        a.expect("Ergebnis: 4 Bretter", () -> a.window.get(0).is(Items.OAK_PLANKS) && a.window.get(0).getCount() == 4 && a.cursor.getCount() == 4);
+        a.expect("Result: 4 planks", () -> a.window.get(0).is(Items.OAK_PLANKS) && a.window.get(0).getCount() == 4 && a.cursor.getCount() == 4);
         a.click(0, 0, ContainerInput.QUICK_MOVE, Map.of());
-        a.expect("Bretter im Inventar, Feld leer", () -> a.window.get(0).isEmpty() && a.window.get(5).isEmpty() && a.window.stream().skip(10).filter(s -> s.is(Items.OAK_PLANKS)).mapToInt(ItemStack::getCount).sum() == 4);
+        a.expect("Planks in the inventory, grid empty", () -> a.window.get(0).isEmpty() && a.window.get(5).isEmpty() && a.window.stream().skip(10).filter(s -> s.is(Items.OAK_PLANKS)).mapToInt(ItemStack::getCount).sum() == 4);
         a.send(new ServerboundContainerClosePacket(a.windowId));
         a.windowId = 0;
-        a.expect("Mauszeiger zurueck ins Inventar", () -> a.count(Items.OAK_LOG) == 4 && a.count(Items.OAK_PLANKS) == 4);
+        a.expect("Cursor back into the inventory", () -> a.count(Items.OAK_LOG) == 4 && a.count(Items.OAK_PLANKS) == 4);
         var oven = ground.east(4);
         a.give(37, stack(Items.FURNACE, 1));
         a.hold(1);
         a.use(oven, Direction.UP);
-        a.expect("Ofen steht", () -> a.is(oven.above(), Blocks.FURNACE));
+        a.expect("Furnace stands", () -> a.is(oven.above(), Blocks.FURNACE));
         a.give(37, stack(Items.RAW_IRON, 2));
         a.give(38, stack(Items.COAL, 1));
         a.hold(5);
         a.use(oven.above(), Direction.UP);
-        a.expect("Ofen offen", () -> a.menu == MenuType.FURNACE && a.window.size() == 39);
+        a.expect("Furnace open", () -> a.menu == MenuType.FURNACE && a.window.size() == 39);
         a.click(31, 0, ContainerInput.QUICK_MOVE, Map.of());
         a.click(32, 0, ContainerInput.QUICK_MOVE, Map.of());
-        a.expect("Ofen brennt", () -> a.last(ClientboundContainerSetDataPacket.class, p -> p.getId() == 2 && p.getValue() > 5) != null && a.block(oven.above()).getValue(AbstractFurnaceBlock.LIT));
+        a.expect("Furnace burns", () -> a.last(ClientboundContainerSetDataPacket.class, p -> p.getId() == 2 && p.getValue() > 5) != null && a.block(oven.above()).getValue(AbstractFurnaceBlock.LIT));
         boolean smelted = a.await(() -> a.window.get(2).is(Items.IRON_INGOT), 14000);
-        check(smelted, "Eisen geschmolzen");
+        check(smelted, "Iron smelted");
         a.send(new ServerboundContainerClosePacket(a.windowId));
         a.windowId = 0;
 
-        OUT.println("Speichern und Wiederkommen");
+        OUT.println("Saving and coming back");
         a.give(39, blade);
         a.command("tp 40.5 " + y + " 8.5");
-        a.expect("Versetzt", () -> Math.abs(a.pos.x - 40.5) < 0.01);
+        a.expect("Teleported", () -> Math.abs(a.pos.x - 40.5) < 0.01);
         a.await(() -> a.chunks.containsKey(ChunkPos.pack(7, 0)), 5000);
-        check(a.chunks.containsKey(ChunkPos.pack(7, 0)) && !a.chunks.containsKey(ChunkPos.pack(-5, 0)), "Chunks wandern mit");
+        check(a.chunks.containsKey(ChunkPos.pack(7, 0)) && !a.chunks.containsKey(ChunkPos.pack(-5, 0)), "Chunks move along");
         Thread.sleep(200);
-        a.connection.disconnect(Component.literal("bis gleich"));
+        a.connection.disconnect(Component.literal("see you soon"));
         CLIENTS.remove(a);
         Thread.sleep(200);
-        var again = join(host, port, "Pruefer", 5);
+        var again = join(host, port, "Checker", 5);
         enter(again);
-        check(Math.abs(again.pos.x - 40.5) < 0.01 && again.mode == GameType.CREATIVE, "Ort und Modus erhalten");
-        check(again.encode(again.inventory[39]).equals(a.encode(blade)), "Schwert mit allen Eigenschaften erhalten: " + again.encode(again.inventory[39]));
+        check(Math.abs(again.pos.x - 40.5) < 0.01 && again.mode == GameType.CREATIVE, "Place and mode preserved");
+        check(again.encode(again.inventory[39]).equals(a.encode(blade)), "Sword preserved with all properties: " + again.encode(again.inventory[39]));
         again.use(ground.east(4).above(), Direction.UP);
-        // Sonst waechst oder verdorrt zwischen Speichern und Vergleichen noch Gras.
+        // Otherwise grass still grows or withers between saving and comparing.
         again.command("gamerule random_tick_speed 0");
-        again.expect("Wachstum angehalten", () -> again.told("random_tick_speed"));
+        again.expect("Growth paused", () -> again.told("random_tick_speed"));
         Thread.sleep(200);
         again.command("save-all");
-        again.expect("Speichern bestaetigt", () -> again.told("Speichere"));
+        again.expect("Saving confirmed", () -> again.told("Saving"));
         Thread.sleep(700);
         save(Path.of(world), again);
         summary(again, a);
     }
 
-    /** Einzelner Spieler im Ueberlebensmodus. */
+    /** Single player in survival mode. */
     static void life(String host, int port) throws Exception {
-        var a = join(host, port, "Pruefer", 4);
+        var a = join(host, port, "Checker", 4);
         enter(a);
         var feet = BlockPos.containing(a.pos);
         int y = feet.getY();
         var ground = new BlockPos(feet.getX() + 2, y - 1, feet.getZ() + 2);
         var home = a.pos;
 
-        OUT.println("Abbauen und Aufsammeln");
+        OUT.println("Mining and picking up");
         a.hold(0);
         var dirt = ground.west(2).south(1);
         int start = a.action(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, dirt);
@@ -756,182 +756,182 @@ public final class ClientCheck {
         a.action(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, dirt);
         Thread.sleep(700);
         a.action(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, dirt);
-        a.expect("Abbruch und verfruehtes Ende lassen den Block stehen", () -> a.acked == a.sequence && !a.block(dirt).isAir() && a.acked > start);
+        a.expect("Aborting and finishing too early leave the block in place", () -> a.acked == a.sequence && !a.block(dirt).isAir() && a.acked > start);
         a.action(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, dirt);
         Thread.sleep(300);
         a.action(ServerboundPlayerActionPacket.Action.CHANGE_DESTROY_DIRECTION, dirt);
-        check(!a.block(dirt).isAir(), "Grasblock braucht Zeit");
+        check(!a.block(dirt).isAir(), "Grass block takes time");
         Thread.sleep(700);
         int done = a.action(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, dirt);
-        a.expect("Grasblock von Hand abgebaut", () -> a.acked >= done && a.block(dirt).isAir());
-        a.expect("Beute erscheint", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.ITEM));
+        a.expect("Grass block mined by hand", () -> a.acked >= done && a.block(dirt).isAir());
+        a.expect("Loot appears", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.ITEM));
         a.command("tp " + (dirt.getX() + 0.5) + " " + (y - 1) + " " + (dirt.getZ() + 0.5));
-        a.expect("Erde eingesammelt", () -> a.count(Items.DIRT) == 1 && a.got(ClientboundTakeItemEntityPacket.class));
+        a.expect("Dirt picked up", () -> a.count(Items.DIRT) == 1 && a.got(ClientboundTakeItemEntityPacket.class));
         a.command("tp " + home.x + " " + home.y + " " + home.z);
 
-        OUT.println("Haende und Taschen");
+        OUT.println("Hands and pockets");
         a.command("clear");
         a.command("give @s golden_apple 3");
-        a.expect("Gegenstaende erhalten", () -> a.inventory[36].is(Items.GOLDEN_APPLE) && a.inventory[36].getCount() == 3);
+        a.expect("Items received", () -> a.inventory[36].is(Items.GOLDEN_APPLE) && a.inventory[36].getCount() == 3);
         a.action(ServerboundPlayerActionPacket.Action.DROP_ITEM, BlockPos.ZERO);
-        a.expect("Einen weggeworfen", () -> a.inventory[36].getCount() == 2);
+        a.expect("Threw one away", () -> a.inventory[36].getCount() == 2);
         a.action(ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO);
-        a.expect("In die Zweithand genommen", () -> a.inventory[45].is(Items.GOLDEN_APPLE) && a.inventory[36].isEmpty());
+        a.expect("Moved to the off hand", () -> a.inventory[45].is(Items.GOLDEN_APPLE) && a.inventory[36].isEmpty());
         a.action(ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO);
-        a.expect("Und zurueck", () -> a.inventory[36].getCount() == 2);
+        a.expect("And back", () -> a.inventory[36].getCount() == 2);
         a.send(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++a.sequence, a.yaw, a.pitch));
         Thread.sleep(600);
         a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
         Thread.sleep(1300);
-        check(a.inventory[36].getCount() == 2, "Abgebrochenes Essen verbraucht nichts");
+        check(a.inventory[36].getCount() == 2, "Aborted eating uses nothing up");
         a.send(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++a.sequence, a.yaw, a.pitch));
-        a.expect("Gegessen", () -> a.inventory[36].getCount() == 1 && a.last(ClientboundEntityEventPacket.class, p -> true) != null);
-        a.expect("Wirkung sichtbar", () -> a.last(ClientboundUpdateMobEffectPacket.class, p -> p.getEntityId() == a.entityId) != null);
+        a.expect("Eaten", () -> a.inventory[36].getCount() == 1 && a.last(ClientboundEntityEventPacket.class, p -> true) != null);
+        a.expect("Effect visible", () -> a.last(ClientboundUpdateMobEffectPacket.class, p -> p.getEntityId() == a.entityId) != null);
         a.action(ServerboundPlayerActionPacket.Action.DROP_ALL_ITEMS, BlockPos.ZERO);
-        a.expect("Alles weggeworfen", () -> a.inventory[36].isEmpty());
+        a.expect("Threw everything away", () -> a.inventory[36].isEmpty());
 
-        OUT.println("Fallen und Bewegungspruefung");
+        OUT.println("Falling and movement checks");
         a.command("effect clear");
         a.command("effect give @s instant_health 1 4");
         float before = a.health;
         a.command("tp " + home.x + " " + (y + 10) + " " + home.z);
-        a.expect("Oben", () -> a.pos.y == y + 10);
+        a.expect("Up", () -> a.pos.y == y + 10);
         a.fall(y);
-        a.expect("Fallschaden: " + before + " -> " + a.health, () -> a.health < before && a.health > 0 && a.got(ClientboundDamageEventPacket.class));
+        a.expect("Fall damage: " + before + " -> " + a.health, () -> a.health < before && a.health > 0 && a.got(ClientboundDamageEventPacket.class));
         a.log.clear();
         var honest = a.pos;
         a.pos = honest.add(25, 0, 0);
         a.send(new ServerboundMovePlayerPacket.Pos(a.pos, true, false));
-        a.expect("Sprung ueber 25 Bloecke wird zurueckgesetzt", () -> a.got(ClientboundPlayerPositionPacket.class) && a.pos.distanceTo(honest) < 0.01);
+        a.expect("Jump over 25 blocks is reset", () -> a.got(ClientboundPlayerPositionPacket.class) && a.pos.distanceTo(honest) < 0.01);
         a.command("setblock " + (feet.getX() + 1) + " " + y + " " + feet.getZ() + " stone");
         a.command("setblock " + (feet.getX() + 1) + " " + (y + 1) + " " + feet.getZ() + " stone");
         var wall = new BlockPos(feet.getX() + 1, y, feet.getZ());
-        a.expect("Mauer steht", () -> a.is(wall.above(), Blocks.STONE));
+        a.expect("Wall stands", () -> a.is(wall.above(), Blocks.STONE));
         a.log.clear();
         a.walk(0.21, 0, 4);
-        a.expect("Durch die Mauer geht es nicht", () -> a.got(ClientboundPlayerPositionPacket.class) && a.pos.x < wall.getX());
+        a.expect("There is no way through the wall", () -> a.got(ClientboundPlayerPositionPacket.class) && a.pos.x < wall.getX());
         a.command("setblock " + (feet.getX() + 12) + " " + y + " " + feet.getZ() + " stone");
         var far = new BlockPos(feet.getX() + 12, y, feet.getZ());
-        a.expect("Ferner Block steht", () -> a.is(far, Blocks.STONE));
+        a.expect("Distant block stands", () -> a.is(far, Blocks.STONE));
         a.command("give @s stone 5");
-        a.expect("Steine erhalten", () -> a.count(Items.STONE) == 5);
+        a.expect("Stones received", () -> a.count(Items.STONE) == 5);
         int reach = a.use(far, Direction.UP);
-        a.expect("Ausser Reichweite wird nichts gesetzt", () -> a.acked >= reach && a.block(far.above()).isAir() && a.count(Items.STONE) == 5);
+        a.expect("Nothing is placed out of reach", () -> a.acked >= reach && a.block(far.above()).isAir() && a.count(Items.STONE) == 5);
         int inside = a.use(feet.below(), Direction.UP);
-        a.expect("In sich selbst baut niemand", () -> a.acked >= inside && a.block(feet).isAir());
+        a.expect("Nobody builds inside themselves", () -> a.acked >= inside && a.block(feet).isAir());
 
-        OUT.println("Wasser, Pflanzen und Nacht");
+        OUT.println("Water, plants and night");
         a.command("clear");
         a.command("setblock " + wall.getX() + " " + y + " " + wall.getZ() + " air");
         a.command("setblock " + wall.getX() + " " + (y + 1) + " " + wall.getZ() + " air");
         a.command("give @s water_bucket");
-        a.expect("Eimer erhalten", () -> a.inventory[36].is(Items.WATER_BUCKET));
+        a.expect("Bucket received", () -> a.inventory[36].is(Items.WATER_BUCKET));
         a.look(-45, 60);
         a.useAt(ground);
-        a.expect("Wasser ausgeschuettet", () -> a.is(ground.above(), Blocks.WATER) && a.inventory[36].is(Items.BUCKET));
-        a.expect("Wasser fliesst in das gegrabene Loch", () -> a.is(dirt, Blocks.WATER) && !a.is(ground.above().east(1), Blocks.WATER));
+        a.expect("Water poured out", () -> a.is(ground.above(), Blocks.WATER) && a.inventory[36].is(Items.BUCKET));
+        a.expect("Water flows into the dug hole", () -> a.is(dirt, Blocks.WATER) && !a.is(ground.above().east(1), Blocks.WATER));
         a.useAt(ground.above());
-        a.expect("Wasser wieder aufgenommen", () -> a.inventory[36].is(Items.WATER_BUCKET));
-        a.expect("Das restliche Wasser versiegt", () -> a.block(ground.above().west(1)).isAir());
+        a.expect("Water picked up again", () -> a.inventory[36].is(Items.WATER_BUCKET));
+        a.expect("The remaining water dries up", () -> a.block(ground.above().west(1)).isAir());
         a.command("clear");
         a.command("give @s bone_meal 8");
-        a.expect("Knochenmehl erhalten", () -> a.count(Items.BONE_MEAL) == 8);
+        a.expect("Bone meal received", () -> a.count(Items.BONE_MEAL) == 8);
         a.use(ground, Direction.UP);
-        a.expect("Gras spriesst", () -> a.count(Items.BONE_MEAL) == 7 && a.last(ClientboundLevelEventPacket.class, p -> p.getType() == 1505) != null);
+        a.expect("Grass sprouts", () -> a.count(Items.BONE_MEAL) == 7 && a.last(ClientboundLevelEventPacket.class, p -> p.getType() == 1505) != null);
         a.command("clear");
         a.command("give @s red_bed");
         a.command("time set 14000");
-        a.expect("Bett erhalten", () -> BuiltInRegistries.ITEM.getKey(a.inventory[36].getItem()).getPath().equals("red_bed"));
+        a.expect("Bed received", () -> BuiltInRegistries.ITEM.getKey(a.inventory[36].getItem()).getPath().equals("red_bed"));
         a.look(0, 40);
         var bed = feet.north(2).below();
-        // Auf Blumen vom Knochenmehl stuende das Bett nicht.
+        // The bed could not stand on flowers from the bone meal.
         a.command("fill " + (feet.getX() - 2) + " " + y + " " + (feet.getZ() - 4) + " " + (feet.getX() + 2) + " " + y + " " + (feet.getZ() + 1) + " air");
         a.await(() -> a.block(bed.above()).isAir() && a.block(bed.above().south()).isAir(), 2000);
         a.use(bed, Direction.UP);
-        a.expect("Bett steht", () -> a.block(bed.above()).getBlock() instanceof BedBlock);
+        a.expect("Bed stands", () -> a.block(bed.above()).getBlock() instanceof BedBlock);
         a.log.clear();
         a.use(bed.above(), Direction.UP);
-        a.expect("Schlaeft", () -> a.last(ClientboundSetEntityDataPacket.class, p -> p.packedItems().stream().anyMatch(v -> v.value() == Pose.SLEEPING)) != null);
+        a.expect("Sleeping", () -> a.last(ClientboundSetEntityDataPacket.class, p -> p.packedItems().stream().anyMatch(v -> v.value() == Pose.SLEEPING)) != null);
         a.await(() -> a.last(ClientboundAnimatePacket.class, p -> true) != null, 9000);
-        check(a.last(ClientboundAnimatePacket.class, p -> true) != null, "Aufgewacht");
+        check(a.last(ClientboundAnimatePacket.class, p -> true) != null, "Awake");
         summary(a);
     }
 
-    /** Zwei Spieler: sehen, kaempfen, sterben, sprengen, gehen. */
+    /** Two players: seeing, fighting, dying, exploding, leaving. */
     static void duel(String host, int port) throws Exception {
-        var a = join(host, port, "Pruefer", 5);
+        var a = join(host, port, "Checker", 5);
         enter(a);
         var feet = BlockPos.containing(a.pos);
         int y = feet.getY();
         var ground = new BlockPos(feet.getX() + 2, y - 1, feet.getZ() + 2);
-        OUT.println("Zu zweit");
-        var b = join(host, port, "Gegner", 4);
+        OUT.println("Two players");
+        var b = join(host, port, "Rival", 4);
         enter(b);
-        a.expect("A sieht B", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.PLAYER && e.getId() == b.entityId));
-        b.expect("B sieht A", () -> b.entities.containsKey(a.entityId));
-        a.command("tp Gegner Pruefer");
-        b.expect("B steht bei A", () -> b.pos.distanceTo(a.pos) < 0.1);
+        a.expect("A sees B", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.PLAYER && e.getId() == b.entityId));
+        b.expect("B sees A", () -> b.entities.containsKey(a.entityId));
+        a.command("tp Rival Checker");
+        b.expect("B stands next to A", () -> b.pos.distanceTo(a.pos) < 0.1);
         b.walk(0.2, 0, 10);
-        a.expect("A sieht die Bewegung", () -> a.last(ClientboundMoveEntityPacket.class, ClientboundMoveEntityPacket::hasPosition) != null);
+        a.expect("A sees the movement", () -> a.last(ClientboundMoveEntityPacket.class, ClientboundMoveEntityPacket::hasPosition) != null);
         b.send(new ServerboundAttackPacket(a.entityId));
         b.send(ServerboundPunchPacket.INSTANCE);
-        a.expect("A nimmt Schaden", () -> a.health > 0 && a.health < 20 && a.got(ClientboundDamageEventPacket.class));
-        a.expect("A wird zurueckgestossen", () -> a.last(ClientboundSetEntityMotionPacket.class, p -> p.id() == a.entityId && p.movement().length() > 0.1) != null);
-        a.expect("A sieht den Schlag", () -> a.last(ClientboundSwingAnimationPacket.class, p -> p.entityId() == b.entityId) != null);
+        a.expect("A takes damage", () -> a.health > 0 && a.health < 20 && a.got(ClientboundDamageEventPacket.class));
+        a.expect("A is knocked back", () -> a.last(ClientboundSetEntityMotionPacket.class, p -> p.id() == a.entityId && p.movement().length() > 0.1) != null);
+        a.expect("A sees the hit", () -> a.last(ClientboundSwingAnimationPacket.class, p -> p.entityId() == b.entityId) != null);
         b.use(ground, Direction.UP);
         b.command("gamemode creative");
-        b.expect("B darf keine Befehle nutzen", () -> b.told("Berechtigung"));
+        b.expect("B may not use commands", () -> b.told("permission"));
 
-        OUT.println("Tod und Wiedereinstieg");
+        OUT.println("Death and respawn");
         a.command("kill @s");
-        a.expect("Todesmeldung", () -> a.last(ClientboundPlayerCombatKillPacket.class, p -> p.message().getString().contains("Pruefer")) != null);
-        OUT.println("  Meldung: " + a.last(ClientboundPlayerCombatKillPacket.class, p -> true).message().getString());
-        b.expect("B sieht das Sterben", () -> b.got(ClientboundEntityEventPacket.class));
+        a.expect("Death message", () -> a.last(ClientboundPlayerCombatKillPacket.class, p -> p.message().getString().contains("Checker")) != null);
+        OUT.println("  Message: " + a.last(ClientboundPlayerCombatKillPacket.class, p -> true).message().getString());
+        b.expect("B sees the death", () -> b.got(ClientboundEntityEventPacket.class));
         a.log.clear();
         a.send(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
-        a.expect("Wieder am Leben", () -> a.got(ClientboundRespawnPacket.class) && a.got(ClientboundPlayerPositionPacket.class) && a.health == 20);
+        a.expect("Alive again", () -> a.got(ClientboundRespawnPacket.class) && a.got(ClientboundPlayerPositionPacket.class) && a.health == 20);
 
-        OUT.println("Sprengung");
+        OUT.println("Explosion");
         a.command("gamemode creative");
-        a.expect("Kreativmodus", () -> a.mode == GameType.CREATIVE);
-        a.command("tp Gegner ~ ~ ~8");
+        a.expect("Creative mode", () -> a.mode == GameType.CREATIVE);
+        a.command("tp Rival ~ ~ ~8");
         a.log.clear();
         var bomb = new BlockPos(BlockPos.containing(a.pos).getX() + 3, y - 1, BlockPos.containing(a.pos).getZ());
         a.give(36, stack(Items.TNT, 1));
         a.give(37, stack(Items.FLINT_AND_STEEL, 1));
         a.hold(0);
         a.use(bomb, Direction.UP);
-        a.expect("Sprengstoff steht", () -> a.is(bomb.above(), Blocks.TNT));
+        a.expect("TNT stands", () -> a.is(bomb.above(), Blocks.TNT));
         a.hold(1);
         a.use(bomb.above(), Direction.UP);
-        a.expect("Sprengstoff brennt", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.TNT));
+        a.expect("TNT is lit", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.TNT));
         boolean boom = a.await(() -> a.got(ClientboundExplodePacket.class), 6000);
-        check(boom && a.block(bomb).isAir(), "Explosion reisst ein Loch");
+        check(boom && a.block(bomb).isAir(), "Explosion tears a hole");
         a.command("setblock " + (bomb.getX()) + " " + (y + 6) + " " + bomb.getZ() + " sand");
-        a.expect("Sand faellt", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.FALLING_BLOCK) || a.is(bomb.below(1), Blocks.SAND));
+        a.expect("Sand falls", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.FALLING_BLOCK) || a.is(bomb.below(1), Blocks.SAND));
 
-        a.connection.disconnect(Component.literal("bis gleich"));
+        a.connection.disconnect(Component.literal("see you soon"));
         CLIENTS.remove(a);
-        b.expect("B sieht A gehen", () -> b.got(ClientboundPlayerInfoRemovePacket.class) && b.told("verlassen") && !b.entities.containsKey(a.entityId));
-        var again = join(host, port, "Pruefer", 5);
+        b.expect("B sees A leave", () -> b.got(ClientboundPlayerInfoRemovePacket.class) && b.told("left the game") && !b.entities.containsKey(a.entityId));
+        var again = join(host, port, "Checker", 5);
         enter(again);
-        again.command("kick Gegner Genug geprüft");
+        again.command("kick Rival Checked enough");
         b.await(() -> b.closed != null, 3000);
-        check(b.closed != null && b.closed.contains("Genug geprüft"), "B wurde getrennt: " + b.closed);
+        check(b.closed != null && b.closed.contains("Checked enough"), "B was disconnected: " + b.closed);
         summary(again, a, b);
     }
 
-    /** Wirkungen und Geschosse. Sollwerte stammen aus den Klassen des Clients. */
+    /** Effects and projectiles. Expected values come from the classes of the client. */
     static void magic(String host, int port) throws Exception {
-        var a = join(host, port, "Pruefer", 5);
+        var a = join(host, port, "Checker", 5);
         enter(a);
-        var b = join(host, port, "Ziel", 5);
+        var b = join(host, port, "Target", 5);
         enter(b);
         var home = a.pos;
         int y = BlockPos.containing(home).getY();
-        a.expect("A sieht B", () -> a.entities.containsKey(b.entityId));
+        a.expect("A sees B", () -> a.entities.containsKey(b.entityId));
 
-        OUT.println("Alle Wirkungen und ihre Zuschlaege");
+        OUT.println("All effects and their modifiers");
         var wrong = new TreeSet<String>();
         int[] compared = {0, 0};
         for (var effect : BuiltInRegistries.MOB_EFFECT) {
@@ -942,7 +942,7 @@ public final class ClientCheck {
             a.command("effect give @s " + name + " 30 1");
             boolean told = a.await(() -> a.effect(holder) != null && a.shown(a.entityId, 10) != null, 3000);
             if (!told || a.effect(holder).getEffectAmplifier() != 1 || a.effect(holder).getEffectDurationTicks() != 600) {
-                wrong.add(name + " kommt nicht an");
+                wrong.add(name + " does not arrive");
                 continue;
             }
             compared[0]++;
@@ -957,60 +957,60 @@ public final class ClientCheck {
                     }
                 }
                 boolean same = found.stream().anyMatch(m -> m.id().equals(modifier.id()) && m.operation() == modifier.operation() && Math.abs(m.amount() - modifier.amount()) < 1e-6);
-                if (!same) wrong.add(name + ": " + modifier + " statt " + found);
+                if (!same) wrong.add(name + ": " + modifier + " instead of " + found);
             });
             var colors = (List<?>) a.shown(a.entityId, 10);
-            if (colors.size() != 1) wrong.add(name + " zeigt " + colors.size() + " Teilchenarten");
+            if (colors.size() != 1) wrong.add(name + " shows " + colors.size() + " particle types");
             a.command("effect clear @s " + name);
-            if (!a.await(() -> a.got(ClientboundRemoveMobEffectPacket.class) && ((List<?>) a.shown(a.entityId, 10)).isEmpty(), 3000)) wrong.add(name + " bleibt");
+            if (!a.await(() -> a.got(ClientboundRemoveMobEffectPacket.class) && ((List<?>) a.shown(a.entityId, 10)).isEmpty(), 3000)) wrong.add(name + " stays");
         }
-        check(wrong.isEmpty(), compared[0] + " Wirkungen und " + compared[1] + " Zuschlaege stimmen mit dem Client ueberein" + (wrong.isEmpty() ? "" : ", ausser " + wrong));
+        check(wrong.isEmpty(), compared[0] + " effects and " + compared[1] + " modifiers match the client" + (wrong.isEmpty() ? "" : ", except " + wrong));
 
-        OUT.println("Speisen und Traenke");
+        OUT.println("Food and potions");
         a.command("effect give @s instant_health 1 4");
         a.take("golden_apple 2", Items.GOLDEN_APPLE);
         a.log.clear();
         a.useItem();
-        a.expect("Goldener Apfel: Regeneration und zusaetzliche Herzen", () -> a.effect(MobEffects.REGENERATION) != null
+        a.expect("Golden apple: regeneration and extra hearts", () -> a.effect(MobEffects.REGENERATION) != null
             && a.effect(MobEffects.REGENERATION).getEffectAmplifier() == 1 && a.effect(MobEffects.ABSORPTION) != null && Float.valueOf(4).equals(a.shown(a.entityId, 17)));
-        a.command("effect give Ziel strength 60 4");
-        a.command("tp Ziel Pruefer");
-        b.expect("B steht bei A", () -> b.pos.distanceTo(a.pos) < 0.1);
+        a.command("effect give Target strength 60 4");
+        a.command("tp Target Checker");
+        b.expect("B stands next to A", () -> b.pos.distanceTo(a.pos) < 0.1);
         Thread.sleep(900);
         a.log.clear();
         b.send(new ServerboundAttackPacket(a.entityId));
-        a.expect("Staerke V trifft fuer 16: erst die zusaetzlichen, dann echte Herzen", () -> Float.valueOf(0).equals(a.shown(a.entityId, 17)) && a.health == 8);
-        a.command("effect clear Ziel");
+        a.expect("Strength V hits for 16: first the extra hearts, then real ones", () -> Float.valueOf(0).equals(a.shown(a.entityId, 17)) && a.health == 8);
+        a.command("effect clear Target");
         a.command("effect clear");
         a.take("milk_bucket", Items.MILK_BUCKET);
         a.log.clear();
         a.command("effect give @s poison infinite");
         a.command("effect give @s invisibility 60");
-        a.expect("Unsichtbar fuer andere", () -> b.shown(a.entityId, 0) instanceof Byte flags && (flags & 0x20) != 0);
-        a.expect("Gift schadet", () -> a.effect(MobEffects.POISON) != null && a.effect(MobEffects.POISON).getEffectDurationTicks() == -1 && a.got(ClientboundDamageEventPacket.class));
+        a.expect("Invisible to others", () -> b.shown(a.entityId, 0) instanceof Byte flags && (flags & 0x20) != 0);
+        a.expect("Poison hurts", () -> a.effect(MobEffects.POISON) != null && a.effect(MobEffects.POISON).getEffectDurationTicks() == -1 && a.got(ClientboundDamageEventPacket.class));
         a.log.clear();
         a.useItem();
-        a.expect("Milch hebt alles auf", () -> a.inventory[36].is(Items.BUCKET) && a.last(ClientboundRemoveMobEffectPacket.class, p -> p.effect().equals(MobEffects.POISON)) != null);
-        a.expect("Wieder sichtbar", () -> b.shown(a.entityId, 0) instanceof Byte flags && (flags & 0x20) == 0);
+        a.expect("Milk removes everything", () -> a.inventory[36].is(Items.BUCKET) && a.last(ClientboundRemoveMobEffectPacket.class, p -> p.effect().equals(MobEffects.POISON)) != null);
+        a.expect("Visible again", () -> b.shown(a.entityId, 0) instanceof Byte flags && (flags & 0x20) == 0);
         a.take("potion[potion_contents=swiftness]", Items.POTION);
-        check(a.inventory[36].getOrDefault(DataComponents.POTION_CONTENTS, PotionContents.EMPTY).is(Potions.SWIFTNESS), "Trank der Schnelligkeit");
+        check(a.inventory[36].getOrDefault(DataComponents.POTION_CONTENTS, PotionContents.EMPTY).is(Potions.SWIFTNESS), "Potion of swiftness");
         a.log.clear();
         a.useItem();
-        a.expect("Trank wirkt drei Minuten und laesst die Flasche zurueck", () -> a.effect(MobEffects.SPEED) != null && a.effect(MobEffects.SPEED).getEffectDurationTicks() == 3600
+        a.expect("Potion lasts three minutes and leaves the bottle behind", () -> a.effect(MobEffects.SPEED) != null && a.effect(MobEffects.SPEED).getEffectDurationTicks() == 3600
             && a.inventory[36].is(Items.GLASS_BOTTLE));
         a.command("effect give @s speed 30 4");
-        a.expect("Tempo V", () -> a.effect(MobEffects.SPEED).getEffectAmplifier() == 4);
+        a.expect("Speed V", () -> a.effect(MobEffects.SPEED).getEffectAmplifier() == 4);
         a.log.clear();
         a.walk(0, -0.55, 20);
-        check(!a.got(ClientboundPlayerPositionPacket.class), "Mit Tempo V darf man schneller laufen");
+        check(!a.got(ClientboundPlayerPositionPacket.class), "With speed V one may run faster");
         a.command("effect clear");
         a.command("effect give @s instant_health 1 4");
         a.command("tp " + home.x + " " + home.y + " " + home.z);
-        a.expect("Wieder am Anfang und gesund", () -> a.pos.distanceTo(home) < 0.01 && a.health == 20);
+        a.expect("Back at the start and healthy", () -> a.pos.distanceTo(home) < 0.01 && a.health == 20);
 
-        OUT.println("Pfeil und Bogen");
-        a.command("tp Ziel ~ ~ ~10");
-        b.expect("B steht zehn Bloecke entfernt", () -> Math.abs(b.pos.z - a.pos.z - 10) < 0.01);
+        OUT.println("Bow and arrow");
+        a.command("tp Target ~ ~ ~10");
+        b.expect("B stands ten blocks away", () -> Math.abs(b.pos.z - a.pos.z - 10) < 0.01);
         a.take("bow", Items.BOW);
         a.look(0, 0);
         a.log.clear();
@@ -1018,79 +1018,79 @@ public final class ClientCheck {
         Thread.sleep(300);
         a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
         Thread.sleep(200);
-        check(a.entities.values().stream().noneMatch(e -> e.getType() == EntityTypes.ARROW), "Ohne Pfeile kein Schuss");
+        check(a.entities.values().stream().noneMatch(e -> e.getType() == EntityTypes.ARROW), "No shot without arrows");
         a.command("give @s arrow 5");
-        a.expect("Pfeile erhalten", () -> a.count(Items.ARROW) == 5);
+        a.expect("Arrows received", () -> a.count(Items.ARROW) == 5);
         b.log.clear();
         a.useItem();
         Thread.sleep(1200);
-        b.expect("B sieht das Spannen", () -> b.shown(a.entityId, 8) instanceof Byte flags && (flags & 1) == 1);
+        b.expect("B sees the bow being drawn", () -> b.shown(a.entityId, 8) instanceof Byte flags && (flags & 1) == 1);
         a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
-        a.expect("Pfeil fliegt und kennt seinen Schuetzen", () -> a.last(ClientboundAddEntityPacket.class, p -> p.getType() == EntityTypes.ARROW && p.getData() == a.entityId
+        a.expect("Arrow flies and knows its shooter", () -> a.last(ClientboundAddEntityPacket.class, p -> p.getType() == EntityTypes.ARROW && p.getData() == a.entityId
             && Math.abs(p.getMovement().length() - 3) < 0.15) != null);
-        a.expect("Voll gespannt ist der Treffer kritisch", () -> b.health >= 10 && b.health <= 14);
-        a.expect("Trefferklang beim Schuetzen", () -> a.last(ClientboundGameEventPacket.class, p -> p.getEvent() == ClientboundGameEventPacket.PLAY_ARROW_HIT_SOUND) != null);
-        OUT.println("  Schaden: " + (20 - b.health));
-        a.expect("Ein Pfeil verbraucht, der Bogen abgenutzt", () -> a.count(Items.ARROW) == 4 && a.inventory[36].getDamageValue() == 1);
-        a.expect("Der Pfeil ist weg", () -> a.entities.values().stream().noneMatch(e -> e.getType() == EntityTypes.ARROW));
+        a.expect("Fully drawn, the hit is critical", () -> b.health >= 10 && b.health <= 14);
+        a.expect("Hit sound for the shooter", () -> a.last(ClientboundGameEventPacket.class, p -> p.getEvent() == ClientboundGameEventPacket.PLAY_ARROW_HIT_SOUND) != null);
+        OUT.println("  Damage: " + (20 - b.health));
+        a.expect("One arrow used, the bow worn", () -> a.count(Items.ARROW) == 4 && a.inventory[36].getDamageValue() == 1);
+        a.expect("The arrow is gone", () -> a.entities.values().stream().noneMatch(e -> e.getType() == EntityTypes.ARROW));
         a.look(90, 40);
         a.log.clear();
         a.useItem();
         Thread.sleep(600);
         a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
-        a.expect("Pfeil steckt im Boden", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.ARROW && Boolean.TRUE.equals(a.shown(e.getId(), 10))));
+        a.expect("Arrow sticks in the ground", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.ARROW && Boolean.TRUE.equals(a.shown(e.getId(), 10))));
         var arrow = a.entities.values().stream().filter(e -> e.getType() == EntityTypes.ARROW).findFirst().orElseThrow();
         var rest = a.last(ClientboundEntityPositionSyncPacket.class, p -> p.id() == arrow.getId()).position().endPosition();
-        check(a.count(Items.ARROW) == 3 && Math.abs(rest.y - y) < 0.1 && rest.x < a.pos.x - 0.5, "Er steckt an der Oberflaeche: " + rest);
+        check(a.count(Items.ARROW) == 3 && Math.abs(rest.y - y) < 0.1 && rest.x < a.pos.x - 0.5, "It sticks at the surface: " + rest);
         a.command("tp " + rest.x + " " + y + " " + rest.z);
-        a.expect("Und laesst sich aufheben", () -> a.count(Items.ARROW) == 4 && a.last(ClientboundTakeItemEntityPacket.class, p -> p.getItemId() == arrow.getId()) != null && !a.entities.containsKey(arrow.getId()));
+        a.expect("And can be picked up", () -> a.count(Items.ARROW) == 4 && a.last(ClientboundTakeItemEntityPacket.class, p -> p.getItemId() == arrow.getId()) != null && !a.entities.containsKey(arrow.getId()));
 
-        OUT.println("Geworfenes");
+        OUT.println("Thrown items");
         a.command("tp " + home.x + " " + home.y + " " + home.z);
-        a.expect("Zurueck", () -> a.pos.distanceTo(home) < 0.01);
+        a.expect("Back", () -> a.pos.distanceTo(home) < 0.01);
         a.take("snowball 3", Items.SNOWBALL);
         a.look(0, -5);
         a.log.clear();
         float healthy = b.health;
         a.useItem();
-        a.expect("Schneeball fliegt und zerplatzt an B", () -> a.last(ClientboundAddEntityPacket.class, p -> p.getType() == EntityTypes.SNOWBALL && p.getData() == a.entityId) != null
+        a.expect("Snowball flies and bursts on B", () -> a.last(ClientboundAddEntityPacket.class, p -> p.getType() == EntityTypes.SNOWBALL && p.getData() == a.entityId) != null
             && a.last(ClientboundEntityEventPacket.class, p -> true) != null && a.count(Items.SNOWBALL) == 2);
-        check(b.health >= healthy, "Er tut nicht weh");
+        check(b.health >= healthy, "It does not hurt");
         var bottle = PotionContents.createItemStack(Items.SPLASH_POTION, Potions.STRONG_HEALING).get(DataComponents.POTION_CONTENTS);
         a.take("splash_potion[potion_contents=strong_healing]", Items.SPLASH_POTION);
-        a.command("tp Ziel Pruefer");
-        b.expect("B steht bei A", () -> b.pos.distanceTo(a.pos) < 0.1);
-        a.command("effect give Ziel instant_health 1 4");
-        b.expect("B gesund", () -> b.health == 20);
-        a.command("effect give Ziel instant_damage 1 1");
-        b.expect("B verletzt", () -> b.health == 8);
+        a.command("tp Target Checker");
+        b.expect("B stands next to A", () -> b.pos.distanceTo(a.pos) < 0.1);
+        a.command("effect give Target instant_health 1 4");
+        b.expect("B healthy", () -> b.health == 20);
+        a.command("effect give Target instant_damage 1 1");
+        b.expect("B injured", () -> b.health == 8);
         float weak = b.health;
         a.look(0, 90);
         a.log.clear();
         a.useItem();
-        a.expect("Trank zerbricht in der Farbe, die der Client berechnet", () -> a.last(ClientboundLevelEventPacket.class, p -> p.getType() == 2007 && p.getData() == bottle.getColor()) != null);
-        b.expect("Und heilt B von " + weak, () -> b.health >= Math.min(20, weak + 7));
+        a.expect("Potion shatters in the color the client calculates", () -> a.last(ClientboundLevelEventPacket.class, p -> p.getType() == 2007 && p.getData() == bottle.getColor()) != null);
+        b.expect("And heals B from " + weak, () -> b.health >= Math.min(20, weak + 7));
         a.take("splash_potion[potion_contents=long_fire_resistance]", Items.SPLASH_POTION);
         a.log.clear();
         a.useItem();
-        a.expect("Feuerschutz wirkt nach Abstand", () -> a.effect(MobEffects.FIRE_RESISTANCE) != null && a.effect(MobEffects.FIRE_RESISTANCE).getEffectDurationTicks() > 7000);
-        OUT.println("  Dauer: " + a.effect(MobEffects.FIRE_RESISTANCE).getEffectDurationTicks() + " von 9600 Ticks");
+        a.expect("Fire resistance depends on distance", () -> a.effect(MobEffects.FIRE_RESISTANCE) != null && a.effect(MobEffects.FIRE_RESISTANCE).getEffectDurationTicks() > 7000);
+        OUT.println("  Duration: " + a.effect(MobEffects.FIRE_RESISTANCE).getEffectDurationTicks() + " of 9600 ticks");
         a.log.clear();
         a.command("setblock ~ ~ ~ lava");
         Thread.sleep(700);
-        check(a.health == 20 && !a.got(ClientboundDamageEventPacket.class) && a.shown(a.entityId, 0) instanceof Byte flags && (flags & 1) != 0, "Lava zuendet an, schadet aber nicht");
+        check(a.health == 20 && !a.got(ClientboundDamageEventPacket.class) && a.shown(a.entityId, 0) instanceof Byte flags && (flags & 1) != 0, "Lava ignites but does no damage");
         a.command("setblock ~ ~ ~ water");
-        a.expect("Wasser loescht", () -> a.shown(a.entityId, 0) instanceof Byte flags && (flags & 1) == 0);
+        a.expect("Water extinguishes", () -> a.shown(a.entityId, 0) instanceof Byte flags && (flags & 1) == 0);
         a.command("setblock ~ ~ ~ air");
         a.command("effect clear");
-        a.command("effect clear Ziel");
+        a.command("effect clear Target");
         Thread.sleep(200);
-        a.command("tp Ziel ~8 ~ ~");
+        a.command("tp Target ~8 ~ ~");
         a.take("experience_bottle", Items.EXPERIENCE_BOTTLE);
         a.look(0, 90);
         a.log.clear();
         a.useItem();
-        a.expect("Erfahrung aus der Flasche", () -> a.last(ClientboundSetExperiencePacket.class, p -> p.getTotalExperience() >= 3 && p.getTotalExperience() <= 11) != null);
+        a.expect("Experience from the bottle", () -> a.last(ClientboundSetExperiencePacket.class, p -> p.getTotalExperience() >= 3 && p.getTotalExperience() <= 11) != null);
         a.command("effect give @s water_breathing 5");
         a.command("effect give @s instant_health 1 4");
         a.take("ender_pearl 2", Items.ENDER_PEARL);
@@ -1099,50 +1099,50 @@ public final class ClientCheck {
         a.log.clear();
         a.useItem();
         a.useItem();
-        a.expect("Perle geworfen, die zweite ist gesperrt", () -> a.last(ClientboundCooldownPacket.class, p -> p.duration() == 20 && p.cooldownGroup().getPath().equals("ender_pearl")) != null);
-        a.expect("Zum Aufschlag versetzt", () -> a.pos.z > home.z + 10 && Math.abs(a.pos.y - y) < 0.3);
-        a.expect("Das kostet fuenf Lebenspunkte", () -> a.health >= 15 && a.health < 17 && a.last(ClientboundDamageEventPacket.class, p -> p.sourceType().is(net.minecraft.world.damagesource.DamageTypes.ENDER_PEARL)) != null);
-        OUT.println("  Gesundheit: " + a.health);
-        check(a.count(Items.ENDER_PEARL) == 1, "Nur eine Perle verbraucht, Landung bei " + a.pos);
+        a.expect("Pearl thrown, the second one is on cooldown", () -> a.last(ClientboundCooldownPacket.class, p -> p.duration() == 20 && p.cooldownGroup().getPath().equals("ender_pearl")) != null);
+        a.expect("Teleported to the point of impact", () -> a.pos.z > home.z + 10 && Math.abs(a.pos.y - y) < 0.3);
+        a.expect("That costs five health points", () -> a.health >= 15 && a.health < 17 && a.last(ClientboundDamageEventPacket.class, p -> p.sourceType().is(net.minecraft.world.damagesource.DamageTypes.ENDER_PEARL)) != null);
+        OUT.println("  Health: " + a.health);
+        check(a.count(Items.ENDER_PEARL) == 1, "Only one pearl used, landing at " + a.pos);
 
-        OUT.println("Tod durch einen Pfeil");
+        OUT.println("Death by an arrow");
         a.command("tp " + home.x + " " + home.y + " " + home.z);
-        a.command("tp Ziel " + home.x + " " + home.y + " " + (home.z + 6));
-        a.command("effect give Ziel speed infinite 2");
-        a.command("effect give Ziel instant_damage 1 1");
-        b.expect("Ziel geschwaecht", () -> b.health > 0 && b.health <= 10);
+        a.command("tp Target " + home.x + " " + home.y + " " + (home.z + 6));
+        a.command("effect give Target speed infinite 2");
+        a.command("effect give Target instant_damage 1 1");
+        b.expect("Target weakened", () -> b.health > 0 && b.health <= 10);
         a.take("bow", Items.BOW);
         a.command("enchant @s power 5");
         a.command("enchant @s flame 1");
         a.command("give @s arrow 5");
-        a.expect("Bogen verzaubert", () -> a.inventory[36].isEnchanted() && a.count(Items.ARROW) == 5);
+        a.expect("Bow enchanted", () -> a.inventory[36].isEnchanted() && a.count(Items.ARROW) == 5);
         a.look(0, 0);
         b.log.clear();
         a.useItem();
         Thread.sleep(1200);
         a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
-        b.expect("Staerke V erlegt mit einem Schuss", () -> b.got(ClientboundPlayerCombatKillPacket.class));
+        b.expect("Power V kills with one shot", () -> b.got(ClientboundPlayerCombatKillPacket.class));
         String message = b.last(ClientboundPlayerCombatKillPacket.class, p -> true).message().getString();
-        check(message.equals("Ziel was shot by Pruefer"), "Todesmeldung: " + message);
+        check(message.equals("Target was shot by Checker"), "Death message: " + message);
         b.log.clear();
         b.send(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
-        b.expect("Nach dem Tod ohne Wirkung", () -> b.got(ClientboundRespawnPacket.class) && b.health == 20 && !b.got(ClientboundUpdateMobEffectPacket.class));
+        b.expect("No effects after death", () -> b.got(ClientboundRespawnPacket.class) && b.health == 20 && !b.got(ClientboundUpdateMobEffectPacket.class));
         summary(a, b);
     }
 
     static void summary(Client... clients) {
         var all = new TreeMap<String, Integer>();
         for (var client : clients) client.seen.forEach((k, v) -> all.merge(k.replace("Clientbound", "").replace("Packet", ""), v, Integer::sum));
-        OUT.println("Dekodierte Pakete: " + all);
+        OUT.println("Decoded packets: " + all);
     }
 
-    /** Reist durch natuerliches Gelaende und dekodiert dabei moeglichst viele Chunks. */
+    /** Travels through natural terrain and decodes as many chunks as possible along the way. */
     static void tour(String host, int port, int wanted) throws Exception {
-        OUT.println("Rundreise");
-        var a = join(host, port, "Reisender", 8);
+        OUT.println("Round trip");
+        var a = join(host, port, "Traveler", 8);
         enter(a);
         a.command("gamemode spectator");
-        a.expect("Zuschauermodus", () -> a.mode == GameType.SPECTATOR);
+        a.expect("Spectator mode", () -> a.mode == GameType.SPECTATOR);
         var kinds = new TreeSet<String>();
         var biomes = new TreeSet<String>();
         var done = new HashSet<Long>();
@@ -1161,20 +1161,20 @@ public final class ClientCheck {
             a.await(() -> a.chunks.size() >= 289, 6000);
         }
         double seconds = (System.nanoTime() - start) / 1e9;
-        check(done.size() >= wanted, done.size() + " Chunks in " + String.format("%.1f", seconds) + " s geprueft, " + a.bytesInChunks / Math.max(1, done.size()) + " Bytes je Chunk");
-        OUT.println("  " + kinds.size() + " Blockarten: " + kinds);
-        OUT.println("  " + biomes.size() + " Biome: " + biomes);
+        check(done.size() >= wanted, done.size() + " chunks in " + String.format("%.1f", seconds) + " s checked, " + a.bytesInChunks / Math.max(1, done.size()) + " bytes per chunk");
+        OUT.println("  " + kinds.size() + " Block types: " + kinds);
+        OUT.println("  " + biomes.size() + " Biomes: " + biomes);
         summary(a);
     }
 
-    /** Verschluesselte Anmeldung gegen eine Attrappe des Anmeldedienstes auf dem Anschluss `port + 1000`. */
+    /** Encrypted login against a mock of the login service on port `port + 1000`. */
     static void crypto(String host, int port) throws Exception {
-        OUT.println("Verschluesselte Anmeldung");
+        OUT.println("Encrypted login");
         var asked = new ConcurrentLinkedQueue<String>();
         var service = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress("127.0.0.1", port + 1000), 0);
         service.createContext("/session/minecraft/hasJoined", exchange -> {
             asked.add(exchange.getRequestURI().getQuery());
-            boolean known = exchange.getRequestURI().getQuery().contains("username=Bekannt&");
+            boolean known = exchange.getRequestURI().getQuery().contains("username=Known&");
             byte[] body = known ? """
                 {"id":"0123456789abcdef0123456789abcdef","name":"Bekannt","properties":[{"name":"textures","value":"QUJD","signature":"REVG"}]}
                 """.getBytes() : new byte[0];
@@ -1183,38 +1183,38 @@ public final class ClientCheck {
             exchange.close();
         });
         service.start();
-        var b = join(host, port, "Bekannt", 3);
+        var b = join(host, port, "Known", 3);
         enter(b);
-        check(asked.contains("username=Bekannt&serverId=" + b.serverHash), "Pruefsumme der Sitzung stimmt mit der des Clients ueberein");
-        check(b.profile.id().toString().equals("01234567-89ab-cdef-0123-456789abcdef"), "Kennung vom Anmeldedienst: " + b.profile.id());
-        check(b.profile.properties().get("textures").stream().anyMatch(p -> p.value().equals("QUJD") && "REVG".equals(p.signature())), "Aussehen vom Anmeldedienst");
-        b.send(new ServerboundChatPacket("Hallo", Instant.now(), 0L, Optional.empty(), new LastSeenMessages.Update(0, new BitSet(20), (byte) 0)));
-        b.expect("Chat ueber die verschluesselte Verbindung", () -> b.told("Hallo"));
-        // Wer mit einem Konto spielt, meldet einen Schluessel an und signiert damit.
+        check(asked.contains("username=Known&serverId=" + b.serverHash), "Session hash matches the client's");
+        check(b.profile.id().toString().equals("01234567-89ab-cdef-0123-456789abcdef"), "ID from the login service: " + b.profile.id());
+        check(b.profile.properties().get("textures").stream().anyMatch(p -> p.value().equals("QUJD") && "REVG".equals(p.signature())), "Skin from the login service");
+        b.send(new ServerboundChatPacket("Hello", Instant.now(), 0L, Optional.empty(), new LastSeenMessages.Update(0, new BitSet(20), (byte) 0)));
+        b.expect("Chat over the encrypted connection", () -> b.told("Hello"));
+        // Whoever plays with an account registers a key and signs with it.
         var generator = java.security.KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
         var key = new net.minecraft.world.entity.player.ProfilePublicKey.Data(Instant.now().plusSeconds(3600), generator.generateKeyPair().getPublic(), new byte[512]);
         b.send(new net.minecraft.network.protocol.game.ServerboundChatSessionUpdatePacket(new net.minecraft.network.chat.RemoteChatSession.Data(UUID.randomUUID(), key)));
         var signature = new net.minecraft.network.chat.MessageSignature(new byte[256]);
         var seen = new LastSeenMessages.Update(0, new BitSet(20), (byte) 0);
-        b.send(new ServerboundChatPacket("Mit Unterschrift", Instant.now(), 5L, Optional.of(signature), seen));
-        b.expect("Signierte Nachricht", () -> b.told("Mit Unterschrift"));
+        b.send(new ServerboundChatPacket("With signature", Instant.now(), 5L, Optional.of(signature), seen));
+        b.expect("Signed message", () -> b.told("With signature"));
         var signed = new net.minecraft.commands.arguments.ArgumentSignatures(java.util.List.of(new net.minecraft.commands.arguments.ArgumentSignatures.Entry("action", signature)));
-        b.send(new net.minecraft.network.protocol.game.ServerboundChatCommandSignedPacket("me winkt", Instant.now(), 5L, signed, seen));
-        b.expect("Signierter Befehl", () -> b.told("winkt"));
+        b.send(new net.minecraft.network.protocol.game.ServerboundChatCommandSignedPacket("me waves", Instant.now(), 5L, signed, seen));
+        b.expect("Signed command", () -> b.told("waves"));
         b.send(new net.minecraft.network.protocol.game.ServerboundChatAckPacket(2));
-        b.send(new ServerboundChatPacket("Noch da", Instant.now(), 6L, Optional.empty(), seen));
-        b.expect("Danach geht das Spiel weiter", () -> b.closed == null && b.told("Noch da"));
-        var a = join(host, port, "Unbekannt", 5);
+        b.send(new ServerboundChatPacket("Still there", Instant.now(), 6L, Optional.empty(), seen));
+        b.expect("The game continues afterwards", () -> b.closed == null && b.told("Still there"));
+        var a = join(host, port, "Unknown", 5);
         a.await(() -> a.closed != null || a.playing, 20000);
-        check(!a.playing && a.closed != null && a.seen.containsKey("ClientboundLoginDisconnectPacket"), "Ablehnung kam lesbar an: " + a.closed);
+        check(!a.playing && a.closed != null && a.seen.containsKey("ClientboundLoginDisconnectPacket"), "Rejection arrived readable: " + a.closed);
     }
 
-    /** Liest die gespeicherte Welt mit den Klassen der Installation und vergleicht sie mit dem, was der Client sieht. */
+    /** Reads the saved world with the classes of the installation and compares it with what the client sees. */
     static void save(Path original, Client client) throws Exception {
-        OUT.println("Gespeicherte Welt");
-        // Auf einer Kopie, denn das Oeffnen einer Regionsdatei kann sie veraendern.
-        var world = Files.createTempDirectory(Path.of("").toAbsolutePath(), "welt");
+        OUT.println("Saved world");
+        // On a copy, because opening a region file can change it.
+        var world = Files.createTempDirectory(Path.of("").toAbsolutePath(), "world");
         try (var files = Files.walk(original)) {
             for (var file : files.toList()) {
                 var target = world.resolve(original.relativize(file).toString());
@@ -1224,14 +1224,14 @@ public final class ClientCheck {
         }
         var ops = client.registries.createSerializationContext(NbtOps.INSTANCE);
         var root = NbtIo.readCompressed(world.resolve("level.dat"), NbtAccounter.unlimitedHeap());
-        check(root.getCompound("Data").isPresent(), "level.dat lesbar");
+        check(root.getCompound("Data").isPresent(), "level.dat readable");
         var region = world.resolve("dimensions/minecraft/overworld/region");
         int chunks = 0, sections = 0, compared = 0, lights = 0;
         var entities = new TreeMap<String, Integer>();
         var height = LevelHeightAccessor.create(-64, 384);
         try (var files = Files.list(region)) {
             for (Path file : files.toList()) {
-                var info = new RegionStorageInfo("pruefung", Level.OVERWORLD, "chunk");
+                var info = new RegionStorageInfo("check", Level.OVERWORLD, "chunk");
                 try (var data = new RegionFile(info, file, region, false)) {
                     for (int i = 0; i < 1024; i++) {
                         String[] parts = file.getFileName().toString().split("\\.");
@@ -1241,7 +1241,7 @@ public final class ClientCheck {
                             var chunk = SerializableChunkData.parse(height, client.containers, NbtIo.read(in));
                             chunks++;
                             if (!chunk.chunkPos().equals(pos) || !chunk.chunkStatus().toString().contains("full") || !chunk.lightCorrect()) problem("Chunk " + pos + ": " + chunk.chunkStatus());
-                            if (chunk.heightmaps().size() < 3) problem("Hoehenkarten: " + chunk.heightmaps().keySet());
+                            if (chunk.heightmaps().size() < 3) problem("Height maps: " + chunk.heightmaps().keySet());
                             var seen = client.chunks.get(ChunkPos.pack(pos.x(), pos.z()));
                             for (var section : chunk.sectionData()) {
                                 if (section.skyLight() != null || section.blockLight() != null) lights++;
@@ -1252,7 +1252,7 @@ public final class ClientCheck {
                                 var other = seen[section.y() + 4];
                                 for (int j = 0; j < 4096; j++) {
                                     var x = section.chunkSection().getBlockState(j & 15, j >> 8, j >> 4 & 15);
-                                    if (x != other.getBlockState(j & 15, j >> 8, j >> 4 & 15)) { problem("Chunk " + pos + " weicht ab: " + x); break; }
+                                    if (x != other.getBlockState(j & 15, j >> 8, j >> 4 & 15)) { problem("Chunk " + pos + " differs: " + x); break; }
                                 }
                             }
                             for (var tag : chunk.blockEntities()) {
@@ -1260,7 +1260,7 @@ public final class ClientCheck {
                                 entities.merge(id, 1, Integer::sum);
                                 for (var entry : tag.getListOrEmpty("Items")) {
                                     var parsed = ItemStack.CODEC.parse(ops, entry);
-                                    if (parsed.isError()) problem("Inhalt von " + id + ": " + parsed.error().get().message());
+                                    if (parsed.isError()) problem("Contents of " + id + ": " + parsed.error().get().message());
                                 }
                             }
                         }
@@ -1268,21 +1268,21 @@ public final class ClientCheck {
                 }
             }
         }
-        check(chunks > 0 && compared > 1000, chunks + " Chunks mit " + sections + " Abschnitten gelesen, " + compared + " davon Block fuer Block verglichen, " + lights + " mit Licht");
-        check(entities.size() >= 2, "Zusatzdaten: " + entities);
+        check(chunks > 0 && compared > 1000, chunks + " chunks with " + sections + " sections read, " + compared + " of them compared block by block, " + lights + " with light");
+        check(entities.size() >= 2, "Additional data: " + entities);
         try (var files = Files.list(world.resolve("players/data"))) {
             for (Path file : files.filter(f -> f.toString().endsWith(".dat")).toList()) {
                 var tag = NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap());
                 int read = 0;
                 for (var entry : tag.getListOrEmpty("Inventory")) {
                     var parsed = ItemStack.CODEC.parse(ops, entry);
-                    if (parsed.isError()) problem("Gegenstand " + entry + ": " + parsed.error().get().message());
+                    if (parsed.isError()) problem("Item " + entry + ": " + parsed.error().get().message());
                     else if (parsed.getOrThrow().is(Items.DIAMOND_SWORD)) {
-                        check(client.encode(parsed.getOrThrow()).equals(client.encode(client.inventory[39])), "Schwert in player.dat vollstaendig: " + entry);
+                        check(client.encode(parsed.getOrThrow()).equals(client.encode(client.inventory[39])), "Sword in player.dat complete: " + entry);
                     }
                     read++;
                 }
-                check(tag.getListOrEmpty("Pos").size() == 3 && read > 0, "player.dat: " + read + " Gegenstaende gelesen");
+                check(tag.getListOrEmpty("Pos").size() == 3 && read > 0, "player.dat: " + read + " items read");
             }
         }
     }

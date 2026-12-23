@@ -1,9 +1,9 @@
-//! Dichtefunktionen: die Rechenvorschriften, aus denen Gelaende und Klima entstehen.
+//! Density functions: the rules from which terrain and climate arise.
 //!
-//! Sie stehen als Baum in den Spieldaten und werden beim Start in [`Function`] uebersetzt.
-//! Auswerten lassen sie sich an einem Punkt oder ueber ein ganzes Raster. Zwischenwerte,
-//! die mehrere Vorschriften teilen, haelt ein [`Context`] fest. Er entscheidet mit, auf
-//! welchem der beiden Wege ein Wert entsteht, und damit auch ueber dessen letzte Stelle.
+//! They are stored as a tree in the game data and are compiled into [`Function`] at startup. They
+//! can be evaluated at a point or over a whole grid. Intermediate values shared by several rules
+//! are held by a [`Context`]. It helps decide in which of the two ways a value is produced, and
+//! thereby also its last digit.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,7 +64,7 @@ enum Node {
         shift: Box<[Node; 2]>,
         lift: Option<Box<Node>>,
     },
-    /// Verschiebung in z, gelesen mit vertauschten Achsen
+    /// Shift in z, read with swapped axes
     Swapped(Arc<Layers>),
     Gradient {
         axis: usize,
@@ -76,9 +76,9 @@ enum Node {
     },
     Unary(Unary, Box<Node>),
     Binary(Binary, Box<Node>, Box<Node>),
-    /// Der zweite Wert steht fest.
+    /// The second value is constant.
     Fixed(Binary, Box<Node>, f32),
-    /// Der erste Wert steht fest.
+    /// The first value is constant.
     Leading(Binary, f32, Box<Node>),
     Clamp(Box<Node>, f32, f32),
     Lerp(Box<[Node; 3]>),
@@ -94,14 +94,14 @@ enum Node {
         limits: Vec<f32>,
         options: Vec<Node>,
     },
-    /// Nur an den Ecken grober Zellen berechnet, dazwischen linear
+    /// Only computed at the corners of coarse cells, linear in between
     Interpolated {
         input: Box<Node>,
         wide: i32,
         tall: i32,
     },
     Cached(Arc<Cached>),
-    /// Haelt die angegebenen Achsen fest.
+    /// Holds the given axes fixed.
     Slice([Option<i32>; 3], Box<Node>),
     Spline(Vec<Node>, Spline),
     TopSurface {
@@ -110,7 +110,7 @@ enum Node {
         lower: i32,
         step: i32,
     },
-    /// Zuschlag um Bauwerke herum
+    /// Addition around structures
     Beard,
 }
 
@@ -120,7 +120,7 @@ struct Cached {
     input: Node,
 }
 
-/// Kurve ueber einer Koordinate, deren Stuetzwerte selbst Kurven sein koennen.
+/// Spline over a coordinate whose control values can themselves be splines.
 #[derive(Debug)]
 enum Spline {
     Const(f32),
@@ -153,13 +153,13 @@ impl Spline {
     }
 }
 
-/// Zuschlag auf die Dichte, mit dem Bauwerke das Gelaende an sich anpassen.
+/// Addition to the density with which structures adapt the terrain to themselves.
 pub trait Beard: Sync {
     fn at(&self, x: i32, y: i32, z: i32) -> f32;
     fn add(&self, out: &mut [f32], volume: &Volume);
 }
 
-/// Eine uebersetzte Vorschrift.
+/// A compiled rule.
 #[derive(Debug)]
 pub struct Function(Node);
 
@@ -170,7 +170,7 @@ struct Cell {
     point: Option<([i32; 3], f32)>,
 }
 
-/// Zwischenspeicher einer Auswertung, etwa fuer einen Chunk.
+/// Cache of an evaluation, for example for a chunk.
 pub struct Context<'a> {
     cells: Vec<Cell>,
     spare: Vec<Vec<f32>>,
@@ -183,12 +183,12 @@ impl<'a> Context<'a> {
         Self { cells: Vec::new(), spare: Vec::new(), beard, caching: true }
     }
 
-    /// Ohne Gedaechtnis, jeder Wert entsteht neu.
+    /// Without memory, every value is computed anew.
     pub fn uncached() -> Self {
         Self { caching: false, ..Self::new(None) }
     }
 
-    /// Vergisst alle Werte, behaelt aber den belegten Speicher.
+    /// Forgets all values but keeps the allocated memory.
     pub fn reset<'b>(mut self, beard: Option<&'b dyn Beard>) -> Context<'b> {
         for cell in &mut self.cells {
             cell.volume = None;
@@ -197,7 +197,7 @@ impl<'a> Context<'a> {
         Context { cells: self.cells, spare: self.spare, beard, caching: self.caching }
     }
 
-    /// Ein Puffer mit beliebigem Inhalt.
+    /// A buffer with arbitrary content.
     pub fn take(&mut self, len: usize) -> Vec<f32> {
         let mut buffer = self.spare.pop().unwrap_or_default();
         buffer.resize(len, 0.0);
@@ -221,12 +221,13 @@ impl Function {
         self.0.point(context, [x, y, z])
     }
 
+    #[cfg(test)]
     pub fn fill(&self, context: &mut Context<'_>, volume: &Volume, out: &mut [f32]) {
         debug_assert_eq!(out.len(), volume.len());
         self.0.volume(context, volume, out);
     }
 
-    /// Wie [`Self::fill`] in einen geliehenen Puffer, der mit [`Context::give`] zurueckgeht.
+    /// Computes a cuboid in a borrowed buffer, which goes back with [`Context::give`].
     pub fn sample(&self, context: &mut Context<'_>, volume: &Volume) -> Vec<f32> {
         let mut out = context.take(volume.len());
         self.0.volume(context, volume, &mut out);
@@ -309,7 +310,7 @@ fn blend(t: f32, a: f32, b: f32) -> f32 {
     }
 }
 
-/// Wendet `f` auf jedes Feld an. Eigens uebersetzt je Rechenart, damit es sich vektorisieren laesst.
+/// Applies `f` to every cell. Compiled separately per operation so that it can be vectorized.
 #[inline(always)]
 fn each(out: &mut [f32], f: impl Fn(f32) -> f32) {
     for v in out {
@@ -679,7 +680,7 @@ fn select(limits: &[f32], value: f32) -> usize {
     limits.iter().position(|limit| value < *limit).unwrap_or(limits.len())
 }
 
-/// Oberste feste Stelle einer Saeule, in Schritten von oben gesucht.
+/// Topmost solid place of a column, searched in steps from above.
 fn top_surface(density: &Node, context: &mut Context<'_>, x: i32, z: i32, limit: f32, lower: i32, step: i32) -> f32 {
     let mut y = (limit / step as f32).floor() as i32 * step;
     if y > lower {
@@ -701,7 +702,7 @@ fn interpolate(input: &Node, wide: i32, tall: i32, context: &mut Context<'_>, vo
         return input.volume(context, volume, out);
     }
     if volume.step != [1; 3] {
-        // Erst jeden Block berechnen, dann die gefragten herausgreifen.
+        // First compute every block, then pick out the requested ones.
         let blocks = Volume::blocks([0, 1, 2].map(|i| volume.size[i] * volume.step[i]), volume.min);
         let mut buffer = context.take(blocks.len());
         interpolate(input, wide, tall, context, &blocks, &mut buffer);
@@ -736,7 +737,7 @@ fn interpolate(input: &Node, wide: i32, tall: i32, context: &mut Context<'_>, vo
             let next_x = (ix + 1).min(corners.size[0] - 1);
             let base_x = corners.at(0, ix) - volume.min[0];
             let x_range = (-base_x).max(0)..wide.min(volume.size[0] - base_x);
-            // Die vier senkrechten Kanten der Zellensaeule
+            // The four vertical edges of the cell column
             let edge = |x, z| &values[corners.index(x, 0, z)..][..corners.size[1] as usize];
             let edges = [edge(ix, iz), edge(next_x, iz), edge(ix, next_z), edge(next_x, next_z)];
             for iy in 0..count[1] {
@@ -769,8 +770,8 @@ fn interpolate(input: &Node, wide: i32, tall: i32, context: &mut Context<'_>, vo
     context.give(values);
 }
 
-/// Uebersetzt Vorschriften aus den Spieldaten. Alle Funktionen eines Uebersetzers teilen
-/// sich ihre Zwischenwerte.
+/// Compiles rules from the game data. All functions of one compiler share their intermediate
+/// values.
 pub struct Compiler<'a> {
     functions: &'a std::collections::BTreeMap<String, Value>,
     noises: &'a std::collections::BTreeMap<String, Value>,
@@ -782,7 +783,7 @@ pub struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     pub fn new(worldgen: &'a rc_data::raw::Worldgen, seeds: Positional) -> Result<Self> {
-        let section = |kind: &str| worldgen.entries.get(kind).ok_or_else(|| format!("Es fehlt worldgen/{kind}"));
+        let section = |kind: &str| worldgen.entries.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"));
         Ok(Self {
             functions: section("density_function")?,
             noises: section("noise")?,
@@ -797,23 +798,23 @@ impl<'a> Compiler<'a> {
         self.build(json, ALL).map(Function)
     }
 
-    /// Ein benanntes Rauschen, auch ausserhalb von Dichtefunktionen.
+    /// A named noise, also outside of density functions.
     pub fn noise(&mut self, name: &Value) -> Result<Arc<Layers>> {
-        let name = name.as_str().ok_or("Name eines Rauschens erwartet")?;
+        let name = name.as_str().ok_or("Name of a noise expected")?;
         if let Some(noise) = self.built.get(name) {
             return Ok(noise.clone());
         }
-        let json = self.noises.get(rc_data::short(name)).ok_or_else(|| format!("Unbekanntes Rauschen {name}"))?;
+        let json = self.noises.get(rc_data::short(name)).ok_or_else(|| format!("Unknown noise {name}"))?;
         let noise = Arc::new(Layers::parse(json, &mut self.seeds.named(name))?);
         self.built.insert(name.to_owned(), noise.clone());
         Ok(noise)
     }
 
     fn resolve(&self, name: &str) -> Result<&'a Value> {
-        self.functions.get(rc_data::short(name)).ok_or_else(|| format!("Unbekannte Dichtefunktion {name}"))
+        self.functions.get(rc_data::short(name)).ok_or_else(|| format!("Unknown density function {name}"))
     }
 
-    /// Von welchen Achsen haengt der Wert ab?
+    /// Which axes does the value depend on?
     fn domain(&mut self, json: &Value) -> Result<u8> {
         if json.is_number() {
             return Ok(0);
@@ -864,8 +865,8 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Uebersetzt einen Teil. `parent` sind die Achsen des umgebenden Ausdrucks: Haengt der
-    /// Teil von weniger ab, wird er nur einmal je Restachse gerechnet.
+    /// Compiles a part. `parent` are the axes of the surrounding expression: if the part depends on
+    /// fewer, it is computed only once per remaining axis.
     fn build(&mut self, json: &Value, parent: u8) -> Result<Node> {
         if let Some(name) = json.as_str() {
             return self.build(self.resolve(name)?, parent);
@@ -884,7 +885,7 @@ impl<'a> Compiler<'a> {
                 let cached = match self.caches.get(&key) {
                     Some((cached, _)) => cached.clone(),
                     None => {
-                        // Die Nummer vergibt sich vor dem Inhalt, der selbst Speicher haben kann.
+                        // The number is assigned before the content, which may itself have caches.
                         let input = self.build(&json["input"], ALL)?;
                         let cached = Arc::new(Cached { id: self.caches.len(), input });
                         self.caches.insert(key, (cached.clone(), domain));
@@ -908,7 +909,7 @@ impl<'a> Compiler<'a> {
 
     fn operator(&mut self, kind: &str, json: &Value, domain: u8) -> Result<Node> {
         let mut part = |key: &str| -> Result<Box<Node>> {
-            let part = json.get(key).ok_or_else(|| format!("{kind} ohne {key}"))?;
+            let part = json.get(key).ok_or_else(|| format!("{kind} without {key}"))?;
             self.build(part, domain).map(Box::new)
         };
         let unary = |op, input| Node::Unary(op, input);
@@ -936,7 +937,7 @@ impl<'a> Compiler<'a> {
             },
             "interval_select" => {
                 let input = part("input")?;
-                let list = |key: &str| json[key].as_array().ok_or_else(|| format!("{kind} ohne {key}"));
+                let list = |key: &str| json[key].as_array().ok_or_else(|| format!("{kind} without {key}"));
                 Node::Select {
                     input,
                     limits: list("thresholds")?.iter().filter_map(Value::as_f64).map(|v| v as f32).collect(),
@@ -948,7 +949,7 @@ impl<'a> Compiler<'a> {
                 wide: number(json, "cell_size_xz")? as i32,
                 tall: number(json, "cell_size_y")? as i32,
             },
-            // Mischt Raender alter Welten, die es hier nicht gibt.
+            // Blends the edges of old worlds, which do not exist here.
             "blend_density" => *part("input")?,
             "blend_alpha" => Node::Const(1.0),
             "blend_offset" => Node::Const(0.0),
@@ -995,11 +996,11 @@ impl<'a> Compiler<'a> {
                 let mut inputs = Vec::new();
                 let spline = self.spline(&json["spline"], domain, &mut keys, &mut inputs)?;
                 if inputs.len() > 8 {
-                    return Err("Kurve mit zu vielen Koordinaten".to_owned());
+                    return Err("Spline with too many coordinates".to_owned());
                 }
                 Node::Spline(inputs, spline)
             }
-            other => return Err(format!("Unbekannte Dichtefunktion {other}")),
+            other => return Err(format!("Unknown density function {other}")),
         })
     }
 
@@ -1035,7 +1036,7 @@ impl<'a> Compiler<'a> {
             }
         };
         let mut points = Vec::new();
-        for point in json["points"].as_array().ok_or("Kurve ohne Punkte")? {
+        for point in json["points"].as_array().ok_or("Spline without points")? {
             let value = self.spline(&point["value"], domain, keys, inputs)?;
             points.push((float(point, "location")?, float(point, "derivative")?, value));
         }
@@ -1069,7 +1070,7 @@ fn gradient_node(json: &Value) -> Result<Node> {
         None | Some("clamp_to_edge") => Tiling::Clamp,
         Some("repeat") => Tiling::Repeat,
         Some("mirrored_repeat") => Tiling::Mirror,
-        Some(other) => return Err(format!("Unbekannte Fortsetzung {other}")),
+        Some(other) => return Err(format!("Unknown extrapolation {other}")),
     };
     Ok(Node::Gradient { axis: axis(json)?, tiling, from, to, value, slope: (end - value) / (to - from) as f32 })
 }
@@ -1082,11 +1083,11 @@ fn collect_coordinates<'v>(json: &'v Value, out: &mut Vec<&'v Value>) {
 }
 
 fn kind(json: &Value) -> Result<&str> {
-    json["type"].as_str().map(rc_data::short).ok_or_else(|| format!("Vorschrift ohne Art: {json}"))
+    json["type"].as_str().map(rc_data::short).ok_or_else(|| format!("Rule without a type: {json}"))
 }
 
 fn number(json: &Value, key: &str) -> Result<f64> {
-    json[key].as_f64().ok_or_else(|| format!("Zahl {key} fehlt in {json}"))
+    json[key].as_f64().ok_or_else(|| format!("Number {key} is missing in {json}"))
 }
 
 fn float(json: &Value, key: &str) -> Result<f32> {
@@ -1098,6 +1099,6 @@ fn axis(json: &Value) -> Result<usize> {
         Some("x") => Ok(0),
         Some("y") => Ok(1),
         Some("z") => Ok(2),
-        _ => Err(format!("Achse fehlt in {json}")),
+        _ => Err(format!("Axis is missing in {json}")),
     }
 }

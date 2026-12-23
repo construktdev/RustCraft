@@ -1,4 +1,4 @@
-//! Vom Seed zum nackten Gelaende: Biome, Gestein, Grundwasser, Oberflaeche und Hoehlen.
+//! From the seed to the bare terrain: biomes, rock, groundwater, surface and caves.
 
 use std::sync::Arc;
 
@@ -17,13 +17,14 @@ use super::placement::Growth;
 use super::proto::{FINAL, Proto, RAW, column, index};
 use super::random::{Positional, Random, decoration_seed};
 use super::region::Region;
+use super::structure::{self, Start, Structures};
 use super::surface::Surface;
 use super::values::{field, list};
 use super::{HEIGHT, MIN_Y, Router, Tables};
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Klimabereich, in dem ein guter Startpunkt liegt
+/// Climate range in which a good starting point lies
 struct Haven(Vec<(Function, [i64; 2])>);
 
 pub struct Overworld {
@@ -34,23 +35,25 @@ pub struct Overworld {
     surface: Surface,
     aquifer_seeds: Positional,
     tree: BiomeTree,
-    /// Hoehlenarten je Biom
+    /// Cave types per biome
     carvers: Vec<Vec<Carver>>,
-    /// Haben alle Biome dieselben, braucht der Ursprungschunk keine Biomsuche.
+    /// If all biomes have the same ones, the origin chunk needs no biome search.
     same_carvers: Option<u8>,
     uncarvable: BlockSet,
     havens: Vec<Haven>,
     pub(super) growth: Growth,
+    /// Missing if the world should have no structures.
+    pub(super) structures: Option<Structures>,
     region_seeds: Positional,
-    /// Zwischenspeicher, die auf ihre naechste Verwendung warten
+    /// Caches waiting for their next use
     contexts: Mutex<Vec<Context<'static>>>,
 }
 
 impl Overworld {
-    pub fn new(data: &'static GameData, seed: i64) -> Result<Self> {
+    pub fn new(data: &'static GameData, seed: i64, structures: bool) -> Result<Self> {
         let worldgen = &data.worldgen;
-        let section = |kind: &str| worldgen.entries.get(kind).ok_or_else(|| format!("Es fehlt worldgen/{kind}"));
-        let settings = section("noise_settings")?.get("overworld").ok_or("Einstellungen der Oberwelt fehlen")?;
+        let section = |kind: &str| worldgen.entries.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"));
+        let settings = section("noise_settings")?.get("overworld").ok_or("Settings of the Overworld are missing")?;
         let seeds = Random::wide(seed).positional();
         let mut compiler = Compiler::new(worldgen, seeds)?;
         let router = Router::new(&mut compiler, settings)?;
@@ -79,9 +82,9 @@ impl Overworld {
         let havens = list(settings, "spawn_target")?
             .iter()
             .map(|target| {
-                let parts = target.as_object().ok_or("Startbereich erwartet")?.iter().map(|(name, range)| {
+                let parts = target.as_object().ok_or("Spawn area expected")?.iter().map(|(name, range)| {
                     let limit = |i: usize| range[i].as_f64().map(|v| (v as f32 * 10_000.0) as i64);
-                    let limits = limit(0).zip(limit(1)).ok_or("Grenzen eines Startbereichs fehlen")?;
+                    let limits = limit(0).zip(limit(1)).ok_or("Limits of a spawn area are missing")?;
                     Ok((compiler.compile(&Value::from(name.as_str()))?, [limits.0, limits.1]))
                 });
                 parts.collect::<Result<_>>().map(Haven)
@@ -95,7 +98,11 @@ impl Overworld {
                 possible.push(*biome as u8);
             }
         }
-        let growth = Growth::new(&mut Library::new(&tables, seed), &possible)?;
+        let mut library = Library::new(&tables, seed);
+        let growth = Growth::new(&mut library, &possible)?;
+        let mut home = BiomeSet::default();
+        possible.iter().for_each(|biome| home.insert(*biome));
+        let structures = structures.then(|| Structures::new(&mut library, home)).transpose()?;
 
         Ok(Self {
             tables,
@@ -110,12 +117,13 @@ impl Overworld {
             uncarvable: data.block_set("uncarvable"),
             havens,
             growth,
+            structures,
             region_seeds: seeds.named("minecraft:worldgen_region_random").positional(),
             contexts: Mutex::new(Vec::new()),
         })
     }
 
-    /// Leiht einen leeren Zwischenspeicher aus.
+    /// Lends out an empty cache.
     pub(super) fn with_context<'b, T>(
         &self,
         beard: Option<&'b dyn Beard>,
@@ -145,16 +153,63 @@ impl Overworld {
         })
     }
 
-    /// Biom eines Vierer-Wuerfels, unabhaengig von einem Chunk berechnet.
+    /// Biome of a four-block cube, computed independently of a chunk.
     pub(super) fn biome_at(&self, context: &mut Context<'_>, x: i32, y: i32, z: i32) -> u8 {
         let climate = self.router.climate.each_ref().map(|f| f.at(context, x * 4, y * 4, z * 4));
         self.tree.find(climate, &mut None)
     }
 
-    /// Baut das Gelaende eines Chunks, noch ohne Bewuchs.
-    pub fn terrain(&self, x: i32, z: i32, biomes: Arc<Biomes>, area: &Area<'_>, beard: Option<&dyn Beard>) -> Proto {
+    pub(super) fn biome_near(&self, p: BlockPos) -> u8 {
+        self.biome_at(&mut Context::uncached(), p.x >> 2, p.y >> 2, p.z >> 2)
+    }
+
+    /// Biomes at height zero in a square of four-block cubes, row by row in z.
+    pub(super) fn biome_plane(&self, left: i32, top: i32, width: i32) -> Vec<u8> {
+        let mut context = Context::uncached();
+        let cells = (0..width).flat_map(|z| (0..width).map(move |x| (left + x, top + z)));
+        cells.map(|(x, z)| self.biome_at(&mut context, x, 0, z)).collect()
+    }
+
+    /// Does this apply to every biome in this cuboid?
+    pub(super) fn biomes_within(&self, bounds: &super::cells::Bounds, test: impl Fn(u8) -> bool) -> bool {
+        let [min, max] = [bounds.min, bounds.max].map(|p| [p.x >> 2, p.y >> 2, p.z >> 2]);
+        let mut context = Context::uncached();
+        (min[2]..=max[2])
+            .all(|z| (min[0]..=max[0]).all(|x| (min[1]..=max[1]).all(|y| test(self.biome_at(&mut context, x, y, z)))))
+    }
+
+    /// A column of stone and water as it would be without surface, caves and structures.
+    pub(super) fn raw_column(&self, x: i32, z: i32) -> Vec<u16> {
+        self.with_context(None, |context| {
+            let volume = Volume::blocks([1, HEIGHT, 1], [x, MIN_Y, z]);
+            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume);
+            let density = self.router.density.sample(context, &volume);
+            let mut column = vec![self.tables.data.known.stone; HEIGHT as usize];
+            for y in (0..HEIGHT).rev() {
+                let density = density[y as usize];
+                if density <= 0.0
+                    && let (Some(fluid), _) = aquifer.fill(context, [x, MIN_Y + y, z], f64::from(density))
+                {
+                    column[y as usize] = self.fluid(fluid);
+                }
+            }
+            context.give(density);
+            column
+        })
+    }
+
+    /// First free height above this column.
+    pub(super) fn floor(&self, map: usize, x: i32, z: i32) -> i32 {
+        let column = self.raw_column(x, z);
+        let top = column.iter().rposition(|state| self.tables.opaque.closes(*state, map));
+        top.map_or(MIN_Y, |y| MIN_Y + y as i32 + 1)
+    }
+
+    /// Builds the terrain of a chunk, still without decoration.
+    pub fn terrain(&self, x: i32, z: i32, biomes: Arc<Biomes>, area: &Area<'_>) -> Proto {
         let mut proto = Proto::new(x, z, biomes, self.tables.data.known.air);
-        self.with_context(beard, |context| {
+        let beard = self.structures.as_ref().and_then(|all| structure::Beard::new(all, &all.around(self, x, z), x, z));
+        self.with_context(beard.as_ref().map(|beard| beard as &dyn Beard), |context| {
             let volume = Volume::blocks([16, HEIGHT, 16], [x * 16, MIN_Y, z * 16]);
             let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume);
             self.fill(context, &mut aquifer, &volume, &mut proto);
@@ -165,7 +220,8 @@ impl Overworld {
         proto
     }
 
-    /// Laesst den mittleren von neun Chunks bewachsen. `watch` sieht jedes Merkmal, nachdem es gesetzt ist.
+    /// Decorates the middle one of nine chunks. `watch` sees every feature after it has been
+    /// placed.
     pub(super) fn decorate(
         &self,
         chunks: [&mut Proto; 9],
@@ -178,7 +234,12 @@ impl Overworld {
         let own = self.region_seeds.at(origin.x, 0, origin.z);
         let mut region = Region::new(&self.tables, self.seed, chunks, self.zoom, own);
         let mut random = Random::narrow(0);
-        for (step, features) in self.growth.steps.iter().enumerate() {
+        let starts = self.structures.as_ref().map(|all| all.around(self, region.x, region.z)).unwrap_or_default();
+        for step in 0..self.growth.steps.len().max(structure::STEPS.len()) {
+            if let Some(structures) = &self.structures {
+                self.erect(structures, step, &starts, &mut region, &mut watch);
+            }
+            let Some(features) = self.growth.steps.get(step) else { continue };
             for index in self.growth.of(step, &present) {
                 random.reseed(seed.wrapping_add(i64::from(index)).wrapping_add(10_000 * step as i64));
                 features[usize::from(index)].place(&mut region, &mut random, origin);
@@ -187,7 +248,35 @@ impl Overworld {
         }
     }
 
-    /// Letzter Schliff am mittleren Chunk, sobald auch die Raender feststehen.
+    /// Places the structures of a step.
+    fn erect(
+        &self,
+        structures: &Structures,
+        step: usize,
+        starts: &[Arc<Start>],
+        region: &mut Region<'_>,
+        watch: &mut impl FnMut(usize, u16, &mut Region<'_>, &mut Random),
+    ) {
+        let clip = structure::chunk_clip(region.x, region.z);
+        let mut group = starts.iter().filter(|start| structures.kinds[start.kind].step == step).peekable();
+        while let Some(first) = group.peek() {
+            let kind = first.kind;
+            let number = structures.kinds[kind].index;
+            let source = |x: i32, z: i32| {
+                let seed = decoration_seed(self.seed, x * 16, z * 16);
+                let mut random = Random::narrow(0);
+                random.reseed(seed.wrapping_add(number).wrapping_add(10_000 * step as i64));
+                random
+            };
+            let mut random = source(region.x, region.z);
+            while let Some(start) = group.next_if(|start| start.kind == kind) {
+                start.place(self, region, clip, &mut random, &source(start.x, start.z));
+            }
+            watch(step, 1000 + number as u16, region, &mut random);
+        }
+    }
+
+    /// Finishing touches on the middle chunk once the edges are settled too.
     pub(super) fn settle(&self, chunks: [&mut Proto; 9]) {
         let own = Random::narrow(0);
         let (x, z) = (chunks[4].x * 16, chunks[4].z * 16);
@@ -210,6 +299,7 @@ impl Overworld {
     }
 
     pub(super) fn forget_contexts(&self) {
+        self.structures.iter().for_each(Structures::forget);
         self.contexts.lock().clear();
     }
 
@@ -235,7 +325,7 @@ impl Overworld {
         std::array::from_fn(|i| times[i].as_secs_f64() * 1000.0)
     }
 
-    /// Zwischenstaende fuer den Vergleich mit dem Spiel: gefuellt, belegt, ausgehoehlt.
+    /// Intermediate states for the comparison with the game: filled, covered, carved.
     #[cfg(test)]
     pub fn stages(&self, x: i32, z: i32, biomes: Arc<Biomes>, area: &Area<'_>) -> [Box<[u16]>; 3] {
         let mut proto = Proto::new(x, z, biomes, self.tables.data.known.air);
@@ -263,7 +353,7 @@ impl Overworld {
     fn fill(&self, context: &mut Context<'_>, aquifer: &mut Aquifer<'_>, volume: &Volume, proto: &mut Proto) {
         let density = self.router.density.sample(context, volume);
         let stone = self.tables.data.known.stone;
-        for (i, density) in density.chunks_exact(HEIGHT as usize).enumerate() {
+        for (i, density) in density.as_chunks::<{ HEIGHT as usize }>().0.iter().enumerate() {
             let (x, z) = (i as i32 & 15, i as i32 >> 4);
             let start = column(x, z) * HEIGHT as usize;
             for y in (0..HEIGHT).rev() {
@@ -331,7 +421,7 @@ impl Overworld {
         }
     }
 
-    /// Chunk, in dessen Naehe neue Spieler die Welt betreten.
+    /// Chunk near which new players enter the world.
     pub fn origin(&self) -> (i32, i32) {
         self.with_context(None, |context| {
             let mut fitness = |x: i32, z: i32| {

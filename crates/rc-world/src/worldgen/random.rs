@@ -1,9 +1,9 @@
-//! Zufallsquellen der Weltgenerierung.
+//! Random sources of world generation.
 //!
-//! Derselbe Seed soll dieselbe Welt ergeben wie im Spiel, deshalb muessen Quelle, Zahl
-//! und Reihenfolge der Zuege genau stimmen. Es gibt drei Arten: Xoroshiro128++ mit vollen
-//! 64 Bit je Zug, dieselbe Quelle bitweise abgegriffen (so wuerfeln Merkmale) und den
-//! alten linearen Kongruenzgenerator, den Hoehlen und Bauwerke benutzen.
+//! The same seed should result in the same world as in the game, so the source, number and order of
+//! draws have to match exactly. There are three kinds: Xoroshiro128++ with the full 64 bits per
+//! draw, the same source tapped bit by bit (this is how features roll) and the old linear
+//! congruential generator used by caves and structures.
 
 use md5::{Digest, Md5};
 
@@ -58,7 +58,7 @@ enum Source {
 #[derive(Clone, Debug)]
 pub struct Random {
     source: Source,
-    /// Die Normalverteilung liefert Werte paarweise, der zweite wartet hier.
+    /// The normal distribution yields values in pairs, the second one waits here.
     spare: Option<f64>,
 }
 
@@ -67,12 +67,12 @@ impl Random {
         Self { source, spare: None }
     }
 
-    /// Volle 64 Bit je Zug, fuer alles, was am Weltseed haengt.
+    /// The full 64 bits per draw, for everything that depends on the world seed.
     pub const fn wide(seed: i64) -> Self {
         Self::from(Source::Long(Xoro::seeded(seed)))
     }
 
-    /// Bitweise abgegriffen, fuer Merkmale.
+    /// Tapped bit by bit, for features.
     pub const fn narrow(seed: i64) -> Self {
         Self::from(Source::Bits(Xoro::seeded(seed)))
     }
@@ -81,7 +81,7 @@ impl Random {
         Self::from(Source::Linear(scramble(seed)))
     }
 
-    /// Setzt den Seed neu. Ein wartender Wert der Normalverteilung bleibt dabei stehen.
+    /// Resets the seed. A waiting value of the normal distribution is kept.
     pub const fn reseed(&mut self, seed: i64) {
         self.source = match self.source {
             Source::Long(_) => Source::Long(Xoro::seeded(seed)),
@@ -109,10 +109,10 @@ impl Random {
         }
     }
 
-    /// Gleichverteilt in `0..bound`.
+    /// Uniform in `0..bound`.
     #[inline]
     pub fn below(&mut self, bound: i32) -> i32 {
-        debug_assert!(bound > 0, "leerer Bereich");
+        debug_assert!(bound > 0, "empty range");
         if let Source::Long(x) = &mut self.source {
             let bound = bound as u32;
             let mut product = (x.next() & 0xFFFF_FFFF) * u64::from(bound);
@@ -136,13 +136,13 @@ impl Random {
         }
     }
 
-    /// Gleichverteilt von `min` bis einschliesslich `max`.
+    /// Uniform from `min` up to and including `max`.
     #[inline]
     pub fn between(&mut self, min: i32, max: i32) -> i32 {
         self.below(max - min + 1) + min
     }
 
-    /// Wie [`Self::between`], ein leerer Bereich ergibt aber ohne Zug `min`.
+    /// Like [`Self::between`], but an empty range results in `min` without a draw.
     #[inline]
     pub fn within(&mut self, min: i32, max: i32) -> i32 {
         if min >= max { min } else { self.between(min, max) }
@@ -196,7 +196,7 @@ impl Random {
         }
     }
 
-    /// Dreiecksverteilt um `mean`.
+    /// Triangular distribution around `mean`.
     pub fn triangle(&mut self, mean: f64, spread: f64) -> f64 {
         mean + spread * (self.f64() - self.f64())
     }
@@ -214,7 +214,7 @@ impl Random {
         }
     }
 
-    /// Spaltet eine unabhaengige Quelle ab.
+    /// Splits off an independent source.
     pub fn fork(&mut self) -> Self {
         Self::from(match self.source {
             Source::Long(_) | Source::Bits(_) => {
@@ -225,7 +225,7 @@ impl Random {
         })
     }
 
-    /// Spaltet eine Quelle ab, die zu jedem Ort oder Namen eigene Quellen liefert.
+    /// Splits off a source that yields sources of their own for every position or name.
     pub fn positional(&mut self) -> Positional {
         match self.source {
             Source::Long(_) | Source::Bits(_) => {
@@ -236,7 +236,7 @@ impl Random {
         }
     }
 
-    /// Zwei volle Zuege der inneren Quelle, auch wenn sie sonst bitweise abgegriffen wird.
+    /// Two full draws of the inner source, even if it is otherwise tapped bit by bit.
     fn pair(&mut self) -> (u64, u64) {
         match &mut self.source {
             Source::Long(x) | Source::Bits(x) => {
@@ -247,14 +247,14 @@ impl Random {
         }
     }
 
-    /// Mischt eine Liste gleichverteilt, von hinten nach vorn.
+    /// Shuffles a list uniformly, from back to front.
     pub fn shuffle<T>(&mut self, list: &mut [T]) {
         for i in (1..list.len()).rev() {
             list.swap(i, self.below(i as i32 + 1) as usize);
         }
     }
 
-    /// Ein Element der Liste. Sie darf nicht leer sein.
+    /// One element of the list. It must not be empty.
     pub fn pick<'a, T>(&mut self, list: &'a [T]) -> &'a T {
         &list[self.below(list.len() as i32) as usize]
     }
@@ -264,14 +264,14 @@ const fn scramble(seed: i64) -> u64 {
     (seed as u64 ^ LINEAR_FACTOR) & LINEAR_MASK
 }
 
-/// Streuwert eines Ortes, zugleich Seed ortsgebundener Wuerfe.
+/// Hash value of a position, also the seed of position-bound rolls.
 pub const fn position_seed(x: i32, y: i32, z: i32) -> i64 {
     let mut l = x.wrapping_mul(3_129_871) as i64 ^ (z as i64).wrapping_mul(116_129_781) ^ y as i64;
     l = l.wrapping_mul(l).wrapping_mul(42_317_861).wrapping_add(l.wrapping_mul(11));
     l >> 16
 }
 
-/// Quelle eigener Zufallsquellen je Ort oder Name.
+/// Source of separate random sources per position or name.
 #[derive(Clone, Copy, Debug)]
 pub enum Positional {
     Xoro(u64, u64),
@@ -303,17 +303,17 @@ impl Positional {
     }
 }
 
-/// Streuwert einer Zeichenkette, wie ihn Java bildet.
+/// Hash value of a string as Java computes it.
 pub fn string_hash(text: &str) -> i32 {
     text.encode_utf16().fold(0i32, |hash, unit| hash.wrapping_mul(31).wrapping_add(i32::from(unit)))
 }
 
-/// Seed aller Merkmale eines Chunks. `x` und `z` sind seine kleinsten Blockkoordinaten.
+/// Seed of all features of a chunk. `x` and `z` are its smallest block coordinates.
 pub fn decoration_seed(seed: i64, x: i32, z: i32) -> i64 {
     chunk_seed(Random::narrow(seed), seed, x, z)
 }
 
-/// Seed der Tiere, die mit einem Chunk entstehen.
+/// Seed of the animals that are created with a chunk.
 pub fn population_seed(seed: i64, x: i32, z: i32) -> i64 {
     chunk_seed(Random::linear(seed), seed, x, z)
 }
@@ -324,7 +324,7 @@ fn chunk_seed(mut random: Random, seed: i64, x: i32, z: i32) -> i64 {
     i64::from(x).wrapping_mul(a).wrapping_add(i64::from(z).wrapping_mul(b)) ^ seed
 }
 
-/// Quelle fuer Grosses wie Hoehlen und Bauwerke, das im Chunk `x`, `z` seinen Ursprung hat.
+/// Source for large things such as caves and structures that have their origin in chunk `x`, `z`.
 pub fn origin_random(seed: i64, x: i32, z: i32) -> Random {
     let mut random = Random::linear(seed);
     let a = random.long();
@@ -333,7 +333,7 @@ pub fn origin_random(seed: i64, x: i32, z: i32) -> Random {
     random
 }
 
-/// Quelle fuer die Lage eines Bauwerks in seiner Rasterzelle.
+/// Source for the position of a structure in its grid cell.
 pub fn salted_random(seed: i64, x: i32, z: i32, salt: i32) -> Random {
     Random::linear(
         i64::from(x)
@@ -344,7 +344,7 @@ pub fn salted_random(seed: i64, x: i32, z: i32, salt: i32) -> Random {
     )
 }
 
-/// Entstehen in diesem Chunk Schleime unter der Erde?
+/// Do slimes spawn below ground in this chunk?
 pub fn is_slime_chunk(seed: i64, x: i32, z: i32) -> bool {
     let part = |v: i32, factor: i32| i64::from(v.wrapping_mul(factor));
     let sum = seed
@@ -359,21 +359,21 @@ pub fn is_slime_chunk(seed: i64, x: i32, z: i32) -> bool {
 mod tests {
     use super::*;
 
-    /// Der lineare Generator ist der aus der Java-Bibliothek, dessen Werte bekannt sind.
+    /// The linear generator is the one from the Java library, whose values are known.
     #[test]
     fn linear_source_matches_the_java_library() {
         let mut random = Random::linear(42);
         assert_eq!([random.int(), random.int()], [-1_170_105_035, 234_785_527]);
         let mut random = Random::linear(42);
         assert_eq!([random.below(10), random.below(10), random.below(10)], [0, 3, 8]);
-        assert_eq!(string_hash("hallo"), 99_043_158);
+        assert_eq!(string_hash("hello"), 99_162_322);
     }
 
     #[test]
     fn positional_sources_do_not_depend_on_order() {
         let base = Random::wide(7).positional();
         let first = base.at(1, 2, 3).long();
-        base.named("etwas").long();
+        base.named("something").long();
         assert_eq!(first, base.at(1, 2, 3).long());
         assert_ne!(first, base.at(3, 2, 1).long());
     }

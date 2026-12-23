@@ -14,7 +14,7 @@ rc-protocol = { path = "crates/rc-protocol" }
 rc-data = { path = "crates/rc-data" }
 rc-world = { path = "crates/rc-world" }
 
-# Release ist auf Laufzeit optimiert: ein Codegen-Unit und LTO ueber alle Crates.
+# Release is optimized for runtime: one codegen unit and LTO across all crates.
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -23,13 +23,13 @@ panic = "unwind"
 debug = false
 strip = "debuginfo"
 
-# Nahe an release, aber in einem Bruchteil der Zeit gebaut.
+# Close to release, but built in a fraction of the time.
 [profile.fast]
 inherits = "release"
 lto = false
 codegen-units = 16
 
-# Schnell gebaut, trotzdem flott: fuer Entwicklung und Tests.
+# Built quickly, still fast: for development and tests.
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"

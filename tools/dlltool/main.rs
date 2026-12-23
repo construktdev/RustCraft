@@ -1,13 +1,12 @@
-//! Minimaler Ersatz fuer `dlltool` auf `x86_64-pc-windows-gnu`.
+//! Minimal replacement for `dlltool` on `x86_64-pc-windows-gnu`.
 //!
-//! rustc ruft fuer `raw-dylib`-Importe ein `dlltool` auf. Das mit rustup
-//! ausgelieferte Programm benoetigt dafuer einen externen Assembler, der ohne
-//! MinGW-Installation fehlt. Dieses Programm schreibt die benoetigten
-//! COFF-Objekte direkt und kommt ohne weitere Werkzeuge aus.
+//! rustc calls a `dlltool` for `raw-dylib` imports. The program shipped with rustup needs an
+//! external assembler for that, which is missing without a MinGW installation. This program writes
+//! the required COFF objects directly and gets by without further tools.
 //!
-//! Unterstuetzt genau die Aufrufform von rustc:
-//! `dlltool -d <def> -D <dll> -l <lib> -m i386:x86-64 -f --64
-//!  --no-leading-underscore --temp-prefix <prefix>`
+//! Supports exactly the form in which rustc calls it: `dlltool -d <def> -D <dll> -l <lib> -m
+//! i386:x86-64 -f --64
+//! --no-leading-underscore --temp-prefix <prefix>`
 
 use std::{env, fs, process::ExitCode};
 
@@ -36,7 +35,7 @@ struct Section {
 
 struct Symbol {
     name: String,
-    /// 1-basierter Abschnittsindex, 0 = extern/undefiniert.
+    /// 1-based section index, 0 = external/undefined.
     section: i16,
     global: bool,
     function: bool,
@@ -124,7 +123,7 @@ fn coff(sections: &[Section], symbols: &[Symbol]) -> Vec<u8> {
     out
 }
 
-/// Kopfobjekt: der Import-Verzeichniseintrag der DLL.
+/// Head object: the import directory entry of the DLL.
 fn head_object(head: &str, iname: &str) -> Vec<u8> {
     let relocs = vec![
         Reloc { offset: 0, symbol: 0, kind: REL_ADDR32NB },
@@ -146,7 +145,7 @@ fn head_object(head: &str, iname: &str) -> Vec<u8> {
     )
 }
 
-/// Endobjekt: Nullterminierung der Tabellen und der DLL-Name.
+/// Tail object: null termination of the tables and the DLL name.
 fn tail_object(iname: &str, dll: &str) -> Vec<u8> {
     let mut name = dll.as_bytes().to_vec();
     name.push(0);
@@ -205,7 +204,7 @@ fn import_object(import: &Import, head: &str) -> Vec<u8> {
     )
 }
 
-/// Schreibt ein GNU-`ar`-Archiv mit Symbolverzeichnis und langer Namenstabelle.
+/// Writes a GNU `ar` archive with a symbol index and a long name table.
 fn archive(members: &[(String, Vec<u8>, Vec<String>)]) -> Vec<u8> {
     let mut names = Vec::new();
     let mut name_refs = Vec::new();
@@ -316,7 +315,7 @@ fn run() -> Result<(), String> {
             "-m" => {
                 let machine = args.next().unwrap_or_default();
                 if machine != "i386:x86-64" {
-                    return Err(format!("nicht unterstuetzte Architektur: {machine}"));
+                    return Err(format!("unsupported architecture: {machine}"));
                 }
             }
             "-f" => {
@@ -325,13 +324,13 @@ fn run() -> Result<(), String> {
             _ => {}
         }
     }
-    let def = def.ok_or("-d fehlt")?;
-    let dll = dll.ok_or("-D fehlt")?;
-    let lib = lib.ok_or("-l fehlt")?;
+    let def = def.ok_or("-d is missing")?;
+    let dll = dll.ok_or("-D is missing")?;
+    let lib = lib.ok_or("-l is missing")?;
     let prefix = prefix.unwrap_or_else(|| dll.clone());
 
-    // Der volle Ausgabepfad macht die Marken je Crate eindeutig. Sonst wuerden sich
-    // Importe derselben DLL aus verschiedenen Crates in die Quere kommen.
+    // The full output path makes the labels unique per crate. Otherwise imports of the same DLL
+    // from different crates would get in each other's way.
     let label: String =
         lib.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let head = format!("_head_{label}");
@@ -340,7 +339,7 @@ fn run() -> Result<(), String> {
     let text = fs::read_to_string(&def).map_err(|e| format!("{def}: {e}"))?;
     let imports = parse_def(&text);
 
-    // Der Linker sortiert nach Dateinamen: h (Kopf) < s (Symbole) < t (Ende).
+    // The linker sorts by file name: h (head) < s (symbols) < t (tail).
     let mut members = vec![(format!("{prefix}h.o"), head_object(&head, &iname), vec![head.clone()])];
     for (i, import) in imports.iter().enumerate() {
         let mut symbols = vec![format!("__imp_{}", import.name)];
@@ -358,7 +357,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("dlltool-Ersatz: {message}");
+            eprintln!("dlltool replacement: {message}");
             ExitCode::FAILURE
         }
     }

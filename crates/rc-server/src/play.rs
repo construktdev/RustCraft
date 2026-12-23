@@ -1,4 +1,4 @@
-//! Was Spieler tun: Bewegung, Abbauen, Bauen und Benutzen.
+//! What players do: moving, mining, building and using.
 
 use rc_data::{GameData, state_flags};
 use rc_protocol::{BlockPos, Text};
@@ -15,9 +15,9 @@ use crate::player::{Consuming, Digging, GameMode, Pose, WIDTH};
 use crate::server::Server;
 use crate::world::{Pid, TickKind, World};
 
-/// Zuschlag auf die Reichweite, weil der Server dem Client leicht hinterherhinkt
+/// Bonus on the reach because the server lags slightly behind the client
 const REACH_TOLERANCE: f64 = 1.0;
-/// Hoechstens so weit bewegt sich ein Spieler mit einem einzelnen Paket.
+/// A player moves at most this far with a single packet.
 const MAX_STEP: f64 = 10.0;
 
 impl Server {
@@ -27,7 +27,7 @@ impl Server {
             let Some(player) = self.players.get(pid) else { continue };
             player.link.drain(&mut inbox);
             for packet in inbox.drain(..) {
-                // Ein Paket kann seinen Absender vom Server entfernen.
+                // A packet can remove its sender from the server.
                 if self.players.get(pid).is_none() {
                     break;
                 }
@@ -39,7 +39,7 @@ impl Server {
     fn handle_packet(&mut self, pid: Pid, packet: Inbound) {
         let tick = self.world.tick;
         let player = &mut self.players[pid];
-        // Diese Pakete schickt ein Client auch dann, wenn niemand davor sitzt.
+        // A client sends these packets even when nobody is sitting in front of it.
         if !matches!(
             packet,
             Inbound::KeepAlive { .. } | Inbound::ChunkRate(_) | Inbound::Ping(_) | Inbound::Move { .. }
@@ -114,7 +114,7 @@ impl Server {
                     self.stop_consuming(pid);
                 }
             }
-            // Alles Weitere setzt voraus, dass der Spieler lebt.
+            // Everything else requires that the player is alive.
             _ if !player.alive() => self.refuse_dead(pid, &packet),
             Inbound::Attack(target) => self.attack(pid, target),
             Inbound::Interact { target, offhand } => self.interact(pid, target, offhand),
@@ -140,7 +140,7 @@ impl Server {
         }
     }
 
-    /// Bestaetigt auch Toten ihre Blockaktionen, sonst bliebe die Vorhersage stehen.
+    /// Confirms block actions for dead players too, otherwise the prediction would remain.
     fn refuse_dead(&mut self, pid: Pid, packet: &Inbound) {
         if let Inbound::Action { sequence, .. } | Inbound::UseOn { sequence, .. } | Inbound::Use { sequence, .. } =
             packet
@@ -154,7 +154,7 @@ impl Server {
         *ack = Some(ack.map_or(sequence, |old| old.max(sequence)));
     }
 
-    // ---- Bewegung -----------------------------------------------------------------
+    // ---- Movement -----------------------------------------------------------------
 
     fn handle_move(&mut self, pid: Pid, pos: Option<[f64; 3]>, look: Option<[f32; 2]>, ground: bool) {
         let tick = self.world.tick;
@@ -172,7 +172,7 @@ impl Server {
         let from = player.pos;
         let to = pos.unwrap_or(from);
         if to.iter().any(|v| v.abs() > 3.0e7) {
-            self.kick(pid, &Text::new("Ungueltige Position"));
+            self.kick(pid, &Text::new("Invalid position"));
             return;
         }
         let delta: [f64; 3] = std::array::from_fn(|i| to[i] - from[i]);
@@ -197,7 +197,7 @@ impl Server {
         let across = delta[0].hypot(delta[2]);
         player.budget -= across;
         if across > MAX_STEP || delta[1].abs() > MAX_STEP * 4.0 || player.budget < 0.0 {
-            info!("{} hat sich zu schnell bewegt ({:.1}, {:.1}, {:.1})", player.name(), delta[0], delta[1], delta[2]);
+            info!("{} moved too quickly ({:.1}, {:.1}, {:.1})", player.name(), delta[0], delta[1], delta[2]);
             self.set_back(pid);
             return;
         }
@@ -224,14 +224,14 @@ impl Server {
         }
     }
 
-    /// Haette ein ehrlicher Client diesen Weg gehen koennen?
+    /// Could an honest client have taken this path?
     ///
-    /// Geprueft wird mit der flachsten Koerperhaltung. Wer kriecht oder schleicht, wird
-    /// so nie zu Unrecht aufgehalten, durch Waende kommt trotzdem niemand.
+    /// The flattest pose is used for checking. Whoever crawls or sneaks is therefore never stopped
+    /// wrongly, and still nobody gets through walls.
     fn path_is_free(&self, from: [f64; 3], delta: [f64; 3]) -> bool {
         let mut body = Aabb::standing(from, WIDTH - 2e-3, Pose::Swimming.height());
         let moved = self.world.walk(body, delta, 0.6);
-        // Auch wer sich in winzigen Schritten naehert, darf in keinem Block ankommen.
+        // Even whoever approaches in tiny steps must not end up inside a block.
         body.min[1] += 1e-3;
         if self.world.enters(body, body.shifted(delta)) {
             return false;
@@ -241,11 +241,11 @@ impl Server {
         if dx * dx + dz * dz <= 0.0625 && !low {
             return true;
         }
-        // Wer schon feststeckt, darf sich befreien.
+        // Whoever is already stuck may free themselves.
         self.world.collides(body)
     }
 
-    /// Schweben ohne Erlaubnis: ueber laengere Zeit in der Luft, ohne zu fallen.
+    /// Hovering without permission: in the air for a longer time without falling.
     fn check_floating(&mut self, pid: Pid, rise: f64) {
         let player = &mut self.players[pid];
         if player.ground {
@@ -265,12 +265,12 @@ impl Server {
         }
         player.airborne += 1;
         if player.airborne > 80 {
-            info!("{} wurde wegen Fliegens getrennt", player.name());
+            info!("{} was disconnected for flying", player.name());
             self.kick(pid, &Text::translate("multiplayer.disconnect.flying", Vec::new()));
         }
     }
 
-    /// Verfolgt die Fallhoehe und rechnet beim Aufkommen den Schaden ab.
+    /// Tracks the fall height and settles the damage on landing.
     fn fall(&mut self, pid: Pid, rise: f64, ground: bool) {
         let player = &mut self.players[pid];
         if player.mode.may_fly() || player.effects.level("levitation") + player.effects.level("slow_falling") > 0 {
@@ -292,7 +292,7 @@ impl Server {
             self.players[pid].fall = 0.0;
             return;
         }
-        // Der Angabe des Clients glaubt der Server nur, wenn dort wirklich Boden ist.
+        // The server only believes the client's claim if there really is ground.
         if !ground && height <= safe {
             return;
         }
@@ -323,11 +323,11 @@ impl Server {
         let player = &self.players[pid];
         let (pos, yaw, pitch, fall) = (player.pos, player.yaw, player.pitch, player.fall);
         self.teleport(pid, pos, yaw, pitch);
-        // Zuruecksetzen darf niemanden vor dem Aufprall bewahren.
+        // A reset must not save anyone from the impact.
         self.players[pid].fall = fall;
     }
 
-    /// Versetzt einen Spieler. Bis zur Bestaetigung zaehlen seine Bewegungen nicht.
+    /// Teleports a player. Until it is confirmed, their movements do not count.
     pub fn teleport(&mut self, pid: Pid, pos: [f64; 3], yaw: f32, pitch: f32) {
         let tick = self.world.tick;
         let player = &mut self.players[pid];
@@ -365,9 +365,9 @@ impl Server {
         }
     }
 
-    // ---- Abbauen --------------------------------------------------------------------
+    // ---- Mining ---------------------------------------------------------------------
 
-    /// Liegt der Block in Reichweite und ist er geladen?
+    /// Is the block within reach and loaded?
     pub fn reaches(&self, pid: Pid, pos: BlockPos) -> bool {
         let player = &self.players[pid];
         let range = if player.mode == GameMode::Creative { 5.0 } else { 4.5 } + REACH_TOLERANCE;
@@ -376,7 +376,7 @@ impl Server {
         cube.distance(player.eyes()) <= range && self.world.is_loaded(ChunkPos::of(pos))
     }
 
-    /// Darf hier gebaut werden?
+    /// Is building allowed here?
     pub fn may_edit(&self, pid: Pid, pos: BlockPos) -> bool {
         let player = &self.players[pid];
         if !player.mode.may_build() || !(MIN_Y..MIN_Y + HEIGHT).contains(&pos.y) {
@@ -385,7 +385,7 @@ impl Server {
         let radius = self.config.spawn_protection;
         let spawn = self.level.spawn;
         let near = (pos.x - spawn.x).abs().max((pos.z - spawn.z).abs()) <= radius;
-        // Ohne einen einzigen Operator gibt es niemanden, der dort bauen koennte.
+        // Without a single operator there would be nobody who could build there.
         !(radius > 0 && near && player.level == 0 && !self.access.read().ops.is_empty())
     }
 
@@ -461,7 +461,7 @@ impl Server {
         }
     }
 
-    /// Fortschritt je Tick, 1 = sofort abgebaut.
+    /// Progress per tick, 1 = mined instantly.
     fn dig_speed(&self, pid: Pid, state: u16) -> f32 {
         let hardness = self.data.hardness[usize::from(state)];
         if hardness < 0.0 {
@@ -494,7 +494,7 @@ impl Server {
         speed / hardness / if correct { 30.0 } else { 100.0 }
     }
 
-    /// Geschwindigkeit eines Werkzeugs und ob es Beute liefert.
+    /// Speed of a tool and whether it yields loot.
     fn tool_against(&self, tool: &ItemStack, state: u16) -> (f32, bool) {
         let block = self.data.block_of[usize::from(state)];
         let (speed, correct) = match &self.data.item(tool.id).tool {
@@ -540,7 +540,7 @@ impl Server {
         }
     }
 
-    /// Ein Spieler baut einen Block ab.
+    /// A player mines a block.
     pub fn destroy(&mut self, pid: Pid, pos: BlockPos) {
         let state = self.world.block(pos);
         let mut allowed = true;
@@ -551,7 +551,7 @@ impl Server {
             }
             return;
         }
-        // Partikel und Klang sieht der Abbauende bereits durch seine eigene Vorhersage.
+        // The one mining already sees particles and sound through their own prediction.
         let effect = packets::level_event(2001, pos, i32::from(state));
         self.tracker.emit_from(&mut self.players, pid, &effect);
         let creative = self.players[pid].mode == GameMode::Creative;
@@ -583,7 +583,7 @@ impl Server {
         }
     }
 
-    /// Entfernt die zweite Haelfte ohne Beute, sonst fiele sie im Kreativmodus zu Boden.
+    /// Removes the second half without loot, otherwise it would drop in creative mode.
     fn remove_partner(&mut self, pos: BlockPos, state: u16) {
         let data = self.data;
         let other = match self.tables.of(data, state).pair {
@@ -601,7 +601,7 @@ impl Server {
         }
     }
 
-    /// Erfahrung aus Erzen geht ohne Umweg ueber Kugeln an den Abbauenden.
+    /// Experience from ores goes to the one mining without a detour through orbs.
     fn ore_experience(&mut self, pid: Pid, state: u16, tool: &ItemStack) {
         let (low, high) = match self.data.block(state).short_name().trim_start_matches("deepslate_") {
             "coal_ore" => (0, 2),
@@ -617,7 +617,7 @@ impl Server {
         }
     }
 
-    /// Nutzt den gehaltenen Gegenstand ab. Haltbarkeit senkt die Wahrscheinlichkeit.
+    /// Wears the held item. Unbreaking lowers the probability.
     pub fn wear_hand(&mut self, pid: Pid, offhand: bool, amount: i32) {
         let player = &mut self.players[pid];
         if player.mode == GameMode::Creative {
@@ -627,7 +627,7 @@ impl Server {
         let amount = (0..amount).filter(|_| self.rng.below(unbreaking + 1) == 0).count() as i32;
         let slot = if offhand { OFFHAND } else { HOTBAR + player.held };
         if player.items[slot].wear(self.data, amount) {
-            // 47 und 48: Zerbrechen in Haupt- und Nebenhand
+            // 47 and 48: breaking in the main hand and off hand
             let packet = packets::entity_event(player.entity, if offhand { 48 } else { 47 });
             if let Some(cell) = player.cell {
                 self.tracker.emit(cell, &packet);
@@ -635,9 +635,9 @@ impl Server {
         }
     }
 
-    // ---- Benutzen ---------------------------------------------------------------------
+    // ---- Using ------------------------------------------------------------------------
 
-    /// Verbraucht ein Stueck in der Hand, ausser im Kreativmodus.
+    /// Uses up one piece in the hand, except in creative mode.
     pub fn consume(&mut self, pid: Pid, offhand: bool) {
         let player = &mut self.players[pid];
         if player.mode != GameMode::Creative {
@@ -645,7 +645,7 @@ impl Server {
         }
     }
 
-    /// Klang fuer andere. Der Handelnde hoert ihn durch seine eigene Vorhersage.
+    /// Sound for others. The one acting hears it through their own prediction.
     fn sound_for_others(&mut self, pid: Pid, name: &str, pos: BlockPos, volume: f32, pitch: f32) {
         if let Some(id) = self.sound_id(name) {
             let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
@@ -683,7 +683,7 @@ impl Server {
         }
     }
 
-    /// Reaktion des angeklickten Blocks. `false`, wenn er nichts tut.
+    /// Reaction of the clicked block. `false` if it does nothing.
     fn use_block(&mut self, pid: Pid, pos: BlockPos) -> bool {
         let data = self.data;
         let state = self.world.block(pos);
@@ -738,7 +738,7 @@ impl Server {
         true
     }
 
-    /// Fuellt den Komposter Stufe um Stufe, ganz oben gibt es Knochenmehl.
+    /// Fills the composter level by level, at the very top there is bone meal.
     fn use_composter(&mut self, pid: Pid, pos: BlockPos, state: u16) -> bool {
         let data = self.data;
         let level = data.prop(state, "level").and_then(|l| l.parse::<i32>().ok()).unwrap_or(0);
@@ -753,7 +753,7 @@ impl Server {
         if chance <= 0.0 {
             return false;
         }
-        // Auf Stufe 7 reift der Inhalt gerade.
+        // At level 7 the content is just maturing.
         if level < 7 {
             let raised = level == 0 || self.rng.f32() < chance;
             if raised {
@@ -768,7 +768,7 @@ impl Server {
         true
     }
 
-    /// Steht der Spieler hinter dem Schild?
+    /// Is the player standing behind the shield?
     fn behind_sign(&self, pid: Pid, pos: BlockPos, state: u16) -> bool {
         let data = self.data;
         let angle = match data.prop(state, "rotation").and_then(|r| r.parse::<f64>().ok()) {
@@ -792,7 +792,7 @@ impl Server {
         let open = data.prop(state, "open") != Some("true");
         let mut next = data.with(state, "open", if open { "true" } else { "false" });
         let kind = if name.ends_with("fence_gate") {
-            // Gatter schwingen vom Spieler weg.
+            // Gates swing away from the player.
             let look = crate::blocks::horizontal(self.players[pid].yaw);
             if open && data.prop(state, "facing") == Some(crate::blocks::FACES[opposite(look)]) {
                 next = data.with(next, "facing", crate::blocks::FACES[look]);
@@ -823,7 +823,7 @@ impl Server {
         self.sound_for_others(pid, &format!("block.{wood}{kind}.{action}"), pos, 1.0, 1.0);
     }
 
-    /// Verwandelt einen Block samt zweiter Haelfte (Tueren, Doppeltruhen) und behaelt den Inhalt.
+    /// Transforms a block including its second half (doors, double chests) and keeps the content.
     fn transform(&mut self, pid: Pid, pos: BlockPos, block: u16, event: Option<i32>) {
         let data = self.data;
         let half = match data.prop(self.world.block(pos), "half") {
@@ -845,7 +845,7 @@ impl Server {
         }
     }
 
-    /// Werkzeuge und Gegenstaende mit eigener Wirkung auf Bloecke.
+    /// Tools and items with their own effect on blocks.
     fn tool_on_block(&mut self, pid: Pid, offhand: bool, item: &ItemStack, placing: &Placing) -> bool {
         let data = self.data;
         let name = data.item(item.id).short_name();
@@ -996,7 +996,7 @@ impl Server {
         for (pos, state) in &parts {
             self.world.place(*pos, *state);
         }
-        // Die zweite Haelfte einer Truhe muss sich anpassen.
+        // The second half of a chest has to adapt.
         if let Some(partner) = self.world.chest_partner(pos) {
             let other = self.world.block(partner);
             let kind = if data.prop(state, "type") == Some("right") { "left" } else { "right" };
@@ -1027,7 +1027,7 @@ impl Server {
         }
     }
 
-    /// Steht jemand dort, wo der Block hin soll?
+    /// Is someone standing where the block should go?
     fn occupied(&self, pos: BlockPos, state: u16) -> bool {
         let corner = [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)];
         let boxes: Vec<Aabb> = self
@@ -1067,7 +1067,7 @@ impl Server {
         }
     }
 
-    // ---- Gegenstaende ohne Block --------------------------------------------------------
+    // ---- Items without a block ----------------------------------------------------------
 
     fn use_item(&mut self, pid: Pid, offhand: bool) {
         if !self.players[pid].present() {
@@ -1126,7 +1126,7 @@ impl Server {
         }
     }
 
-    /// Sperrt einen Gegenstand fuer die Zeit, die seine Art vorsieht.
+    /// Puts an item on cooldown for the time its kind specifies.
     fn start_cooldown(&mut self, pid: Pid, id: i32) {
         let info = self.data.item(id);
         if info.cooldown > 0 {
@@ -1136,7 +1136,7 @@ impl Server {
         }
     }
 
-    /// Zeigt anderen die Essbewegung. Bit 0 = aktiv, Bit 1 = Nebenhand
+    /// Shows others the eating motion. Bit 0 = active, bit 1 = off hand
     fn show_consuming(&mut self, pid: Pid) {
         let player = &self.players[pid];
         let held = player.blocking.or(player.drawing).map(|(_, offhand)| offhand);
@@ -1177,7 +1177,7 @@ impl Server {
             player.food = (player.food + food.nutrition).min(20);
             player.saturation = (player.saturation + food.saturation).min(player.food as f32);
         }
-        // 9 = fertig benutzt, erst danach beendet der Client die Bewegung.
+        // 9 = finished using, only then does the client end the motion.
         player.out.send(packets::entity_event(player.entity, 9));
         let pos = player.pos;
         self.consume(pid, consuming.offhand);
@@ -1258,7 +1258,7 @@ impl Server {
         }
     }
 
-    /// Mittlere Maustaste: holt den Block in die Hand.
+    /// Middle mouse button: brings the block into the hand.
     fn pick_block(&mut self, pid: Pid, pos: BlockPos) {
         if !self.reaches(pid, pos) {
             return;
@@ -1276,7 +1276,7 @@ impl Server {
             if source.is_none() && player.mode != GameMode::Creative {
                 return;
             }
-            // Freier Platz in der Leiste, sonst der gerade gehaltene.
+            // Free slot in the hotbar, otherwise the one currently held.
             let target = hotbar.clone().find(|s| player.items[*s].is_empty()).unwrap_or(HOTBAR + player.held);
             match source {
                 Some(source) => player.items.swap(source, target),
@@ -1292,14 +1292,14 @@ impl Server {
     }
 }
 
-/// Worauf ein Strahl achtet.
+/// What a ray pays attention to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aim {
-    /// Alles, was sich anklicken laesst
+    /// Everything that can be clicked
     Blocks,
-    /// Dazu Fluessigkeitsquellen
+    /// Fluid sources as well
     Fluids,
-    /// Nur, was auch Koerpern im Weg steht
+    /// Only what is also in the way of bodies
     Solid,
 }
 
@@ -1311,7 +1311,7 @@ pub struct Hit {
 }
 
 impl World {
-    /// Erster Block auf einer Strecke. `direction` hat die Laenge 1.
+    /// First block on a line. `direction` has length 1.
     pub fn raycast(&self, from: [f64; 3], direction: [f64; 3], range: f64, aim: Aim) -> Option<Hit> {
         let mut cell = from.map(|v| v.floor() as i32);
         let step: [i32; 3] = direction.map(|d| if d > 0.0 { 1 } else { -1 });
@@ -1340,7 +1340,7 @@ impl World {
         }
     }
 
-    /// Trifft der Strahl den Block in dieser Zelle? `entry` ist sein Eintritt in die Zelle.
+    /// Does the ray hit the block in this cell? `entry` is where it enters the cell.
     fn hit(&self, state: u16, entry: Hit, from: [f64; 3], direction: [f64; 3], range: f64, aim: Aim) -> Option<Hit> {
         let data: &GameData = self.data;
         if data.is_air(state) {

@@ -1,4 +1,4 @@
-//! Fernsteuerung ueber RCON, damit Messungen auch die Sicht des Servers zeigen.
+//! Remote control over RCON, so that measurements also show the server's view.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -13,7 +13,7 @@ impl Rcon {
         let mut rcon = Self(stream);
         rcon.send(1, 3, password)?;
         let (id, _) = rcon.receive()?;
-        if id == -1 { Err(io::Error::other("falsches RCON-Passwort")) } else { Ok(rcon) }
+        if id == -1 { Err(io::Error::other("wrong RCON password")) } else { Ok(rcon) }
     }
 
     fn send(&mut self, id: i32, kind: i32, text: &str) -> io::Result<()> {
@@ -31,7 +31,7 @@ impl Rcon {
         self.0.read_exact(&mut head)?;
         let len = i32::from_le_bytes(head);
         if !(10..=4110).contains(&len) {
-            return Err(io::Error::other("ungueltige Laenge"));
+            return Err(io::Error::other("invalid length"));
         }
         let mut body = vec![0; len as usize];
         self.0.read_exact(&mut body)?;
@@ -39,7 +39,7 @@ impl Rcon {
         Ok((id, String::from_utf8_lossy(&body[8..body.len() - 2]).into_owned()))
     }
 
-    /// Fuehrt einen Befehl aus. Eine leere Anfrage hinterher markiert das Ende der Antwort.
+    /// Runs a command. An empty request afterwards marks the end of the response.
     pub fn run(&mut self, command: &str) -> io::Result<String> {
         self.send(2, 2, command)?;
         self.send(3, 2, "")?;

@@ -1,21 +1,21 @@
-//! Eine Menge von Orten, die in derselben Reihenfolge aufzaehlt wie die des Spiels.
+//! A set of positions that iterates in the same order as the game's.
 //!
-//! Baeume und Moosflaechen merken sich ihre Bloecke in einer Streuwerttabelle und wuerfeln
-//! danach in deren Reihenfolge weiter. Sie muss deshalb Fach fuer Fach stimmen.
+//! Trees and moss patches remember their blocks in a hash table and then keep rolling dice in its
+//! order. It therefore has to match bucket for bucket.
 
 use rc_protocol::BlockPos;
 
 const NONE: u32 = u32::MAX;
-/// So viele Eintraege machen aus einem Fach einen Suchbaum.
+/// This many entries turn a bucket into a search tree.
 const CROWDED: usize = 8;
 
 #[derive(Clone, Debug)]
 struct Entry {
     p: BlockPos,
     hash: i32,
-    /// Naechster Eintrag im selben Fach
+    /// Next entry in the same bucket
     next: u32,
-    /// Lage im Suchbaum: links und rechts
+    /// Position in the search tree: left and right
     children: [u32; 2],
     parent: u32,
     red: bool,
@@ -24,9 +24,9 @@ struct Entry {
 #[derive(Clone, Copy, Debug)]
 struct Bucket {
     first: u32,
-    /// Letzter Eintrag, nur in gewoehnlichen Faechern gepflegt
+    /// Last entry, only maintained in ordinary buckets
     last: u32,
-    /// Wurzel, falls das Fach ein Suchbaum ist
+    /// Root, if the bucket is a search tree
     root: u32,
 }
 
@@ -90,7 +90,7 @@ impl Cells {
         self.entries.push(Entry { p, hash, next: NONE, children: [NONE; 2], parent: NONE, red: false });
         self.len += 1;
         if self.buckets[slot].root != NONE {
-            // Im Suchbaum folgt der neue Eintrag auf den, unter dem er haengt.
+            // In the search tree the new entry follows the one it hangs under.
             let parent = self.attach(slot, new);
             self.at(new).next = self.at(parent).next;
             self.at(parent).next = new;
@@ -98,7 +98,7 @@ impl Cells {
         } else {
             self.append(slot, new);
             if depth >= CROWDED {
-                // Kleine Tabellen wachsen stattdessen vorzeitig.
+                // Small tables grow early instead.
                 if self.buckets.len() < 64 { self.grow() } else { self.treeify(slot) }
             }
         }
@@ -148,7 +148,7 @@ impl Cells {
         }
     }
 
-    /// Entnimmt den ersten Ort.
+    /// Removes the first position.
     pub fn pop(&mut self) -> Option<BlockPos> {
         let slot = self.buckets.iter().position(|bucket| bucket.first != NONE)?;
         let first = self.buckets[slot].first;
@@ -160,7 +160,7 @@ impl Cells {
         Some(self.entries[first as usize].p)
     }
 
-    // --- Suchbaeume: gewoehnliche Rot-Schwarz-Baeume, geordnet nach dem Streuwert
+    // --- Search trees: ordinary red-black trees, ordered by hash value
 
     fn treeify(&mut self, slot: usize) {
         self.buckets[slot].root = NONE;
@@ -175,7 +175,7 @@ impl Cells {
         self.root_to_front(slot);
     }
 
-    /// Die Wurzel steht in der Reihenfolge des Fachs immer vorn.
+    /// The root is always first in the order of the bucket.
     fn root_to_front(&mut self, slot: usize) {
         let Bucket { first, root, .. } = self.buckets[slot];
         if root == first {
@@ -206,7 +206,7 @@ impl Cells {
         usize::from(self.child(self.parent(entry), 1) == entry)
     }
 
-    /// Setzt `new` an die Stelle von `old`, dessen Kinder bleiben, wo sie sind.
+    /// Puts `new` in the place of `old`, whose children stay where they are.
     fn replace(&mut self, slot: usize, old: u32, new: u32) {
         let parent = self.parent(old);
         if parent == NONE {
@@ -220,7 +220,7 @@ impl Cells {
         }
     }
 
-    /// Dreht `entry` zur Seite `side` hinunter.
+    /// Rotates `entry` down to side `side`.
     fn rotate(&mut self, slot: usize, entry: u32, side: usize) {
         let up = self.child(entry, 1 - side);
         let inner = self.child(up, side);
@@ -233,7 +233,7 @@ impl Cells {
         self.at(entry).parent = up;
     }
 
-    /// Haengt einen Eintrag in den Baum und liefert den, unter den er kam.
+    /// Attaches an entry to the tree and returns the one it went under.
     fn attach(&mut self, slot: usize, new: u32) -> u32 {
         let hash = self.entries[new as usize].hash;
         let (mut parent, mut side, mut at) = (NONE, 0, self.buckets[slot].root);
@@ -283,7 +283,7 @@ impl Cells {
     fn detach(&mut self, slot: usize, entry: u32) {
         let [left, right] = self.entries[entry as usize].children;
         if left != NONE && right != NONE {
-            // Tauscht den Platz mit dem naechstgroesseren Eintrag.
+            // Swaps places with the next larger entry.
             let mut heir = right;
             while self.child(heir, 0) != NONE {
                 heir = self.child(heir, 0);
@@ -323,7 +323,7 @@ impl Cells {
         }
     }
 
-    /// Gleicht aus, dass ueber `at` ein schwarzer Eintrag fehlt.
+    /// Compensates for a black entry missing above `at`.
     fn blacken(&mut self, slot: usize, mut at: u32) {
         while self.parent(at) != NONE && !self.is_red(at) {
             let (up, side) = (self.parent(at), self.side(at));
@@ -371,7 +371,7 @@ impl Extend<BlockPos> for Cells {
     }
 }
 
-/// Kleinster und groesster Ort.
+/// Smallest and largest position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
     pub min: BlockPos,
@@ -398,13 +398,43 @@ impl Bounds {
             && p.z <= self.max.z
     }
 
-    /// Ausdehnung in x, y und z.
+    /// Extended on all sides.
+    pub const fn grown(&self, by: i32) -> Self {
+        Self { min: self.min.offset(-by, -by, -by), max: self.max.offset(by, by, by) }
+    }
+
+    pub const fn meets(&self, other: &Self) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+
+    /// Smallest cuboid around both.
+    pub fn joined(&self, other: &Self) -> Self {
+        Self::around([self.min, self.max, other.min, other.max]).unwrap_or(*self)
+    }
+
+    pub const fn center(&self) -> BlockPos {
+        let [x, y, z] = self.size();
+        self.min.offset(x / 2, y / 2, z / 2)
+    }
+
+    /// The same cuboid with its lower edge at this height.
+    pub const fn at_height(&self, y: i32) -> Self {
+        let up = y - self.min.y;
+        Self { min: self.min.offset(0, up, 0), max: self.max.offset(0, up, 0) }
+    }
+
+    /// Extent in x, y and z.
     pub const fn size(&self) -> [i32; 3] {
         [self.max.x - self.min.x + 1, self.max.y - self.min.y + 1, self.max.z - self.min.z + 1]
     }
 }
 
-/// Alle Orte eines Quaders, x laeuft am schnellsten, dann y, dann z.
+/// All positions of a cuboid, x runs fastest, then y, then z.
 pub fn block_box(min: BlockPos, max: BlockPos) -> impl Iterator<Item = BlockPos> {
     let rows = (min.z..=max.z).flat_map(move |z| (min.y..=max.y).map(move |y| (y, z)));
     rows.flat_map(move |(y, z)| (min.x..=max.x).map(move |x| BlockPos::new(x, y, z)))
@@ -429,7 +459,7 @@ mod tests {
 
     #[test]
     fn crowded_buckets_lose_nothing() {
-        // Lauter Orte, die sich in kleinen Tabellen ein Fach teilen.
+        // Nothing but positions that share a bucket in small tables.
         let place = |i: i32| BlockPos::new(i * 1024, 0, 0);
         let mut cells = Cells::default();
         let mut seen = 0;
@@ -446,7 +476,7 @@ mod tests {
         assert!(seen == 400 && cells.is_empty() && cells.iter().next().is_none());
     }
 
-    /// Reihenfolge wie `new HashSet<>()` in Java: Fach 1, 2, dann 16 im Fach 0 zuerst.
+    /// Order as in `new HashSet<>()` in Java: buckets 1, 2, but 16 in bucket 0 first.
     #[test]
     fn order_follows_the_buckets() {
         let mut cells = Cells::default();

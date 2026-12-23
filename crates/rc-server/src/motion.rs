@@ -1,4 +1,4 @@
-//! Kollisionen zwischen beweglichen Koerpern und Bloecken.
+//! Collisions between moving bodies and blocks.
 
 use rc_protocol::BlockPos;
 
@@ -11,7 +11,7 @@ pub struct Aabb {
 }
 
 impl Aabb {
-    /// Koerper mit quadratischer Grundflaeche, `pos` ist die Mitte der Unterseite.
+    /// Body with a square footprint, `pos` is the center of the underside.
     pub fn standing(pos: [f64; 3], width: f64, height: f64) -> Self {
         let r = width / 2.0;
         Self { min: [pos[0] - r, pos[1], pos[2] - r], max: [pos[0] + r, pos[1] + height, pos[2] + r] }
@@ -25,7 +25,7 @@ impl Aabb {
         Self { min: std::array::from_fn(|i| self.min[i] - by[i]), max: std::array::from_fn(|i| self.max[i] + by[i]) }
     }
 
-    /// Umfasst Anfang und Ende einer Bewegung.
+    /// Encloses the start and end of a movement.
     fn swept(self, by: [f64; 3]) -> Self {
         Self {
             min: std::array::from_fn(|i| self.min[i] + by[i].min(0.0)),
@@ -37,12 +37,12 @@ impl Aabb {
         (0..3).all(|i| self.min[i] < other.max[i] && self.max[i] > other.min[i])
     }
 
-    /// Kuerzester Abstand eines Punkts zu diesem Koerper.
+    /// Shortest distance from a point to this body.
     pub fn distance(&self, point: [f64; 3]) -> f64 {
         (0..3).map(|i| (self.min[i] - point[i]).max(point[i] - self.max[i]).max(0.0).powi(2)).sum::<f64>().sqrt()
     }
 
-    /// Kuerzester Abstand zwischen zwei Koerpern.
+    /// Shortest distance between two bodies.
     pub fn gap(&self, other: &Self) -> f64 {
         (0..3)
             .map(|i| (self.min[i] - other.max[i]).max(other.min[i] - self.max[i]).max(0.0).powi(2))
@@ -50,8 +50,7 @@ impl Aabb {
             .sqrt()
     }
 
-    /// Entfernung und Seite, an der ein Strahl eintritt. Innerhalb beginnt er bei 0, dann
-    /// ohne Seite.
+    /// Distance and face at which a ray enters. Inside it starts at 0, then without a face.
     pub fn ray(&self, from: [f64; 3], aim: [f64; 3], range: f64) -> Option<(f64, Option<usize>)> {
         let (mut near, mut far, mut face) = (0.0f64, range, None);
         for axis in 0..3 {
@@ -73,7 +72,7 @@ impl Aabb {
         (near <= far).then_some((near, face))
     }
 
-    /// Alle Bloecke, die dieser Koerper beruehrt.
+    /// All blocks this body touches.
     pub fn blocks(&self) -> impl Iterator<Item = BlockPos> + use<> {
         let low: [i32; 3] = std::array::from_fn(|i| (self.min[i] + 1e-7).floor() as i32);
         let high: [i32; 3] = std::array::from_fn(|i| (self.max[i] - 1e-7).floor() as i32);
@@ -83,12 +82,12 @@ impl Aabb {
     }
 }
 
-/// Seite eines Blocks, durch die ein Strahl entlang dieser Achse eintritt.
+/// Face of a block through which a ray along this axis enters.
 pub fn entry_face(axis: usize, forward: bool) -> usize {
     [[5, 4], [1, 0], [3, 2]][axis][usize::from(forward)]
 }
 
-/// So viel Weg auf einer Achse moeglich ist, bevor eine Box im Weg steht.
+/// How much movement is possible on an axis before a box is in the way.
 fn clip(body: &Aabb, boxes: &[Aabb], axis: usize, mut delta: f64) -> f64 {
     let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
     for block in boxes {
@@ -114,7 +113,7 @@ fn clip(body: &Aabb, boxes: &[Aabb], axis: usize, mut delta: f64) -> f64 {
 fn slide(body: Aabb, boxes: &[Aabb], delta: [f64; 3]) -> [f64; 3] {
     let mut body = body;
     let mut out = [0.0; 3];
-    // Hoehe zuerst, dann die laengere waagerechte Strecke.
+    // Height first, then the longer horizontal distance.
     let order = if delta[0].abs() < delta[2].abs() { [1, 2, 0] } else { [1, 0, 2] };
     for axis in order {
         out[axis] = clip(&body, boxes, axis, delta[axis]);
@@ -128,7 +127,7 @@ fn slide(body: Aabb, boxes: &[Aabb], delta: [f64; 3]) -> [f64; 3] {
 impl World {
     fn boxes(&self, area: Aabb, out: &mut Vec<Aabb>) {
         out.clear();
-        // Zaeune und Mauern ragen einen halben Block ueber ihr Feld hinaus.
+        // Fences and walls extend half a block above their cell.
         let area = Aabb { min: [area.min[0], area.min[1] - 0.5, area.min[2]], max: area.max };
         for pos in area.blocks() {
             let corner = [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)];
@@ -141,14 +140,14 @@ impl World {
         }
     }
 
-    /// Bewegt einen Koerper so weit wie moeglich und liefert den tatsaechlichen Weg.
+    /// Moves a body as far as possible and returns the actual movement.
     pub fn sweep(&self, body: Aabb, delta: [f64; 3]) -> [f64; 3] {
         let mut boxes = Vec::new();
         self.boxes(body.swept(delta), &mut boxes);
         if boxes.is_empty() { delta } else { slide(body, &boxes, delta) }
     }
 
-    /// Wie [`Self::sweep`], steigt dabei aber Stufen bis `step` hinauf.
+    /// Like [`Self::sweep`], but climbs steps up to `step` in the process.
     pub fn walk(&self, body: Aabb, delta: [f64; 3], step: f64) -> [f64; 3] {
         let mut boxes = Vec::new();
         self.boxes(
@@ -173,14 +172,14 @@ impl World {
         [across[0], up + down, across[2]]
     }
 
-    /// Steckt der Koerper in einem Block?
+    /// Is the body stuck in a block?
     pub fn collides(&self, body: Aabb) -> bool {
         let mut boxes = Vec::new();
         self.boxes(body, &mut boxes);
         boxes.iter().any(|b| b.touches(&body))
     }
 
-    /// Steckt `now` in einem Block, den `old` noch nicht beruehrte?
+    /// Is `now` stuck in a block that `old` did not touch yet?
     pub fn enters(&self, old: Aabb, now: Aabb) -> bool {
         let mut boxes = Vec::new();
         self.boxes(now, &mut boxes);

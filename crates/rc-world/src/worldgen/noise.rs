@@ -1,14 +1,14 @@
-//! Gradientenrauschen der Weltgenerierung.
+//! Gradient noise of world generation.
 //!
-//! Gerechnet wird an einzelnen Punkten oder in einem Rutsch ueber ein Raster. Beide Wege
-//! runden verschieden, und das Spiel benutzt mal den einen, mal den anderen. Damit die
-//! Welten uebereinstimmen, muss jeder seine eigene Reihenfolge der Rechenschritte behalten.
+//! It is computed at individual points or in one go over a grid. The two ways round differently,
+//! and the game sometimes uses one and sometimes the other. For the worlds to match, each has to
+//! keep its own order of computation steps.
 
 use serde_json::Value;
 
 use super::random::Random;
 
-/// Raster von Messpunkten, y laeuft am schnellsten, dann x, dann z.
+/// Grid of sample points, y runs fastest, then x, then z.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Volume {
     pub size: [i32; 3],
@@ -34,7 +34,7 @@ impl Volume {
         self.min[axis] + index * self.step[axis]
     }
 
-    /// Letzter Block, den das Raster ueberdeckt.
+    /// Last block the grid covers.
     #[inline]
     pub const fn last(&self, axis: usize) -> i32 {
         self.min[axis] + self.size[axis] * self.step[axis] - 1
@@ -45,7 +45,7 @@ impl Volume {
         (y + (x + z * self.size[0]) * self.size[1]) as usize
     }
 
-    /// Feld eines Blocks, falls er genau auf einem Messpunkt liegt.
+    /// Cell of a block, if it lies exactly on a sample point.
     pub fn index_of(&self, block: [i32; 3]) -> Option<usize> {
         let mut cell = [0; 3];
         for axis in 0..3 {
@@ -59,7 +59,7 @@ impl Volume {
     }
 }
 
-/// Groesste Zahl an Messpunkten uebereinander.
+/// Largest number of sample points on top of each other.
 const MAX_ROWS: usize = 512;
 
 const GRADIENTS: [[f32; 3]; 16] = [
@@ -86,7 +86,7 @@ pub fn lerp(t: f32, a: f32, b: f32) -> f32 {
     a + t * (b - a)
 }
 
-/// Mischt die acht Ecken eines Wuerfels, x am schnellsten, dann y, dann z.
+/// Blends the eight corners of a cube, x fastest, then y, then z.
 #[inline(always)]
 pub fn lerp3(t: [f32; 3], corner: [f32; 8]) -> f32 {
     let [a, b, c, d, e, f, g, h] = corner;
@@ -98,7 +98,7 @@ fn fade(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-/// Haelt Koordinaten weit draussen in dem Bereich, in dem Kommazahlen genau genug sind.
+/// Keeps coordinates far out in the range in which floating-point numbers are precise enough.
 #[inline]
 fn wrap(v: f64) -> f64 {
     const PERIOD: f64 = 33_554_432.0;
@@ -106,7 +106,7 @@ fn wrap(v: f64) -> f64 {
     if (-HALF..HALF).contains(&v) { v } else { v - (v / PERIOD + 0.5).floor() * PERIOD }
 }
 
-/// Ganzzahliger und gebrochener Teil.
+/// Integer and fractional part.
 #[inline]
 fn split(v: f64) -> (i32, f64) {
     let whole = v.floor();
@@ -139,22 +139,22 @@ impl Lattice {
         &GRADIENTS[usize::from(self.perm[(v & 0xFF) as usize] & 15)]
     }
 
-    /// Streuwerte der vier senkrechten Kanten einer Zelle.
+    /// Hash values of the four vertical edges of a cell.
     #[inline(always)]
     fn edges(&self, x0: i32, x1: i32, y: i32) -> [i32; 4] {
         [self.hash(x0 + y), self.hash(x1 + y), self.hash(x0 + y + 1), self.hash(x1 + y + 1)]
     }
 }
 
-/// Ein Rauschen mit einer einzigen Wellenlaenge.
+/// A noise with a single wavelength.
 #[derive(Clone, Debug)]
 pub struct Perlin {
     lattice: Lattice,
-    /// Stufenhoehe, in der die senkrechte Koordinate einrastet, 0 = stufenlos
+    /// Step height to which the vertical coordinate snaps, 0 = continuous
     smear: f64,
 }
 
-/// Eine Hoehenlage im Raster: Zelle, Lage darin und deren Gewicht.
+/// One height in the grid: cell, position inside it and its weight.
 struct Rows {
     cell: [i32; MAX_ROWS],
     inner: [f32; MAX_ROWS],
@@ -170,7 +170,7 @@ impl Perlin {
         Self { lattice: Lattice::new(random, 256.0), smear }
     }
 
-    /// Lage innerhalb der Zelle, bei Stufen auf deren Unterkante gezogen.
+    /// Position within the cell, with steps pulled down to their lower edge.
     #[inline]
     fn settle(&self, raw: f64, inner: f64) -> f32 {
         if self.smear == 0.0 {
@@ -200,7 +200,7 @@ impl Perlin {
         lerp3([fade(x), fade(fy as f32), fade(z)], corner)
     }
 
-    /// Addiert das Rauschen, mit `amplitude` gewichtet, auf jedes Feld des Rasters.
+    /// Adds the noise, weighted with `amplitude`, to every cell of the grid.
     fn add(&self, out: &mut [f32], volume: &Volume, scale: [f64; 2], amplitude: f32) {
         let lattice = &self.lattice;
         let rows = volume.size[1] as usize;
@@ -224,9 +224,9 @@ impl Perlin {
                 let x = fx as f32;
                 let tx = fade(x);
                 let (x0, x1) = (lattice.hash(cx), lattice.hash(cx + 1));
-                let column = columns.next().expect("eine Saeule je Messpunkt");
+                let column = columns.next().expect("one column per sample point");
 
-                // Solange die Hoehe in derselben Zelle bleibt, aendert sich an den Ecken nichts.
+                // As long as the height stays in the same cell, nothing changes at the corners.
                 let mut start = 0;
                 while start < rows {
                     let cell = table.cell[start];
@@ -277,14 +277,14 @@ struct Layer {
     amplitude: f32,
 }
 
-/// Ueberlagerte Rauschen verschiedener Wellenlaengen.
+/// Superimposed noises of different wavelengths.
 #[derive(Clone, Debug)]
 pub struct Layers(Vec<Layer>);
 
 impl Layers {
-    /// Baut ein Rauschen nach seiner Beschreibung in den Spieldaten.
+    /// Builds a noise from its description in the game data.
     pub fn parse(json: &Value, random: &mut Random) -> Result<Self, String> {
-        let first = json["base_octave"].as_i64().ok_or("Rauschen ohne base_octave")? as i32;
+        let first = json["base_octave"].as_i64().ok_or("Noise without base_octave")? as i32;
         let count = json["octave_count"].as_i64().unwrap_or(1) as i32;
         let base = json["base_amplitude"].as_f64().unwrap_or(1.0);
         let legacy = json["normalize"].as_str() == Some("legacy");
@@ -307,7 +307,7 @@ impl Layers {
             amplitude *= 0.5;
         }
 
-        // Alle Rauschen sollen gleich weit ausschlagen, egal wie viele Lagen sie haben.
+        // All noises should swing equally far, no matter how many octaves they have.
         const DEVIATION: f64 = 0.270_224_783_124_521_1;
         const THIRD: f64 = 0.333_333_333_333_333_3;
         let factor = if legacy {
@@ -334,7 +334,7 @@ impl Layers {
         Ok(Self(layers))
     }
 
-    /// Das stufige Grundrauschen, aus dem Berge und Ueberhaenge entstehen.
+    /// The stepped base noise from which mountains and overhangs arise.
     pub fn terraced(random: &mut Random, count: i32, smear: f64, total: f64) -> Self {
         let mut frequency = 1.0;
         let mut amplitude = total / (2f64.powi(count) - 1.0);
@@ -357,7 +357,7 @@ impl Layers {
         })
     }
 
-    /// Addiert das Rauschen auf ein Raster. `scale` gilt waagerecht und senkrecht.
+    /// Adds the noise to a grid. `scale` applies horizontally and vertically.
     pub fn add(&self, out: &mut [f32], volume: &Volume, scale: [f64; 2], amplitude: f32) {
         for layer in &self.0 {
             let scale = scale.map(|s| s * layer.frequency);
@@ -366,7 +366,7 @@ impl Layers {
     }
 }
 
-/// Simplexrauschen, im Spiel fuer Temperatur und Bewuchs benutzt.
+/// Simplex noise, used in the game for temperature and vegetation.
 #[derive(Clone, Debug)]
 pub struct Simplex(Lattice);
 

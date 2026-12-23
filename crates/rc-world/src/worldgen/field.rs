@@ -1,9 +1,8 @@
-//! Fertige Chunks aus unfertigen Nachbarn.
+//! Finished chunks from unfinished neighbors.
 //!
-//! Baeume und Adern reichen in Nachbarchunks hinein. Ein Chunk ist deshalb erst fertig,
-//! wenn alle neun Chunks um ihn herum bewachsen sind, und dafuer brauchen diese wiederum
-//! das Gelaende ihrer Nachbarn. Was mehrere Chunks brauchen, liegt hier, bis es niemand
-//! mehr braucht.
+//! Trees and veins reach into neighboring chunks. A chunk is therefore only finished when all nine
+//! chunks around it have been decorated, and those in turn need the terrain of their neighbors.
+//! What several chunks need is kept here until nobody needs it any more.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -13,26 +12,28 @@ use parking_lot::{Mutex, MutexGuard};
 use rc_protocol::{BlockPos, Compound, Nbt};
 use rustc_hash::FxHashMap;
 
+use super::cells::Bounds;
 use super::climate::{Area, Biomes};
-use super::proto::{FLOOR, MOTION, Proto, SURFACE};
+use super::proto::{FLOOR, Guest, MOTION, Proto, SURFACE};
 use super::shape::UP;
+use super::structure::Zone;
 use super::{HEIGHT, MIN_Y, Overworld};
-use crate::chunk::{BlockEntity, Chunk, ChunkPos, SECTIONS, Section, container_size};
+use crate::chunk::{BlockEntity, Chunk, ChunkPos, LOOSE, SECTIONS, Section, ZONES, container_size};
 use crate::item::fill_container;
 use crate::palette::{BiomeStorage, VOLUME};
 
-/// Mehr unfertige Chunks bleiben nicht liegen.
+/// No more unfinished chunks than this are kept.
 const MAX_SLOTS: usize = 640;
-/// Alle neun Nachbarn haben ihren Bewuchs beigetragen.
+/// All nine neighbors have contributed their decoration.
 const COMPLETE: u16 = 0x1FF;
-/// Ein Chunk und alles, was zu ihm beitraegt: so viele Chunks in jede Richtung
+/// A chunk and everything that contributes to it: this many chunks in each direction
 const REACH: i32 = 3;
 const WIDTH: i32 = 2 * REACH + 1;
 
 #[derive(Default)]
 struct Land {
     proto: Option<Box<Proto>>,
-    /// Nachbarn, deren Bewuchs schon enthalten ist, ein Bit je Chunk
+    /// Neighbors whose decoration is already included, one bit per chunk
     grown: u16,
     delivered: bool,
 }
@@ -41,7 +42,7 @@ struct Land {
 struct Slot {
     biomes: OnceLock<Arc<Biomes>>,
     land: Mutex<Land>,
-    /// Hat dieser Chunk seinen Bewuchs verteilt?
+    /// Has this chunk distributed its decoration?
     done: Mutex<bool>,
     used: AtomicU64,
 }
@@ -53,7 +54,7 @@ pub struct Field {
     last: Mutex<Instant>,
 }
 
-/// Ausschnitt um einen Chunk, den ein Faden gerade bearbeitet.
+/// Window around a chunk that a thread is currently working on.
 struct Window<'a> {
     world: &'a Overworld,
     x: i32,
@@ -78,10 +79,10 @@ impl Window<'_> {
         let biomes = Self::around(x, z)
             .map(|(x, z)| self.slot(x, z).biomes.get_or_init(|| Arc::new(self.world.biomes(x, z))).clone());
         let area = Area::new(biomes.each_ref().map(|b| &**b), x, z, self.world.zoom);
-        land.proto = Some(Box::new(self.world.terrain(x, z, biomes[4].clone(), &area, None)));
+        land.proto = Some(Box::new(self.world.terrain(x, z, biomes[4].clone(), &area)));
     }
 
-    /// Sperrt einen Chunk samt Nachbarn, immer in derselben Reihenfolge.
+    /// Locks a chunk including its neighbors, always in the same order.
     fn lock(&self, x: i32, z: i32) -> [MutexGuard<'_, Land>; 9] {
         let places = Self::around(x, z);
         places.iter().for_each(|(x, z)| self.build(*x, *z));
@@ -89,7 +90,7 @@ impl Window<'_> {
     }
 
     fn protos<'g>(guards: &'g mut [MutexGuard<'_, Land>; 9]) -> [&'g mut Proto; 9] {
-        guards.each_mut().map(|land| &mut **land.proto.as_mut().expect("eben gebaut"))
+        guards.each_mut().map(|land| &mut **land.proto.as_mut().expect("just built"))
     }
 
     fn grow(&self, x: i32, z: i32) {
@@ -97,14 +98,14 @@ impl Window<'_> {
         if !*done {
             let mut guards = self.lock(x, z);
             self.world.decorate(Self::protos(&mut guards), |_, _, _, _| ());
-            // Vom Nachbarn aus gesehen liegt dieser Chunk auf der anderen Seite.
+            // Seen from the neighbor, this chunk lies on the other side.
             guards.iter_mut().enumerate().for_each(|(i, land)| land.grown |= 1 << (8 - i));
             *done = true;
         }
     }
 
-    /// Bringt den mittleren Chunk zu Ende. `None`, wenn ihm Bewuchs entgangen ist, weil
-    /// er zwischendurch verworfen und neu gebaut wurde.
+    /// Completes the middle chunk. `None` if it missed some decoration because it was discarded and
+    /// rebuilt in the meantime.
     fn finish<T>(&self, read: impl FnOnce(&Proto) -> T) -> Option<T> {
         let (x, z) = (self.x, self.z);
         Self::around(x, z).iter().for_each(|(x, z)| self.grow(*x, *z));
@@ -149,16 +150,16 @@ impl Field {
         Window { world: &self.world, x, z, slots }
     }
 
-    /// Liest einen fertigen Chunk.
+    /// Reads a finished chunk.
     fn finished<T>(&self, x: i32, z: i32, mut read: impl FnMut(&Proto) -> T) -> T {
         *self.last.lock() = Instant::now();
         let window = self.window(x, z, false);
         let result = window.finish(&mut read).or_else(|| self.window(x, z, true).finish(&mut read));
         self.forget_around(x, z);
-        result.expect("ein eigener Ausschnitt ist immer vollstaendig")
+        result.expect("a private window is always complete")
     }
 
-    /// Verwirft Chunks, deren Nachbarn alle fertig sind.
+    /// Discards chunks whose neighbors are all finished.
     fn forget_around(&self, x: i32, z: i32) {
         let mut slots = self.slots.lock();
         let delivered = |slots: &FxHashMap<(i32, i32), Arc<Slot>>, place: &(i32, i32)| {
@@ -171,7 +172,7 @@ impl Field {
         }
     }
 
-    /// Gibt den Zwischenspeicher frei, wenn laenger nichts zu erzeugen war.
+    /// Frees the cache when nothing has had to be generated for a while.
     pub fn rest(&self) {
         if self.last.lock().elapsed() > Duration::from_secs(10) {
             let slots = std::mem::take(&mut *self.slots.lock());
@@ -188,7 +189,7 @@ impl Field {
         let data = self.world.tables.data;
         let sections: [Arc<Section>; SECTIONS] = std::array::from_fn(|section| {
             let mut states = [0; VOLUME];
-            for (column, blocks) in proto.blocks.chunks_exact(HEIGHT as usize).enumerate() {
+            for (column, blocks) in proto.blocks.as_chunks::<{ HEIGHT as usize }>().0.iter().enumerate() {
                 for (y, state) in blocks[section * 16..][..16].iter().enumerate() {
                     states[y << 8 | column] = *state;
                 }
@@ -211,7 +212,7 @@ impl Field {
             let entity = match (content.string("LootTable"), container_size(name)) {
                 (Some(table), Some(size)) => {
                     let seed = content.int("LootTableSeed").unwrap_or(0);
-                    let biome = proto.biomes[super::climate::cell(p.x >> 2 & 3, p.y - MIN_Y >> 2, p.z >> 2 & 3)];
+                    let biome = proto.biomes[super::climate::cell(p.x >> 2 & 3, (p.y - MIN_Y) >> 2, p.z >> 2 & 3)];
                     let biome = data.registry_name("minecraft:worldgen/biome", i32::from(biome)).unwrap_or_default();
                     BlockEntity::Container(fill_container(data, table, seed, size, biome))
                 }
@@ -229,11 +230,23 @@ impl Field {
                 extra.put(key, ticks(places));
             }
         }
+        if !proto.guests.is_empty() {
+            let guest = |guest: &Guest| guest.content.clone().with("Pos", guest.pos.map(Nbt::Double).to_vec()).into();
+            extra.put(LOOSE, proto.guests.iter().map(guest).collect::<Vec<Nbt>>());
+        }
+        let zones = self.world.structures.as_ref().map(|known| known.zones(&self.world, pos.x, pos.z));
+        if let Some(zones) = zones.filter(|zones| !zones.is_empty()) {
+            let zone = |Zone { structure, bounds: Bounds { min, max } }: Zone| {
+                let corners = Nbt::IntArray(vec![min.x, min.y, min.z, max.x, max.y, max.z]);
+                Compound::new().with("id", structure).with("box", corners).into()
+            };
+            extra.put(ZONES, zones.into_iter().map(zone).collect::<Vec<Nbt>>());
+        }
         chunk.extra = (!extra.0.is_empty()).then(|| Arc::new(extra));
         chunk
     }
 
-    /// Einstiegspunkt: der erste trockene Platz in den Chunks um den Ursprung der Welt.
+    /// Spawn point: the first dry place in the chunks around the origin of the world.
     pub fn find_spawn(&self) -> BlockPos {
         let (cx, cz) = self.world.origin();
         let (mut x, mut z, mut dx, mut dz) = (0i32, 0i32, 0, -1);

@@ -1,5 +1,5 @@
-//! Kleiner Client ohne Darstellung. Er spricht Anmeldung, Konfiguration und die
-//! Pakete, die ein Server von jedem Spieler erwartet, mehr nicht.
+//! Small client without rendering. It speaks login, configuration and the packets a server expects
+//! from every player, nothing more.
 
 pub mod rcon;
 
@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Der Text samt Anhaengen. Uebersetzungen erscheinen als Schluessel mit Angaben.
+/// The text including its children. Translations appear as their key with arguments.
 fn flatten(tag: &Nbt, out: &mut String) {
     match tag {
         Nbt::String(text) => out.push_str(text),
@@ -36,7 +36,7 @@ fn flatten(tag: &Nbt, out: &mut String) {
     }
 }
 
-/// Eine Verbindung. Nach [`Client::join`] ist sie im Spiel.
+/// A connection. After [`Client::join`] it is in the game.
 pub struct Client {
     pub data: &'static GameData,
     pub name: String,
@@ -45,12 +45,12 @@ pub struct Client {
     output: BytesMut,
     decoder: FrameDecoder,
     encoder: FrameEncoder,
-    /// Das zuletzt gelesene Paket samt Kennung
+    /// The packet read last, including its ID
     pub packet: Vec<u8>,
-    /// Empfangene Bytes, wie sie ueber die Leitung gingen
+    /// Bytes received, as they went over the wire
     pub received: u64,
     pub entity: i32,
-    /// Bestaetigter Ort, `None` bis zum ersten Ortspaket
+    /// Confirmed position, `None` until the first position packet
     pub pos: Option<[f64; 3]>,
     pub sequence: i32,
 }
@@ -73,8 +73,8 @@ impl Client {
             pos: None,
             sequence: 0,
         };
-        let (host, port) = addr.rsplit_once(':').ok_or("Adresse ohne Anschluss")?;
-        let port: u16 = port.parse().map_err(|_| "ungueltiger Anschluss")?;
+        let (host, port) = addr.rsplit_once(':').ok_or("Address without a port")?;
+        let port: u16 = port.parse().map_err(|_| "invalid port")?;
         client
             .raw(0, |out| {
                 out.varint(data.protocol);
@@ -86,7 +86,7 @@ impl Client {
         Ok(client)
     }
 
-    /// Fragt den Eintrag der Serverliste ab und liefert das JSON.
+    /// Queries the server list entry and returns the JSON.
     pub async fn status(data: &'static GameData, addr: &str) -> Result<String, String> {
         let mut client = Self::open(data, addr, "", 1).await?;
         client.raw(0, |_| {}).await?;
@@ -95,13 +95,13 @@ impl Client {
         r.varint().and_then(|_| r.string(1 << 18).map(str::to_owned)).map_err(|e| e.to_string())
     }
 
-    /// Meldet sich ohne Konto an und geht bis ins Spiel.
+    /// Logs in without an account and proceeds into the game.
     pub async fn join(data: &'static GameData, addr: &str, name: &str, view: i8) -> Result<Self, String> {
         Self::enter(data, addr, name, view, None).await
     }
 
-    /// Wie [`Self::join`], tritt dabei aber als Velocity-Proxy auf. `ip` ist die Adresse,
-    /// die er fuer den Spieler nennt, `secret` das gemeinsame Geheimnis.
+    /// Like [`Self::join`], but poses as a Velocity proxy. `ip` is the address it reports for the
+    /// player, `secret` the shared secret.
     pub async fn join_as_proxy(
         data: &'static GameData,
         addr: &str,
@@ -115,7 +115,7 @@ impl Client {
         body.uuid(Uuid(0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF));
         body.string(name);
         body.varint(0);
-        let mut answer = sign_forwarding(secret.as_bytes(), &body).ok_or("leeres Geheimnis")?.to_vec();
+        let mut answer = sign_forwarding(secret.as_bytes(), &body).ok_or("empty secret")?.to_vec();
         answer.extend_from_slice(&body);
         Self::enter(data, addr, name, 4, Some(answer)).await
     }
@@ -148,7 +148,7 @@ impl Client {
             } else if id == ids.login_finished {
                 break;
             } else if id == ids.login_disconnect {
-                return Err(format!("abgelehnt: {}", r.string(1 << 16).unwrap_or_default()));
+                return Err(format!("rejected: {}", r.string(1 << 16).unwrap_or_default()));
             } else if id == ids.custom_query {
                 let query = r.varint().map_err(|e| e.to_string())?;
                 let answer = forwarding.as_deref();
@@ -160,9 +160,9 @@ impl Client {
                     })
                     .await?;
             } else if id == ids.hello {
-                return Err("Der Server verlangt ein Konto (online-mode=true)".into());
+                return Err("The server requires an account (online-mode=true)".into());
             } else {
-                return Err(format!("unerwartetes Paket {id} bei der Anmeldung"));
+                return Err(format!("unexpected packet {id} during login"));
             }
         }
         client.raw(packets.login_id(LoginIn::LoginAcknowledged), |_| {}).await?;
@@ -194,19 +194,19 @@ impl Client {
         }
     }
 
-    /// Inhalt des letzten Pakets hinter der Kennung.
+    /// Content of the last packet after the ID.
     pub fn body(&self) -> &[u8] {
         let mut r = Reader::new(&self.packet);
         let _ = r.varint();
         r.rest()
     }
 
-    /// Text eines Trennungspakets.
+    /// Text of a disconnect packet.
     pub fn reason(&self) -> String {
-        self.text().unwrap_or_else(|| "ohne Begruendung".into())
+        self.text().unwrap_or_else(|| "no reason given".into())
     }
 
-    /// Liest einen Text am Anfang des letzten Pakets, ohne Farben.
+    /// Reads a text at the start of the last packet, without colors.
     pub fn text(&self) -> Option<String> {
         let tag = Nbt::read_network(&mut Reader::new(self.body())).ok()??;
         let mut out = String::new();
@@ -215,18 +215,18 @@ impl Client {
     }
 
     async fn expect(&mut self) -> Result<i32, String> {
-        tokio::time::timeout(PATIENCE, self.next()).await.map_err(|_| "keine Antwort vom Server".to_owned())?
+        tokio::time::timeout(PATIENCE, self.next()).await.map_err(|_| "no answer from the server".to_owned())?
     }
 
-    /// Liest das naechste Paket nach [`Self::packet`] und liefert seine Kennung.
-    /// Ein abgebrochener Aufruf verliert nichts.
+    /// Reads the next packet into [`Self::packet`] and returns its ID. A cancelled call loses
+    /// nothing.
     pub async fn next(&mut self) -> Result<i32, String> {
         loop {
             if self.decoder.next(&mut self.input, &mut self.packet).map_err(|e| format!("{e:?}"))? {
                 return Reader::new(&self.packet).varint().map_err(|e| e.to_string());
             }
             match self.stream.read_buf(&mut self.input).await {
-                Ok(0) => return Err("Verbindung geschlossen".into()),
+                Ok(0) => return Err("Connection closed".into()),
                 Ok(n) => self.received += n as u64,
                 Err(e) => return Err(e.to_string()),
             }
@@ -250,7 +250,7 @@ impl Client {
         sent.map_err(|e: io::Error| e.to_string())
     }
 
-    /// Merkt ein Spielpaket vor. Es geht mit dem naechsten [`Self::flush`] hinaus.
+    /// Queues a play packet. It goes out with the next [`Self::flush`].
     pub fn queue(&mut self, kind: PlayIn, body: impl FnOnce(&mut Vec<u8>)) -> Result<(), String> {
         self.push(self.data.packets.play_id(kind), body)
     }
@@ -260,7 +260,7 @@ impl Client {
         self.flush().await
     }
 
-    /// Erledigt, was jeder Client beantworten muss. `Err` bei Trennung.
+    /// Handles what every client has to answer. `Err` on disconnect.
     pub async fn answer(&mut self, id: i32) -> Result<(), String> {
         let ids = &self.data.packets.play_out;
         let packet = std::mem::take(&mut self.packet);
@@ -298,13 +298,13 @@ impl Client {
         if self.output.is_empty() { Ok(()) } else { self.flush().await }
     }
 
-    /// Liest und beantwortet Pakete, bis `wanted` zutrifft. Nur fuer Tests.
+    /// Reads and answers packets until `wanted` matches. Only for tests.
     pub async fn until(&mut self, what: &str, mut wanted: impl FnMut(&Self, i32) -> bool) -> Result<(), String> {
         let limit = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let id = match tokio::time::timeout_at(limit, self.next()).await {
                 Ok(id) => id?,
-                Err(_) => return Err(format!("{}: vergeblich gewartet auf: {what}", self.name)),
+                Err(_) => return Err(format!("{}: waited in vain for: {what}", self.name)),
             };
             self.answer(id).await?;
             if wanted(self, id) {
@@ -313,7 +313,7 @@ impl Client {
         }
     }
 
-    // ---- Handlungen --------------------------------------------------------------------------
+    // ---- Actions -----------------------------------------------------------------------------
 
     pub fn walk_to(&mut self, pos: [f64; 3], yaw: f32, ground: bool) -> Result<(), String> {
         self.pos = Some(pos);
@@ -341,7 +341,7 @@ impl Client {
         .await
     }
 
-    /// Legt im Kreativmodus einen Gegenstand in einen Platz des Inventars.
+    /// Puts an item into an inventory slot in creative mode.
     pub fn creative_slot(&mut self, slot: i16, item: i32, count: i32) -> Result<(), String> {
         self.queue(PlayIn::SetCreativeModeSlot, |out| {
             out.put_i16(slot);
@@ -352,7 +352,7 @@ impl Client {
         })
     }
 
-    /// Benutzt den gehaltenen Gegenstand auf der Oberseite eines Blocks.
+    /// Uses the held item on the top of a block.
     pub fn use_on(&mut self, pos: BlockPos) -> Result<(), String> {
         self.sequence += 1;
         let sequence = self.sequence;
@@ -367,7 +367,7 @@ impl Client {
         })
     }
 
-    /// Beginnt einen Block abzubauen. Im Kreativmodus ist er damit weg.
+    /// Starts mining a block. In creative mode that removes it.
     pub fn dig(&mut self, pos: BlockPos) -> Result<(), String> {
         self.sequence += 1;
         let sequence = self.sequence;

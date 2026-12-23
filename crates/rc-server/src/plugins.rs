@@ -1,7 +1,7 @@
-//! Schnittstelle fuer Erweiterungen.
+//! Interface for extensions.
 //!
-//! Native Erweiterungen sind Rust-Typen mit [`Plugin`] und werden einkompiliert (siehe
-//! `examples/native_plugin.rs`). Skripte aus `plugins/*.rhai` nutzen dieselben Haken.
+//! Native extensions are Rust types with [`Plugin`] and are compiled in (see
+//! `examples/native_plugin.rs`). Scripts from `plugins/*.rhai` use the same hooks.
 
 use std::path::Path;
 
@@ -15,16 +15,16 @@ use rc_protocol::BlockPos;
 pub struct PluginCommand {
     pub name: String,
     pub about: String,
-    /// Noetige Rechtestufe, 0 = alle
+    /// Required permission level, 0 = everyone
     pub level: u8,
 }
 
-/// Haken einer Erweiterung. Alle laufen im Spieltakt, duerfen ihn also nicht aufhalten.
+/// Hooks of an extension. All of them run in the game loop, so they must not hold it up.
 #[allow(unused_variables)]
 pub trait Plugin {
     fn name(&self) -> &str;
 
-    /// Eigene Befehle, die bei [`Self::on_command`] ankommen
+    /// Its own commands, which arrive at [`Self::on_command`]
     fn commands(&self) -> Vec<PluginCommand> {
         Vec::new()
     }
@@ -39,39 +39,39 @@ pub trait Plugin {
 
     fn on_quit(&mut self, server: &mut Server, player: Pid) {}
 
-    /// Liefert die Nachricht, wie sie erscheinen soll, oder `None` zum Unterdruecken.
+    /// Returns the message as it should appear, or `None` to suppress it.
     fn on_chat(&mut self, server: &mut Server, player: Pid, message: String) -> Option<String> {
         Some(message)
     }
 
-    /// `false` verhindert das Abbauen.
+    /// `false` prevents the mining.
     fn on_break(&mut self, server: &mut Server, player: Pid, pos: BlockPos, state: u16) -> bool {
         true
     }
 
-    /// `false` verhindert das Setzen.
+    /// `false` prevents the placing.
     fn on_place(&mut self, server: &mut Server, player: Pid, pos: BlockPos, state: u16) -> bool {
         true
     }
 
-    /// Rechtsklick auf einen Block. `false` verhindert jede Wirkung.
+    /// Right-click on a block. `false` prevents any effect.
     fn on_interact(&mut self, server: &mut Server, player: Pid, pos: BlockPos) -> bool {
         true
     }
 
-    /// `false` verhindert den Angriff.
+    /// `false` prevents the attack.
     fn on_attack(&mut self, server: &mut Server, attacker: Pid, victim: Pid) -> bool {
         true
     }
 
     fn on_death(&mut self, server: &mut Server, player: Pid, killer: Option<Pid>) {}
 
-    /// `true`, wenn der Befehl bearbeitet wurde.
+    /// `true` if the command was handled.
     fn on_command(&mut self, server: &mut Server, source: &mut Source, name: &str, args: &[&str]) -> bool {
         false
     }
 
-    /// Skripte werden bei `/reload` neu gelesen, einkompilierte Erweiterungen nicht.
+    /// Scripts are read again on `/reload`, compiled-in extensions are not.
     fn is_script(&self) -> bool {
         false
     }
@@ -109,7 +109,7 @@ impl Plugins {
     }
 }
 
-/// Liest alle Skripte eines Ordners. Fehlerhafte werden gemeldet und ausgelassen.
+/// Reads all scripts of a folder. Faulty ones are reported and left out.
 fn read_scripts(dir: &Path) -> Vec<Box<dyn Plugin>> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut files: Vec<_> =
@@ -119,21 +119,21 @@ fn read_scripts(dir: &Path) -> Vec<Box<dyn Plugin>> {
     for file in files {
         match Script::load(&file) {
             Ok(script) => out.push(Box::new(script)),
-            Err(e) => error!("Skript {}: {e}", file.display()),
+            Err(e) => error!("Script {}: {e}", file.display()),
         }
     }
     out
 }
 
 impl Server {
-    /// Laedt Skripte und schaltet alle Erweiterungen ein.
+    /// Loads scripts and enables all extensions.
     pub fn enable_plugins(&mut self) {
         self.plugins.list.extend(read_scripts(&self.dir.join("plugins")));
         self.with_plugins(|plugin, server| plugin.on_enable(server));
         self.plugins.collect_commands();
         self.refresh_commands();
         if !self.plugins.is_empty() {
-            info!("Erweiterungen: {}", self.plugins.names().join(", "));
+            info!("Extensions: {}", self.plugins.names().join(", "));
         }
     }
 
@@ -151,6 +151,6 @@ impl Server {
         self.plugins.list = native;
         self.plugins.collect_commands();
         self.refresh_commands();
-        info!("Skripte neu geladen: {}", self.plugins.names().join(", "));
+        info!("Reloaded scripts: {}", self.plugins.names().join(", "));
     }
 }

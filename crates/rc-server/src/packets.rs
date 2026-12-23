@@ -1,5 +1,5 @@
-//! Bausteine fuer ausgehende Spielpakete. Jede Funktion liefert ID und Inhalt,
-//! gerahmt wird erst im Ausgangskorb.
+//! Building blocks for outgoing play packets. Every function returns ID and content, framing only
+//! happens in the outbox.
 
 use bytes::BufMut;
 use rc_data::data;
@@ -21,17 +21,17 @@ fn begin(id: i32) -> Buf {
     out
 }
 
-/// Ereignisse des `game_event`-Pakets
+/// Events of the `game_event` packet
 pub mod game {
     pub const RAIN_START: u8 = 1;
     pub const RAIN_STOP: u8 = 2;
     pub const MODE: u8 = 3;
-    /// Klang beim Schuetzen nach einem Treffer
+    /// Sound for the shooter after a hit
     pub const ARROW_HIT: u8 = 6;
     pub const RAIN_LEVEL: u8 = 7;
     pub const THUNDER_LEVEL: u8 = 8;
     pub const INSTANT_RESPAWN: u8 = 11;
-    /// Ohne dieses Signal bleibt der Client im Ladebildschirm.
+    /// Without this signal the client stays in the loading screen.
     pub const AWAIT_CHUNKS: u8 = 13;
 }
 
@@ -150,7 +150,7 @@ pub fn simulation_distance(distance: i32) -> Buf {
 
 pub fn forget_chunk(pos: ChunkPos) -> Buf {
     let mut out = begin(ids().forget_level_chunk);
-    // Der Client liest beide Werte als eine Zahl, daher zuerst z.
+    // The client reads both values as one number, hence z first.
     out.put_i32(pos.z);
     out.put_i32(pos.x);
     out
@@ -179,7 +179,7 @@ pub fn block_ack(sequence: i32) -> Buf {
     out
 }
 
-/// Fortschritt beim Abbauen, `None` entfernt die Risse.
+/// Mining progress, `None` removes the cracks.
 pub fn block_destruction(entity: i32, pos: BlockPos, stage: Option<u8>) -> Buf {
     let mut out = begin(ids().block_destruction);
     out.varint(entity);
@@ -274,7 +274,7 @@ pub fn swing(entity: i32, offhand: bool) -> Buf {
     out
 }
 
-/// Druckwelle samt Klang und Partikeln, `knock` stoesst den Empfaenger weg.
+/// Shock wave including sound and particles, `knock` pushes the recipient away.
 pub fn explosion(center: [f64; 3], power: f32, knock: Option<[f64; 3]>) -> Buf {
     let mut out = begin(ids().explode);
     center.iter().for_each(|v| out.put_f64(*v));
@@ -285,13 +285,13 @@ pub fn explosion(center: [f64; 3], power: f32, knock: Option<[f64; 3]>) -> Buf {
     let id = |registry: &str, name: &str| data().registry_id(registry, name).unwrap_or(0);
     out.varint(id("minecraft:particle_type", "minecraft:explosion_emitter"));
     out.varint(id("minecraft:sound_event", "minecraft:entity.generic.explode") + 1);
-    // Keine Partikel fuer einzelne Bloecke, aber mit Knall
+    // No particles for individual blocks, but with a bang
     out.varint(0);
     out.boolean(true);
     out
 }
 
-/// 0 = Aufwachen, 1 = kritischer Treffer, 2 = magischer Treffer
+/// 0 = waking up, 1 = critical hit, 2 = magical hit
 pub fn animate(entity: i32, kind: u8) -> Buf {
     let mut out = begin(ids().animate);
     out.varint(entity);
@@ -332,7 +332,7 @@ pub fn combat_kill(entity: i32, message: &Text) -> Buf {
     out
 }
 
-/// Sichtbare Ausruestung: Haupthand, Nebenhand, Fuesse, Beine, Brust, Kopf
+/// Visible equipment: main hand, off hand, feet, legs, chest, head
 pub fn equipment(entity: i32, items: &[(u8, &ItemStack)]) -> Buf {
     let mut out = begin(ids().set_equipment);
     out.varint(entity);
@@ -344,8 +344,8 @@ pub fn equipment(entity: i32, items: &[(u8, &ItemStack)]) -> Buf {
     out
 }
 
-/// Eigenschaften als Kennung, Grundwert und Zuschlaege. Die Zuschlaege bleiben getrennt,
-/// weil der Client den Grundwert fuer die Beschreibung von Gegenstaenden heranzieht.
+/// Attributes as ID, base value and modifiers. The modifiers stay separate because the client uses
+/// the base value for item descriptions.
 pub fn attributes(entity: i32, values: &[(i32, f64, Vec<Modifier>)]) -> Buf {
     let mut out = begin(ids().update_attributes);
     out.varint(entity);
@@ -380,7 +380,7 @@ pub fn remove_effect(entity: i32, id: i32) -> Buf {
     out
 }
 
-/// Sperrt einen Gegenstand beim Client fuer einige Ticks.
+/// Puts an item on cooldown at the client for a few ticks.
 pub fn cooldown(item: &str, ticks: u32) -> Buf {
     let mut out = begin(ids().cooldown);
     out.string(item);
@@ -442,7 +442,7 @@ pub fn sign_editor(pos: BlockPos, back: bool) -> Buf {
     out
 }
 
-/// `clock` ist die Kennung der Weltuhr, `rate` ihre Geschwindigkeit (0 = steht).
+/// `clock` is the ID of the world clock, `rate` its speed (0 = stopped).
 pub fn time(age: i64, clock: i32, day_time: i64, rate: f32) -> Buf {
     let mut out = begin(ids().set_time);
     out.put_i64(age);
@@ -467,7 +467,7 @@ fn boss_event(id: Uuid, action: i32) -> Buf {
     out
 }
 
-/// Zeigt eine durchgehende Leiste am oberen Bildrand, `progress` von 0 bis 1.
+/// Shows a continuous bar at the top of the screen, `progress` from 0 to 1.
 pub fn boss_bar_show(id: Uuid, title: &Text, progress: f32, color: i32) -> Buf {
     let mut out = boss_event(id, 0);
     title.write(&mut out);
@@ -482,7 +482,7 @@ pub fn boss_bar_hide(id: Uuid) -> Buf {
     boss_event(id, 1)
 }
 
-/// Aendert Fuellung, Text und Farbe einer Leiste, die der Client schon kennt.
+/// Changes the fill, text and color of a bar the client already knows.
 pub fn boss_bar_update(id: Uuid, title: &Text, progress: f32, color: i32) -> [Buf; 3] {
     let mut fill = boss_event(id, 2);
     fill.put_f32(progress);
@@ -518,7 +518,7 @@ pub fn info_remove(players: &[Uuid]) -> Buf {
     out
 }
 
-/// Kopf eines `player_info_update`. Danach folgen je Spieler UUID und Felder.
+/// Head of a `player_info_update`. UUID and fields follow for each player.
 pub fn info_update(mask: u8, count: usize) -> Buf {
     let mut out = begin(ids().player_info_update);
     out.put_u8(mask);
@@ -539,7 +539,7 @@ pub fn suggestions(id: i32, start: usize, length: usize, entries: &[String]) -> 
     out
 }
 
-/// Schreibt Metadaten einer Entitaet. Typnummern siehe `EntityDataSerializers`.
+/// Writes metadata of an entity. For type numbers see `EntityDataSerializers`.
 pub struct Meta(Buf);
 
 impl Meta {
@@ -567,10 +567,17 @@ impl Meta {
         out
     }
 
-    /// Zahl mit eigener Uebertragungsart, etwa ein Eintrag einer Registry
+    /// Number with a serializer of its own, such as an entry of a registry
     pub fn raw(self, index: u8, form: i32, value: i32) -> Self {
         let mut out = self.entry(index, form);
         out.0.varint(value);
+        out
+    }
+
+    /// Origin, profession and experience of a villager
+    pub fn villager(self, index: u8, form: i32, own: [i32; 3]) -> Self {
+        let mut out = self.entry(index, form);
+        own.into_iter().for_each(|value| out.0.varint(value));
         out
     }
 
@@ -607,7 +614,7 @@ impl Meta {
         out
     }
 
-    /// Farbige Teilchen um eine lebende Entitaet.
+    /// Colored particles around a living entity.
     pub fn swirl(self, colors: &[i32]) -> Self {
         let kind = data().registry_id("minecraft:particle_type", "minecraft:entity_effect").unwrap_or(0);
         let mut out = self.entry(10, 17);

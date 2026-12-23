@@ -1,8 +1,7 @@
-//! Grundwasser: Hoehlen koennen eigene Wasser- und Lavaspiegel haben.
+//! Groundwater: caves can have water and lava levels of their own.
 //!
-//! Unterhalb der Oberflaeche liegt in jeder Rasterzelle ein Mittelpunkt mit eigenem
-//! Spiegel. Welcher gilt, entscheidet der Abstand. Zwischen verschiedenen Spiegeln
-//! bleibt eine Wand stehen.
+//! Below the surface every grid cell has a center point with its own fluid level. Which one applies
+//! is decided by the distance. Between different levels a wall remains standing.
 
 use rustc_hash::FxHashMap;
 
@@ -25,7 +24,7 @@ struct Level {
 }
 
 impl Level {
-    /// Ohne ortsnahen Einfluss: Lava ganz unten, darueber das Meer.
+    /// Without any local influence: lava at the very bottom, the sea above it.
     const fn global(y: i32) -> Self {
         if y < LAVA_LEVEL {
             Self { top: LAVA_LEVEL, fluid: Fluid::Lava }
@@ -39,12 +38,12 @@ impl Level {
     }
 }
 
-/// Weit unter der Welt, also ohne Fluessigkeit
+/// Far below the world, in other words without fluid
 const DRY: i32 = -32_512;
-/// Ab diesem Verhaeltnis der Abstaende kann Fluessigkeit in Bewegung geraten.
+/// From this ratio of distances on, fluid can start moving.
 const RESTLESS: f64 = 1.0 - (144.0 - 100.0) / 25.0;
 
-/// Abstaende der Chunks, deren Oberflaeche den Spiegel begrenzt
+/// Offsets of the chunks whose surface limits the level
 const AROUND: [(i32, i32); 13] =
     [(0, 0), (-2, -1), (-1, -1), (0, -1), (1, -1), (-3, 0), (-2, 0), (-1, 0), (1, 0), (-2, 1), (-1, 1), (0, 1), (1, 1)];
 
@@ -53,15 +52,15 @@ pub struct Aquifer<'a> {
     seeds: Positional,
     min: [i32; 3],
     size: [i32; 3],
-    /// Mittelpunkte und Spiegel je Rasterzelle, erst bei Bedarf bestimmt
+    /// Center points and levels per grid cell, only determined when needed
     centers: Vec<Option<[i32; 3]>>,
     levels: Vec<Option<Level>>,
-    /// Oberflaeche je Vierer-Spalte rund um den Chunk
+    /// Surface per column of four around the chunk
     surface: Vec<i32>,
     area: Volume,
-    /// Einzeln bestimmte Oberflaechen ausserhalb davon
+    /// Individually determined surfaces outside of that
     outside: FxHashMap<(i32, i32), i32>,
-    /// Darueber gilt immer der allgemeine Spiegel.
+    /// Above it the general level always applies.
     ceiling: i32,
 }
 
@@ -94,8 +93,8 @@ impl<'a> Aquifer<'a> {
         Self { router, seeds, min, size, centers, levels, surface, area, outside: FxHashMap::default(), ceiling }
     }
 
-    /// Was fuellt einen Block dieser Dichte? `None` ist Stein. Dazu, ob die Fluessigkeit
-    /// nach dem Laden in Bewegung geraten soll.
+    /// What fills a block of this density? `None` is stone. Also whether the fluid should start
+    /// moving after loading.
     pub fn fill(&mut self, context: &mut Context<'_>, p: [i32; 3], density: f64) -> (Option<Fluid>, bool) {
         if density > 0.0 {
             return (None, false);
@@ -183,7 +182,7 @@ impl<'a> Aquifer<'a> {
         level
     }
 
-    /// Druck der Wand zwischen zwei Spiegeln. Das Rauschen gilt fuer alle drei Paare.
+    /// Pressure of the wall between two levels. The noise applies to all three pairs.
     fn pressure(&self, context: &mut Context<'_>, p: [i32; 3], noise: &mut Option<f64>, a: Level, b: Level) -> f64 {
         let y = p[1];
         if matches!((a.at(y), b.at(y)), (Fluid::Lava, Fluid::Water) | (Fluid::Water, Fluid::Lava)) {

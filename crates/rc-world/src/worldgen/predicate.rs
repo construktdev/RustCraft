@@ -1,4 +1,4 @@
-//! Bedingungen an einen Ort und die Auswahl des Blocks, der dort hinkommt.
+//! Conditions on a position and the choice of the block that goes there.
 
 use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::BlockPos;
@@ -23,7 +23,7 @@ const fn moved(p: BlockPos, shift: Shift) -> BlockPos {
     p.offset(shift[0], shift[1], shift[2])
 }
 
-/// Liest eine Auswahl von Bloecken: Name, `#tag` oder Liste davon.
+/// Reads a selection of blocks: name, `#tag` or a list of them.
 pub fn block_set(data: &GameData, json: &Value) -> Result<BlockSet> {
     let mut set = BlockSet::default();
     for id in block_list(data, json)? {
@@ -32,21 +32,21 @@ pub fn block_set(data: &GameData, json: &Value) -> Result<BlockSet> {
     Ok(set)
 }
 
-/// Wie [`block_set`], behaelt aber die Reihenfolge.
+/// Like [`block_set`], but keeps the order.
 pub fn block_list(data: &GameData, json: &Value) -> Result<Vec<u16>> {
     let single = std::slice::from_ref(json);
     let mut out = Vec::new();
     for entry in json.as_array().map_or(single, Vec::as_slice) {
-        let name = entry.as_str().ok_or_else(|| format!("Block erwartet: {entry}"))?;
+        let name = entry.as_str().ok_or_else(|| format!("Block expected: {entry}"))?;
         match name.strip_prefix('#') {
             Some(tag) => out.extend(data.tag("minecraft:block", tag).iter().map(|id| *id as u16)),
-            None => out.push(data.block_id(name).ok_or_else(|| format!("Unbekannter Block {name}"))?),
+            None => out.push(data.block_id(name).ok_or_else(|| format!("Unknown block {name}"))?),
         }
     }
     Ok(out)
 }
 
-/// Ein Bit je Zustand: ruhendes und fliessendes Wasser, ruhende und fliessende Lava, nichts.
+/// One bit per state: still and flowing water, still and flowing lava, nothing.
 fn fluid_set(data: &GameData, json: &Value) -> Result<u8> {
     let bit = |name: &str| match rc_data::short(name) {
         "water" => Ok(1),
@@ -54,11 +54,11 @@ fn fluid_set(data: &GameData, json: &Value) -> Result<u8> {
         "lava" => Ok(4),
         "flowing_lava" => Ok(8),
         "empty" => Ok(16),
-        other => Err(format!("Unbekannte Fluessigkeit {other}")),
+        other => Err(format!("Unknown fluid {other}")),
     };
     let single = std::slice::from_ref(json);
     json.as_array().map_or(single, Vec::as_slice).iter().try_fold(0, |set, entry| {
-        let name = entry.as_str().ok_or_else(|| format!("Fluessigkeit erwartet: {entry}"))?;
+        let name = entry.as_str().ok_or_else(|| format!("Fluid expected: {entry}"))?;
         let Some(tag) = name.strip_prefix('#') else { return Ok(set | bit(name)?) };
         data.tag("minecraft:fluid", tag)
             .iter()
@@ -101,7 +101,7 @@ impl Test {
             "solid" => Self::Solid(at),
             "has_sturdy_face" => {
                 let face = text(json, "direction")?;
-                Self::Sturdy(face_of(face).ok_or_else(|| format!("Unbekannte Richtung {face}"))?, at)
+                Self::Sturdy(face_of(face).ok_or_else(|| format!("Unknown direction {face}"))?, at)
             }
             "replaceable" => Self::Replaceable(at),
             "inside_world_bounds" => Self::Inside(at),
@@ -113,11 +113,11 @@ impl Test {
             "height_range" => {
                 Self::Heights(anchor(field(json, "min_inclusive")?)?, anchor(field(json, "max_inclusive")?)?)
             }
-            other => return Err(format!("Unbekannte Bedingung {other}")),
+            other => return Err(format!("Unknown condition {other}")),
         })
     }
 
-    /// Bedingung unter einem Schluessel, der fehlen darf.
+    /// Condition under a key that may be missing.
     pub fn optional(data: &GameData, json: &Value, key: &str) -> Result<Self> {
         json.get(key).map_or(Ok(Self::Always), |json| Self::parse(data, json))
     }
@@ -152,7 +152,7 @@ impl Test {
     }
 }
 
-/// Rauschen, das Zustaende nach dem Ort auswaehlt.
+/// Noise that selects states by position.
 #[derive(Debug)]
 pub struct Pattern {
     noise: Layers,
@@ -161,7 +161,7 @@ pub struct Pattern {
 
 impl Pattern {
     fn parse(json: &Value, noise: &str, scale: &str) -> Result<Self> {
-        let seed = field(json, "seed")?.as_i64().ok_or("seed ist keine Zahl")?;
+        let seed = field(json, "seed")?.as_i64().ok_or("seed is not a number")?;
         Ok(Self { noise: Layers::parse(field(json, noise)?, &mut Random::linear(seed))?, scale: float(json, scale)? })
     }
 
@@ -170,7 +170,7 @@ impl Pattern {
         self.noise.at(f64::from(p.x) * scale, f64::from(p.y) * scale, f64::from(p.z) * scale)
     }
 
-    /// Wie [`Self::at`], aber mit einfacher Genauigkeit skaliert.
+    /// Like [`Self::at`], but scaled with single precision.
     fn at_coarse(&self, p: BlockPos) -> f32 {
         let [x, y, z] = [p.x, p.y, p.z].map(|v| f64::from(v as f32 * self.scale));
         self.noise.at(x, y, z)
@@ -182,17 +182,17 @@ fn by_noise(states: &[u16], value: f32) -> u16 {
     states[(place * states.len() as f32) as usize]
 }
 
-/// Bestimmt, welcher Block an einen Ort kommt.
+/// Determines which block goes to a position.
 #[derive(Debug)]
 pub enum Provider {
     State(u16),
     Weighted(Weighted<u16>),
-    /// Die erste zutreffende Regel zaehlt.
+    /// The first rule that applies counts.
     Rules(Vec<(Test, Provider)>, Option<Box<Provider>>),
     Rotated(Box<Provider>, Option<usize>),
     Count(Box<Provider>, String, Ints),
     Random(Vec<u16>),
-    /// Behaelt die Eigenschaften des bisherigen Blocks.
+    /// Keeps the properties of the previous block.
     Keep(Box<Provider>),
     Noise(Pattern, Vec<u16>),
     Dual {
@@ -215,7 +215,7 @@ impl Provider {
     pub fn parse(data: &GameData, json: &Value) -> Result<Self> {
         if let Some(name) = json.as_str() {
             let named = data.worldgen.entries.get("block_state_provider").and_then(|e| e.get(rc_data::short(name)));
-            return Self::parse(data, named.ok_or_else(|| format!("Unbekannter Zustandsgeber {name}"))?);
+            return Self::parse(data, named.ok_or_else(|| format!("Unknown state provider {name}"))?);
         }
         if json.get("type").is_none() {
             return block_state(data, json).map(Self::State);
@@ -233,7 +233,7 @@ impl Provider {
                 Self::Rules(rules.collect::<Result<_>>()?, fallback)
             }
             "rotated" => {
-                let side = json["direction"].as_str().map(|f| face_of(f).ok_or("Unbekannte Richtung")).transpose()?;
+                let side = json["direction"].as_str().map(|f| face_of(f).ok_or("Unknown direction")).transpose()?;
                 Self::Rotated(inner("state")?, side)
             }
             "randomized_int" => {
@@ -265,16 +265,16 @@ impl Provider {
                 low: states("low_states")?,
                 high: states("high_states")?,
             },
-            other => return Err(format!("Unbekannter Zustandsgeber {other}")),
+            other => return Err(format!("Unknown state provider {other}")),
         })
     }
 
-    /// Der Zustand fuer diesen Ort. Trifft keine Regel zu, bleibt der bisherige Block.
+    /// The state for this position. If no rule applies, the previous block stays.
     pub fn state(&self, region: &Region<'_>, random: &mut Random, p: BlockPos) -> u16 {
         self.choice(region, random, p).unwrap_or_else(|| region.get(p))
     }
 
-    /// Der Zustand fuer diesen Ort oder nichts, wenn keine Regel zutrifft.
+    /// The state for this position, or nothing if no rule applies.
     pub fn choice(&self, region: &Region<'_>, random: &mut Random, p: BlockPos) -> Option<u16> {
         let data = region.tables.data;
         Some(match self {

@@ -1,5 +1,5 @@
-//! Zerlegt eingehende Spielpakete. Laeuft im Netzwerkfaden der Verbindung, der
-//! Spieltakt bekommt nur fertig gepruefte Werte.
+//! Parses incoming play packets. Runs in the network thread of the connection, the game loop only
+//! receives values that have already been checked.
 
 use std::time::Instant;
 
@@ -24,16 +24,16 @@ pub struct Click {
     pub slot: i16,
     pub button: i8,
     pub mode: i32,
-    /// Plaetze, deren neuen Inhalt der Client selbst vorausberechnet hat
+    /// Slots whose new content the client has predicted itself
     pub changed: Vec<i16>,
 }
 
-/// Was der Client mit Abbautaste, Wurftaste oder Gegenstand tut, in der Reihenfolge
-/// der Nummern auf der Leitung.
+/// What the client does with the attack key, the drop key or an item, in the order of the numbers
+/// on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     StartDigging,
-    /// Derselbe Block, aber von einer anderen Seite
+    /// The same block, but from a different side
     ChangeFace,
     AbortDigging,
     FinishDigging,
@@ -77,7 +77,7 @@ pub enum Inbound {
         target: i32,
         offhand: bool,
     },
-    /// `at` ist der Zeitpunkt des Eintreffens. Bis der Spieltakt nachsieht, vergeht bis zu ein Tick.
+    /// `at` is the time of arrival. Up to one tick passes before the game loop looks.
     KeepAlive {
         id: i64,
         at: Instant,
@@ -138,16 +138,16 @@ impl ClientSettings {
     }
 }
 
-/// `Ok(None)` bei Paketen, die der Server nicht auswertet.
+/// `Ok(None)` for packets the server does not evaluate.
 pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
     let mut reader = Reader::new(raw);
     let r = &mut reader;
     let id = r.varint()?;
     if id < 0 || id as usize >= data.packets.play_in_count() + 64 {
-        return Err(DecodeError::Invalid("Paket-ID"));
+        return Err(DecodeError::Invalid("packet ID"));
     }
     let Some(kind) = data.packets.play_in(id) else { return Ok(None) };
-    let face = |value: i32| u8::try_from(value).ok().filter(|f| *f < 6).ok_or(DecodeError::Invalid("Blockseite"));
+    let face = |value: i32| u8::try_from(value).ok().filter(|f| *f < 6).ok_or(DecodeError::Invalid("block face"));
     Ok(Some(match kind {
         PlayIn::AcceptTeleportation => Inbound::Teleported(r.varint()?),
         PlayIn::Attack => Inbound::Attack(r.varint()?),
@@ -173,7 +173,7 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
                 mode: r.varint()?,
                 changed: Vec::new(),
             };
-            // Den vermuteten Inhalt selbst braucht der Server nicht, er rechnet nach.
+            // The server does not need the predicted content itself, it recalculates.
             for _ in 0..r.len(128)? {
                 click.changed.push(r.i16()?);
                 ItemStack::read_hashed(r)?;
@@ -203,7 +203,7 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
             let act = *usize::try_from(r.varint()?)
                 .ok()
                 .and_then(|i| Act::ALL.get(i))
-                .ok_or(DecodeError::Invalid("Aktion"))?;
+                .ok_or(DecodeError::Invalid("action"))?;
             let pos = r.position()?;
             r.u8()?;
             Inbound::Action { act, pos, sequence: r.varint()? }
@@ -227,7 +227,7 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
             for line in &mut lines {
                 *line = r.string(384)?.to_owned();
             }
-            // 0 ist die Rueckseite, 1 die Vorderseite.
+            // 0 is the back, 1 the front.
             Inbound::Sign { pos, back: r.varint()? == 0, lines }
         }
         PlayIn::UseItemOn => {

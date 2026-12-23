@@ -1,4 +1,4 @@
-//! Fernsteuerung ueber das verbreitete RCON-Protokoll.
+//! Remote control over the widely used RCON protocol.
 
 use std::collections::HashMap;
 use std::io;
@@ -20,7 +20,7 @@ const COMMAND: i32 = 2;
 const RESPONSE: i32 = 0;
 const MAX_REQUEST: i32 = 4096;
 const MAX_RESPONSE: usize = 4096;
-/// Nach so vielen falschen Passwoertern ist eine Adresse fuer einige Minuten gesperrt.
+/// After this many wrong passwords an address is blocked for a few minutes.
 const MAX_FAILURES: u32 = 5;
 const LOCKED: Duration = Duration::from_secs(300);
 
@@ -48,7 +48,7 @@ pub async fn listen(listener: TcpListener, password: Arc<str>, events: Sender<Ev
     }
 }
 
-/// Vergleicht in gleichbleibender Zeit, damit die Dauer nichts ueber das Passwort verraet.
+/// Compares in constant time, so that the duration reveals nothing about the password.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
@@ -87,10 +87,10 @@ async fn serve(
             LOGIN => {
                 trusted = same(body, password.as_bytes());
                 if trusted {
-                    info!("RCON-Anmeldung von {ip}");
+                    info!("RCON login from {ip}");
                     failures.lock().remove(&home(ip));
                 } else {
-                    warning!("Falsches RCON-Passwort von {ip}");
+                    warning!("Wrong RCON password from {ip}");
                     let count = {
                         let mut failures = failures.lock();
                         let entry = failures.entry(home(ip)).or_insert((0, Instant::now()));
@@ -111,7 +111,7 @@ async fn serve(
                 if events.send(Event::Remote { command, reply }).is_err() {
                     return Ok(());
                 }
-                // Mit dem Ende des Befehls schliesst sich der Kanal.
+                // The channel closes with the end of the command.
                 let mut answer = String::new();
                 let collect = async {
                     while let Some(line) = lines.recv().await {

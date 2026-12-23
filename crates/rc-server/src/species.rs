@@ -1,12 +1,14 @@
-//! Was eine Tierart oder ein Monster ausmacht. Zahlenwerte stammen aus den Spieldaten,
-//! das Temperament steht hier.
+//! What defines an animal species or a monster. Numeric values come from the game data, the
+//! temperament is here.
 
 use std::sync::OnceLock;
 
 use rc_data::raw::LootTable;
 use rc_data::{GameData, data, short};
+use rc_protocol::Compound;
 
-/// Gruppen mit eigener Obergrenze: Name, Tiere je Spielerumfeld, Sichtweite, bleibt fuer immer
+/// Groups with a cap of their own: name, animals per player's surroundings, visibility range, stays
+/// forever
 pub const GROUPS: [(&str, usize, f64, bool); 7] = [
     ("monster", 70, 128.0, false),
     ("creature", 10, 128.0, true),
@@ -18,27 +20,27 @@ pub const GROUPS: [(&str, usize, f64, bool); 7] = [
 ];
 pub const MONSTER: usize = 0;
 pub const CREATURE: usize = 1;
-/// Alles ohne eigene Gruppe, etwa Dorfbewohner und Golems
+/// Everything without a group of its own, such as villagers and golems
 pub const MISC: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gait {
     Walk,
-    /// Huepft wie ein Schleim.
+    /// Hops like a slime.
     Hop,
     Fly,
     Swim,
-    /// An Land und im Wasser zu Hause
+    /// At home on land and in the water
     Both,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Temper {
-    /// Laeuft weg, wenn es verletzt wird.
+    /// Runs away when it is injured.
     Timid,
-    /// Wehrt sich.
+    /// Defends itself.
     Neutral,
-    /// Greift Spieler von sich aus an.
+    /// Attacks players on its own initiative.
     Hostile,
 }
 
@@ -47,9 +49,9 @@ pub enum Attack {
     None,
     Melee,
     Bow,
-    /// Schwillt an und explodiert.
+    /// Swells and explodes.
     Swell,
-    /// Wirft Traenke.
+    /// Throws potions.
     Brew,
 }
 
@@ -70,15 +72,15 @@ pub struct Species {
     pub sight: f64,
     pub armor: f32,
     pub toughness: f32,
-    /// Standfestigkeit gegen Stoesse, 1 = unverrueckbar
+    /// Resistance to knockback, 1 = immovable
     pub steady: f64,
     pub step: f64,
-    /// So tief faellt es ohne Schaden, `None` = beliebig tief
+    /// It falls this far without damage, `None` = any distance
     pub safe_fall: Option<f64>,
     pub gait: Gait,
     pub temper: Temper,
     pub attack: Attack,
-    /// Faktoren auf die Geschwindigkeit beim Umherlaufen, auf der Flucht und hinter Futter her
+    /// Factors on the speed when wandering, when fleeing and when following food
     pub stroll: f64,
     pub flight: f64,
     pub tempted: f64,
@@ -86,32 +88,32 @@ pub struct Species {
     pub climbs: bool,
     pub teleports: bool,
     pub food: Vec<i32>,
-    /// Beute, der es von sich aus nachstellt
+    /// Prey it goes after on its own initiative
     pub prey: &'static [&'static str],
-    /// Wovor es weglaeuft und ab welcher Entfernung
+    /// What it runs from and from what distance
     pub fears: &'static [(&'static str, f64)],
-    /// Wirkung eines Bisses, Sekunden bei normaler und hoher Schwierigkeit
+    /// Effect of a bite, seconds on normal and hard difficulty
     pub venom: Option<(&'static str, i32, i32)>,
     pub ambient: Option<i32>,
     pub hurt: Option<i32>,
     pub death: Option<i32>,
     pub loot: Option<&'static LootTable>,
     pub variant: Option<Variant>,
-    /// Merkmale, die der Client kennen muss
+    /// Metadata fields the client needs to know
     pub baby: Option<u8>,
 }
 
-/// Aussehen: Platz des Merkmals, Uebertragungsart und Zahl der Moeglichkeiten
+/// Appearance: index of the field, serializer and number of possibilities
 #[derive(Clone, Copy, Debug)]
 pub struct Variant {
     pub index: u8,
     pub form: i32,
-    /// Registry der Aussehen, leer bei durchnummerierten
+    /// Registry of the appearances, empty for numbered ones
     pub registry: &'static str,
     pub count: i32,
 }
 
-/// Lebt, laesst sich aber nicht wie ein Tier behandeln.
+/// Alive, but cannot be treated like an animal.
 const EXCLUDED: [&str; 6] = ["player", "mannequin", "armor_stand", "ender_dragon", "wither", "shulker"];
 
 impl Species {
@@ -293,12 +295,12 @@ impl Species {
         self.group == MONSTER
     }
 
-    /// Kann nicht ertrinken.
+    /// Cannot drown.
     pub fn breathes_water(&self) -> bool {
         self.gills || self.undead || self.gait == Gait::Swim
     }
 
-    /// Erfahrung, die ein Spieler fuer den Sieg bekommt. `dice` liegt zwischen 0 und 2.
+    /// Experience a player receives for the victory. `dice` lies between 0 and 2.
     pub fn reward(&self, dice: i32, size: i32) -> i32 {
         match self.name {
             "slime" | "magma_cube" => size,
@@ -335,14 +337,14 @@ impl Variant {
         Some(Self { index, form, registry, count })
     }
 
-    /// Uebertragene Zahl fuer ein Aussehen
+    /// Transmitted number for an appearance
     pub fn encode(&self, name: &str, look: i32) -> i32 {
-        // Pferde: Farbe im unteren, Abzeichen im naechsten Byte
-        if name == "horse" { look % 7 | look / 7 << 8 } else { look }
+        // Horses: color in the lower byte, markings in the next
+        if name == "horse" { (look % 7) | ((look / 7) << 8) } else { look }
     }
 }
 
-/// Alle bekannten Arten nach der Kennung ihrer Entitaet.
+/// All known species by the ID of their entity.
 fn all() -> &'static [Option<Species>] {
     static ALL: OnceLock<Vec<Option<Species>>> = OnceLock::new();
     ALL.get_or_init(|| (0..data().entities.len() as i32).map(|kind| Species::load(data(), kind)).collect())
@@ -359,4 +361,13 @@ pub fn by_name(name: &str) -> Option<&'static Species> {
 
 pub fn names() -> impl Iterator<Item = &'static str> {
     all().iter().flatten().map(|s| s.name)
+}
+
+/// Appearance of a villager: the origin at the bottom, the profession above it.
+pub fn villager_look(data: &GameData, own: &Compound) -> i32 {
+    let id = |registry: &str, key: &str, other: &str| {
+        data.registry_id(registry, own.string(key).unwrap_or(other)).unwrap_or(0)
+    };
+    let home = id("minecraft:villager_type", "type", "minecraft:plains");
+    home | id("minecraft:villager_profession", "profession", "minecraft:none") << 8
 }

@@ -37,14 +37,14 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
- * RustCraft-Extraktor.
+ * RustCraft extractor.
  *
- * Liest technische Kennwerte (IDs, Haerte, Lichtwerte, Kollisionsboxen) ueber die
- * oeffentliche API der lokal installierten Spielversion aus, dazu die Bauteile der
- * Bauwerke. Wird von `rustcraft setup` im Source-Launcher-Modus gestartet und schreibt
- * eine einzelne JSON-Datei. Texturen, Texte, Klaenge und Programmteile bleiben aussen vor.
+ * Reads technical values (IDs, hardness, light levels, collision boxes) through the public
+ * API of the locally installed game version, plus the pieces of the structures. It is started
+ * by `rustcraft setup` in source launcher mode and writes a single JSON file. Textures, texts,
+ * sounds and program parts are left out.
  *
- * Aufruf: java -cp <classpath> Extractor.java <ausgabedatei>
+ * Usage: java -cp <classpath> Extractor.java <output file>
  */
 public final class Extractor {
     private static final int FLAG_AIR = 1;
@@ -110,7 +110,8 @@ public final class Extractor {
             out.append(",\"block_entity\":").append(entity).append('}');
         }
 
-        // Pro Zustand: [flags, licht, daempfung, fluid, fluidmenge, haerte, formindex, tragende seiten]
+        // Per state: [flags, light, dampening, fluid, fluid amount, hardness, shape index,
+        // supporting faces]
         Map<String, Integer> shapeIndex = new LinkedHashMap<>();
         shapeIndex.put("[]", 0);
         out.append("],\"states\":[");
@@ -136,7 +137,7 @@ public final class Extractor {
             if (state.isValidSpawn(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, EntityTypes.ZOMBIE)) flags |= FLAG_SPAWNABLE;
             if (state.isSuffocating(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) flags |= FLAG_SUFFOCATING;
 
-            // Je sechs Bit: ganze Flaeche, Mitte, fester Rand
+            // Six bits each: full face, center, rigid rim
             int sturdy = 0;
             SupportType[] kinds = {SupportType.FULL, SupportType.CENTER, SupportType.RIGID};
             for (int kind = 0; kind < kinds.length; kind++) {
@@ -217,7 +218,7 @@ public final class Extractor {
             quote(out, BuiltInRegistries.MOB_EFFECT.getKey(effect).toString());
             out.append(",\"color\":").append(effect.getColor());
             out.append(",\"instant\":").append(effect.isInstantaneous());
-            // Zuschlaege auf Eigenschaften fuer Stufe 1, sie wachsen linear.
+            // Modifiers of attributes for level 1, they grow linearly.
             StringBuilder list = new StringBuilder();
             effect.createModifiers(0, (attribute, modifier) -> {
                 if (list.length() > 0) list.append(',');
@@ -270,7 +271,7 @@ public final class Extractor {
         System.exit(0);
     }
 
-    /** Platz und Uebertragungsart der Merkmale, die der Client zu Entitaeten erhaelt. */
+    /** Index and serializer of the metadata fields the client receives about entities. */
     private static void describeFields(StringBuilder out) throws Exception {
         boolean first = true;
         var source = Path.of(EntityType.class.getProtectionDomain().getCodeSource().getLocation().toURI());

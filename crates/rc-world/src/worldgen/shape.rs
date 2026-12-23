@@ -1,9 +1,9 @@
-//! Worauf Bloecke angewiesen sind und wie sie sich ihren Nachbarn anpassen.
+//! What blocks depend on and how they adapt to their neighbors.
 
 use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::BlockPos;
 
-use super::cells::{Bounds, Cells};
+use super::cells::Bounds;
 use super::region::Region;
 use super::tables::covered;
 
@@ -14,7 +14,7 @@ pub const SOUTH: usize = 3;
 pub const WEST: usize = 4;
 pub const EAST: usize = 5;
 
-/// Waagerechte Seiten im Uhrzeigersinn
+/// Horizontal sides clockwise
 pub const HORIZONTAL: [usize; 4] = [NORTH, EAST, SOUTH, WEST];
 pub const ALL: [usize; 6] = [DOWN, UP, NORTH, SOUTH, WEST, EAST];
 pub const FACES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
@@ -23,7 +23,7 @@ pub const fn opposite(face: usize) -> usize {
     face ^ 1
 }
 
-/// Naechste waagerechte Seite im Uhrzeigersinn.
+/// Next horizontal side clockwise.
 pub const fn clockwise(face: usize) -> usize {
     match face {
         NORTH => EAST,
@@ -37,7 +37,7 @@ pub const fn counterclockwise(face: usize) -> usize {
     opposite(clockwise(face))
 }
 
-/// 0 senkrecht, 1 Nord-Sued, 2 West-Ost
+/// 0 vertical, 1 north-south, 2 west-east
 pub const fn axis(face: usize) -> usize {
     face / 2
 }
@@ -48,32 +48,32 @@ pub fn face_of(name: &str) -> Option<usize> {
     FACES.iter().position(|f| *f == name)
 }
 
-/// Was ein Block braucht, um stehen zu bleiben.
+/// What a block needs to stay in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Need {
     Nothing,
-    /// Einen Boden aus der Menge
+    /// Ground from the set
     Soil,
-    /// Unten den Boden, oben die untere Haelfte
+    /// The ground for the lower half, the lower half for the upper
     Halves,
     SmallDripleaf,
     Seagrass,
     TallSeagrass,
-    /// Ganze Flaeche, Mitte oder Rand der Oberseite darunter
+    /// Full face, center or rim of the top below
     Floor,
     Center,
     Rigid,
     Plate,
-    /// Festes oder ueberhaupt etwas darunter
+    /// Something solid or anything at all below
     Solid,
     Ground,
-    /// Ganze Flaeche oder etwas Festes dahinter
+    /// Full face or something solid behind
     Wall,
     SolidWall,
     Ceiling,
     CeilingCenter,
     Blossom,
-    /// Je nach Ausrichtung Boden, Decke oder Wand
+    /// Floor, ceiling or wall depending on the orientation
     Mount,
     Lantern,
     Bell,
@@ -83,7 +83,7 @@ enum Need {
     Cactus,
     CactusFlower,
     Cane,
-    /// Ruhendes Wasser darunter
+    /// Still water below
     Afloat,
     Mushroom,
     SeaPickle,
@@ -99,20 +99,20 @@ enum Need {
     Spike,
 }
 
-/// Von welcher Seite aus ein haltloser Block verschwindet.
+/// From which side a block without support disappears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
     Never,
     Any,
     Below,
     Above,
-    /// Gegenueber der Blickrichtung oder in ihr
+    /// Opposite the facing direction or along it
     Back,
     Front,
     Mount,
 }
 
-/// Woran sich ein Block anpasst.
+/// What a block adapts to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Link {
     None,
@@ -151,28 +151,28 @@ struct Rule {
     need: Need,
     side: Side,
     link: Link,
-    /// Faellt oder zerbricht erst mit Verzoegerung
+    /// Falls or breaks only with a delay
     delayed: bool,
-    /// Menge des noetigen Bodens
+    /// Set of the required ground
     soil: u16,
-    /// Zweite Blockart derselben Pflanze
+    /// Second block type of the same plant
     partner: u16,
-    /// Waechst nach oben statt nach unten
+    /// Grows upwards instead of downwards
     upward: bool,
 }
 
-/// Regeln je Block und die Mengen, auf die sie sich beziehen.
+/// Rules per block and the sets they refer to.
 pub struct Shapes {
     rules: Vec<Rule>,
     soils: Vec<BlockSet>,
-    /// Je Block: im fertigen Chunk erneut betrachten, hier oder darueber
+    /// Per block: look at it again in the finished chunk, here or above
     revisits: Vec<Option<i32>>,
     block_of: Vec<u16>,
     fences: BlockSet,
     wooden: BlockSet,
     walls: BlockSet,
     panes: BlockSet,
-    /// Nichts schliesst sich ihnen nur wegen einer vollen Seite an.
+    /// Nothing connects to them merely because of a full face.
     loners: BlockSet,
     posts: BlockSet,
     snow: BlockSet,
@@ -192,7 +192,7 @@ pub struct Shapes {
 
 const VEGETATION: &str = "supports_vegetation";
 
-/// Regel zu einer Bauart, dazu der Tag des noetigen Bodens.
+/// Rule for a block class, plus the tag of the required ground.
 fn rule_of(kind: &str, name: &str) -> (Need, Side, Link, String) {
     let plain = |need, side| (need, side, Link::None, String::new());
     let linked = |link| (Need::Nothing, Side::Never, link, String::new());
@@ -392,7 +392,7 @@ impl Shapes {
         }
     }
 
-    /// Soll der Block im fertigen Chunk noch einmal betrachtet werden, er selbst oder der darueber?
+    /// Should the block be looked at again in the finished chunk, itself or the one above?
     #[inline]
     pub fn revisits(&self, state: u16) -> Option<i32> {
         self.revisits[usize::from(self.block_of[usize::from(state)])]
@@ -425,14 +425,14 @@ impl Region<'_> {
         self.tables.data.with(state, name, if value { "true" } else { "false" })
     }
 
-    /// Traegt die Mitte dieser Seite etwas Haengendes oder Stehendes?
+    /// Does the center of this face support something hanging or standing?
     fn holds_center(&self, p: BlockPos, face: usize) -> bool {
         let state = self.get(p);
         !(face == DOWN && self.tables.shapes.unstable.contains(self.block(state)))
             && self.tables.data.supports_center(state, face)
     }
 
-    /// Richtung, in der ein angebrachter Block haengt.
+    /// Direction in which an attached block hangs.
     fn mount(&self, state: u16) -> usize {
         let data = self.tables.data;
         if let Some(hanging) = data.prop(state, "hanging") {
@@ -451,7 +451,7 @@ impl Region<'_> {
             && self.tables.data.prop(state, "vertical_direction") == Some(FACES[tip])
     }
 
-    /// Kann der Block hier stehen?
+    /// Can the block stand here?
     pub fn survives(&self, state: u16, p: BlockPos) -> bool {
         let (data, shapes) = (self.tables.data, &self.tables.shapes);
         let rule = shapes.rule(state);
@@ -547,7 +547,8 @@ impl Region<'_> {
                 self.same(self.get(below), state) || on_soil() && HORIZONTAL.iter().any(wet)
             }
             Need::Afloat => (self.is_water_source(below) || on_soil()) && no_fluid(),
-            // Beim Erzeugen gilt ueberall volles Tageslicht, das vertragen Pilze nur auf wenigen Boeden.
+            // During generation full daylight applies everywhere, which mushrooms only tolerate on
+            // a few grounds.
             Need::Mushroom => shapes.mushroom_grounds.contains(self.block(self.get(below))),
             Need::SeaPickle => {
                 let ground = self.get(below);
@@ -610,19 +611,19 @@ impl Region<'_> {
         }
     }
 
-    /// Liegt hier ein ganzer Block Wasser, gleich ob Quelle oder fallend?
+    /// Is there a full block of water here, no matter whether source or falling?
     fn is_full_water(&self, p: BlockPos) -> bool {
         let state = usize::from(self.get(p));
         self.tables.data.fluid[state] == 1 && self.tables.data.fluid_level[state] == 8
     }
 
-    /// Kopf oder Stiel derselben Rankpflanze?
+    /// Head or stem of the same climbing plant?
     fn is_grown(&self, state: u16, plant: u16) -> bool {
         let block = self.block(state);
         block == self.block(plant) || block == self.tables.shapes.rule(plant).partner
     }
 
-    /// Koennen sich Flechten und Ranken an den Nachbarn dieser Seite heften?
+    /// Can lichen and vines attach to the neighbor on this side?
     pub fn attaches(&self, p: BlockPos, face: usize) -> bool {
         self.tables.attaches(self.get(p.step(face)), opposite(face))
     }
@@ -631,7 +632,7 @@ impl Region<'_> {
         self.tables.faces(state) != 0
     }
 
-    /// Kann eine Ranke an dieser Seite haengen?
+    /// Can a vine hang on this side?
     pub fn vine_holds(&self, state: u16, p: BlockPos, face: usize) -> bool {
         if face == DOWN {
             return false;
@@ -643,10 +644,10 @@ impl Region<'_> {
         face != UP && self.same(above, state) && self.tables.has_face(above, face)
     }
 
-    /// Die Ranke ohne die Seiten, die keinen Halt mehr haben.
+    /// The vine without the sides that no longer have support.
     fn held_vine(&self, mut state: u16, p: BlockPos) -> u16 {
         if self.is_set(state, "up") {
-            // Das Spiel prueft hier die Oberseite des Blocks darueber.
+            // The game checks the top face of the block above here.
             state = self.put(state, "up", self.tables.attaches(self.get(p.step(UP)), UP));
         }
         for face in HORIZONTAL {
@@ -661,7 +662,7 @@ impl Region<'_> {
         self.tables.data.prop(state, FACES[face]).unwrap_or("none")
     }
 
-    /// Moosteppich mit den Seiten, die an dieser Stelle moeglich sind.
+    /// Moss carpet with the sides possible at this position.
     pub fn draped(&self, mut state: u16, p: BlockPos, create: bool) -> u16 {
         let data = self.tables.data;
         let bottom = self.is_set(state, "bottom");
@@ -689,12 +690,12 @@ impl Region<'_> {
         self.is_set(state, "bottom") || HORIZONTAL.iter().any(|face| self.wall_side(state, *face) != "none")
     }
 
-    /// Schliesst sich ein Zauntor in dieser Richtung an?
+    /// Does a fence gate connect in this direction?
     fn is_gate(&self, state: u16, face: usize) -> bool {
         self.tables.shapes.rule(state).link == Link::Gate && axis(self.facing(state)) == axis(clockwise(face))
     }
 
-    /// Verbindet sich ein Zaun, eine Scheibe oder eine Mauer mit dem Nachbarn an der Seite `face`?
+    /// Does a fence, pane or wall connect to the neighbor on side `face`?
     fn connects(&self, link: Link, own: u16, neighbour: u16, face: usize) -> bool {
         let shapes = &self.tables.shapes;
         let block = self.block(neighbour);
@@ -710,7 +711,7 @@ impl Region<'_> {
         }
     }
 
-    /// Mauer mit den angegebenen Anschluessen. Was darueber liegt, bestimmt Hoehe und Pfosten.
+    /// Wall with the given connections. What lies above determines height and post.
     fn wall(&self, state: u16, above: u16, sides: [bool; 4]) -> u16 {
         const SIDES: [[f32; 4]; 4] = [
             [0.4375, 0.0, 0.5625, 0.5625],
@@ -759,7 +760,7 @@ impl Region<'_> {
             (self.tables.shapes.rule(other).link == Link::Stairs && data.prop(other, "half") == half)
                 .then(|| self.facing(other))
         };
-        // Eine gleich ausgerichtete Treppe nebenan laesst keine Ecke zu.
+        // A stair next to it with the same orientation does not permit a corner.
         let free = |side: usize| stairs(side) != Some(facing);
         let turned = |other: usize| axis(other) != axis(facing);
         if let Some(other) = stairs(facing).filter(|o| turned(*o) && free(opposite(*o))) {
@@ -771,7 +772,7 @@ impl Region<'_> {
         "straight"
     }
 
-    /// Staerke eines Tropfsteins aus seinen Nachbarn.
+    /// Thickness of a dripstone from its neighbors.
     fn spike_shape(&self, state: u16, p: BlockPos) -> &'static str {
         let data = self.tables.data;
         let tip = if data.prop(state, "vertical_direction") == Some("up") { UP } else { DOWN };
@@ -793,7 +794,7 @@ impl Region<'_> {
         self.tables.data.is_sturdy(state, UP) || self.tables.is(state, self.tables.blocks.hopper)
     }
 
-    /// Zieht dieser Block eine Redstone-Leitung an? Ohne Seite zaehlen nur Leitungen selbst.
+    /// Does this block attract redstone wire? Without a side only wires themselves count.
     fn draws_wire(&self, state: u16, face: Option<usize>) -> bool {
         let data = self.tables.data;
         match &*data.block(state).kind {
@@ -817,7 +818,7 @@ impl Region<'_> {
         if self.draws_wire(near, Some(face)) || below() { "side" } else { "none" }
     }
 
-    /// Leitung mit allen fehlenden Anschluessen. `old` entscheidet, ob ein Punkt ein Punkt bleibt.
+    /// Wire with all missing connections. `old` decides whether a dot stays a dot.
     fn wired(&self, old: u16, p: BlockPos) -> u16 {
         let data = self.tables.data;
         let sides = HORIZONTAL.map(|face| self.wire_side(p, face));
@@ -838,7 +839,7 @@ impl Region<'_> {
         state
     }
 
-    /// Passt einen Block an den Nachbarn an der Seite `face` an.
+    /// Adapts a block to the neighbor on side `face`.
     pub fn adapt(&mut self, state: u16, p: BlockPos, face: usize, neighbour: u16) -> u16 {
         let data = self.tables.data;
         let rule = self.tables.shapes.rule(state);
@@ -1021,7 +1022,7 @@ impl Region<'_> {
         }
     }
 
-    /// Rankpflanzen bestehen aus einem Kopf und beliebig vielen Stielen.
+    /// Climbing plants consist of a head and any number of stems.
     fn grown(&mut self, state: u16, p: BlockPos, face: usize, neighbour: u16, rule: Rule) -> u16 {
         let data = self.tables.data;
         let grows = if rule.upward { UP } else { DOWN };
@@ -1040,7 +1041,7 @@ impl Region<'_> {
         if covered { partner } else { state }
     }
 
-    /// Schwefel raucht je nachdem, was darueber und darunter liegt.
+    /// Sulfur smokes depending on what lies above and below.
     fn fumes(&self, state: u16, p: BlockPos) -> u16 {
         let data = self.tables.data;
         let shapes = &self.tables.shapes;
@@ -1077,16 +1078,16 @@ impl Region<'_> {
         state
     }
 
-    /// Passt einen Block der Reihe nach an alle Nachbarn an.
+    /// Adapts a block to all neighbors one after another.
     pub fn settle(&mut self, state: u16, p: BlockPos) -> u16 {
         [WEST, EAST, NORTH, SOUTH, DOWN, UP]
             .into_iter()
             .fold(state, |state, face| self.adapt(state, p, face, self.get(p.step(face))))
     }
 
-    /// Gleicht die Raender einer frisch gesetzten Gruppe mit ihrer Umgebung ab.
+    /// Matches the edges of a freshly placed group with its surroundings.
     pub fn settle_edges(&mut self, bounds: Bounds, filled: &Filled) {
-        // Je Durchgang: aeussere, mittlere und innere Achse, dann die beiden Seiten der inneren.
+        // Per pass: outer, middle and inner axis, then the two sides of the inner one.
         const PASSES: [([usize; 3], [usize; 2]); 3] =
             [([0, 1, 2], [NORTH, SOUTH]), ([2, 0, 1], [DOWN, UP]), ([1, 2, 0], [WEST, EAST])];
         let size = bounds.size();
@@ -1128,7 +1129,7 @@ impl Region<'_> {
     }
 }
 
-/// Belegte Felder eines Quaders.
+/// Occupied cells of a cuboid.
 pub struct Filled {
     bounds: Bounds,
     bits: Vec<u64>,
@@ -1154,11 +1155,5 @@ impl Filled {
     pub fn contains(&self, p: BlockPos) -> bool {
         let index = self.index(p);
         self.bits[index / 64] >> (index % 64) & 1 != 0
-    }
-
-    pub fn of(bounds: Bounds, cells: &Cells) -> Self {
-        let mut filled = Self::new(bounds);
-        cells.iter().for_each(|p| filled.insert(p));
-        filled
     }
 }

@@ -1,4 +1,4 @@
-//! Speichern und Laden von Welt, Chunks und Spielern im ueblichen Java-Edition-Format.
+//! Saving and loading of the world, chunks and players in the usual Java Edition format.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -16,24 +16,24 @@ use crate::chunk::{BlockEntity, Chunk, ChunkPos, HEIGHT, LightSection, MIN_Y, SE
 use crate::palette::{BiomeStorage, BlockStorage, VOLUME, pack_values, unpack_values};
 use crate::region::Regions;
 
-/// Aelteste Datenversion mit dem heutigen Sektionsaufbau (1.18).
+/// Oldest data version with today's section layout (1.18).
 const MIN_DATA_VERSION: i64 = 2860;
 const BIOMES: &str = "minecraft:worldgen/biome";
 
-/// Umbenannte Bloecke aus aelteren Welten.
+/// Renamed blocks from older worlds.
 const RENAMED: [(&str, &str); 2] =
     [("minecraft:grass", "minecraft:short_grass"), ("minecraft:chain", "minecraft:iron_chain")];
 
-/// Was ueber die Welt als Ganzes gespeichert ist. Das Spiel verteilt es seit 26.1 auf
-/// `level.dat` und eigene Dateien in `data/minecraft`.
+/// What is saved about the world as a whole. Since 26.1 the game spreads it over `level.dat` and
+/// separate files in `data/minecraft`.
 #[derive(Clone, Default)]
 pub struct Records {
     pub level: Compound,
     pub rules: Compound,
     pub weather: Compound,
     pub clocks: Compound,
-    /// Startwert und Generatoren aller Dimensionen. Steht mit der Entstehung der Welt
-    /// fest, eine vorhandene Datei bleibt daher unberuehrt.
+    /// Seed and generators of all dimensions. Fixed when the world is created, so an existing file
+    /// stays untouched.
     pub generator: Compound,
 }
 
@@ -42,32 +42,32 @@ const GENERATOR: &str = "world_gen_settings";
 pub struct Storage {
     root: PathBuf,
     regions: Regions,
-    /// Haelt die Sperre, solange der Server laeuft.
+    /// Holds the lock as long as the server runs.
     _lock: File,
 }
 
-/// Ergebnis eines Ladeversuchs.
+/// Result of a loading attempt.
 pub enum Loaded {
     Chunk(Box<Chunk>),
-    /// Noch nie erzeugt oder von einem anderen Server unfertig abgelegt
+    /// Never generated, or stored unfinished by another server
     Missing,
-    /// Unlesbar. Die Rohdaten wurden beiseitegelegt, bevor etwas sie ueberschreibt.
+    /// Unreadable. The raw data was put aside before anything overwrites it.
     Damaged(String),
 }
 
 impl Storage {
     pub fn open(root: &Path) -> io::Result<Self> {
-        // Vor 26.1 lagen die Chunks der Oberwelt direkt im Weltordner. Ohne Hinweis
-        // entstuende daneben eine leere Welt.
+        // Before 26.1 the chunks of the Overworld were directly in the world folder. Without a
+        // notice an empty world would be created next to them.
         if root.join("region").is_dir() && !root.join("dimensions/minecraft/overworld/region").is_dir() {
             return Err(io::Error::other(
-                "Sie hat noch den Aufbau von vor 26.1. Oeffne sie einmal mit Minecraft 26.3, das stellt sie um",
+                "It still has the layout from before 26.1. Open it once with Minecraft 26.3, which converts it",
             ));
         }
         fs::create_dir_all(root.join("players/data"))?;
         let mut lock = File::options().write(true).create(true).truncate(false).open(root.join("session.lock"))?;
         lock.try_lock().map_err(|_| {
-            io::Error::other(format!("Die Welt {} ist bereits in einem anderen Programm geoeffnet", root.display()))
+            io::Error::other(format!("The world {} is already open in another program", root.display()))
         })?;
         lock.set_len(0)?;
         lock.write_all("\u{2603}".as_bytes())?;
@@ -84,7 +84,7 @@ impl Storage {
         let parsed = Nbt::read_named(&mut Reader::new(&raw)).map_err(|e| e.to_string());
         let result = parsed.and_then(|nbt| match &nbt {
             Nbt::Compound(tag) => chunk_from_nbt(data, tag, pos),
-            _ => Err("Wurzel ist kein Verbund".into()),
+            _ => Err("Root is not a compound".into()),
         });
         match result {
             Ok(Some(chunk)) => Loaded::Chunk(Box::new(chunk)),
@@ -93,15 +93,15 @@ impl Storage {
                 let kept = self.root.join("corrupt").join(format!("c.{}.{}.{}.nbt", pos.x, pos.z, now()));
                 let saved = fs::create_dir_all(self.root.join("corrupt")).and_then(|()| fs::write(&kept, &raw));
                 let note = match saved {
-                    Ok(()) => format!("Rohdaten liegen in {}", kept.display()),
-                    Err(e) => format!("Rohdaten konnten nicht gesichert werden: {e}"),
+                    Ok(()) => format!("Raw data is in {}", kept.display()),
+                    Err(e) => format!("Raw data could not be backed up: {e}"),
                 };
                 Loaded::Damaged(format!("Chunk {},{}: {e}. {note}", pos.x, pos.z))
             }
         }
     }
 
-    /// Packt und schreibt einen Chunk. Laeuft auf Hintergrundfaeden.
+    /// Packs and writes a chunk. Runs on background threads.
     pub fn save_chunk(&self, data: &GameData, chunk: &Chunk, tick: i64) -> io::Result<()> {
         let mut raw = Vec::with_capacity(64 * 1024);
         Nbt::Compound(chunk_to_nbt(data, chunk, tick)).write_named("", &mut raw);
@@ -130,10 +130,10 @@ impl Storage {
         self.root.join(format!("data/minecraft/{name}.dat"))
     }
 
-    /// `None`, wenn es die Welt noch nicht gibt.
+    /// `None` if the world does not exist yet.
     pub fn load_records(&self) -> io::Result<Option<Records>> {
         let Some(level) = read_compressed(&self.root.join("level.dat"))? else { return Ok(None) };
-        let level = level.compound("Data").cloned().ok_or_else(|| io::Error::other("level.dat ist unvollstaendig"))?;
+        let level = level.compound("Data").cloned().ok_or_else(|| io::Error::other("level.dat is incomplete"))?;
         let read = |name: &str| Ok::<_, io::Error>(read_compressed(&self.record_path(name))?.unwrap_or_default());
         Ok(Some(Records {
             level,
@@ -152,7 +152,7 @@ impl Storage {
         write_compressed(&self.record_path("game_rules"), records.rules, false)?;
         write_compressed(&self.record_path("weather"), records.weather, false)?;
         write_compressed(&self.record_path("world_clocks"), records.clocks, false)?;
-        // Zuletzt, denn erst mit dieser Datei gilt die Welt als vorhanden.
+        // Last, because the world only counts as existing with this file.
         write_compressed(&self.root.join("level.dat"), Compound::new().with("Data", records.level), true)
     }
 }
@@ -171,12 +171,12 @@ fn read_compressed(path: &Path) -> io::Result<Option<Compound>> {
     GzDecoder::new(file).take(64 << 20).read_to_end(&mut raw)?;
     match Nbt::read_named(&mut Reader::new(&raw)) {
         Ok(Nbt::Compound(tag)) => Ok(Some(tag)),
-        Ok(_) => Err(io::Error::other(format!("{}: Wurzel ist kein Verbund", path.display()))),
+        Ok(_) => Err(io::Error::other(format!("{}: root is not a compound", path.display()))),
         Err(e) => Err(io::Error::other(format!("{}: {e}", path.display()))),
     }
 }
 
-/// Schreibt ueber eine Nebendatei, mit `backup` bleibt der vorherige Stand als `_old`.
+/// Writes via a side file, with `backup` the previous state stays as `_old`.
 fn write_compressed(path: &Path, tag: Compound, backup: bool) -> io::Result<()> {
     let mut raw = Vec::new();
     Nbt::Compound(tag).write_named("", &mut raw);
@@ -245,24 +245,24 @@ fn blocks_to_nbt(data: &GameData, blocks: &BlockStorage) -> Compound {
     Compound::new().with("palette", palette).with("data", words)
 }
 
-/// Bits je Eintrag, wie sie Leser aus der Palettengroesse ableiten.
+/// Bits per entry as readers derive them from the palette size.
 fn index_bits(entries: usize, min: usize) -> usize {
     ((usize::BITS - entries.saturating_sub(1).leading_zeros()) as usize).max(min)
 }
 
 fn blocks_from_nbt(data: &GameData, tag: &Compound) -> Result<Box<[u16; VOLUME]>, String> {
-    let palette = tag.list("palette").ok_or("Blockpalette fehlt")?;
+    let palette = tag.list("palette").ok_or("Block palette missing")?;
     let states: Vec<u16> = palette
         .iter()
-        // Unbekannte Bloecke werden zu Luft, statt den ganzen Chunk zu verwerfen.
+        // Unknown blocks become air instead of discarding the whole chunk.
         .map(|entry| state_from_nbt(data, entry).unwrap_or(0))
         .collect();
     let mut out = Box::new([states.first().copied().unwrap_or(0); VOLUME]);
     if states.len() > 1 {
-        let words = tag.long_array("data").ok_or("Blockdaten fehlen")?;
-        let indices = unpack_values(words, index_bits(states.len(), 4), VOLUME).ok_or("Blockdaten zu kurz")?;
+        let words = tag.long_array("data").ok_or("Block data missing")?;
+        let indices = unpack_values(words, index_bits(states.len(), 4), VOLUME).ok_or("Block data too short")?;
         for (slot, index) in out.iter_mut().zip(indices) {
-            *slot = *states.get(index as usize).ok_or("Blockindex ausserhalb der Palette")?;
+            *slot = *states.get(index as usize).ok_or("Block index outside the palette")?;
         }
     }
     Ok(out)
@@ -303,11 +303,11 @@ fn biomes_from_nbt(data: &GameData, tag: Option<&Compound>) -> Result<BiomeStora
     if ids.len() <= 1 {
         return Ok(BiomeStorage::Single(ids.first().copied().unwrap_or(plains as u8)));
     }
-    let words = tag.long_array("data").ok_or("Biomdaten fehlen")?;
-    let indices = unpack_values(words, index_bits(ids.len(), 1), 64).ok_or("Biomdaten zu kurz")?;
+    let words = tag.long_array("data").ok_or("Biome data missing")?;
+    let indices = unpack_values(words, index_bits(ids.len(), 1), 64).ok_or("Biome data too short")?;
     let mut cells = [0u8; 64];
     for (cell, index) in cells.iter_mut().zip(indices) {
-        *cell = *ids.get(index as usize).ok_or("Biomindex ausserhalb der Palette")?;
+        *cell = *ids.get(index as usize).ok_or("Biome index outside the palette")?;
     }
     Ok(BiomeStorage::from_array(cells))
 }
@@ -343,7 +343,7 @@ pub fn chunk_to_nbt(data: &GameData, chunk: &Chunk, tick: i64) -> Compound {
                 }
             }
         }
-        // Randsektionen ohne Licht tragen keine Information.
+        // Edge sections without light carry no information.
         if tag.0.len() > 1 {
             sections.push(tag.into());
         }
@@ -390,21 +390,21 @@ pub fn chunk_to_nbt(data: &GameData, chunk: &Chunk, tick: i64) -> Compound {
     out
 }
 
-/// `Ok(None)` bei unfertigen Chunks, die neu erzeugt werden muessen.
+/// `Ok(None)` for unfinished chunks that have to be generated again.
 pub fn chunk_from_nbt(data: &GameData, tag: &Compound, pos: ChunkPos) -> Result<Option<Chunk>, String> {
     let version = tag.int("DataVersion").unwrap_or(0);
     if version < MIN_DATA_VERSION {
-        return Err(format!("Datenversion {version} ist zu alt, die Welt zuerst mit Minecraft 1.18+ aktualisieren"));
+        return Err(format!("Data version {version} is too old, update the world with Minecraft 1.18+ first"));
     }
     if tag.string("Status").is_some_and(|status| short(status) != "full") {
         return Ok(None);
     }
     if (tag.int("xPos"), tag.int("zPos")) != (Some(i64::from(pos.x)), Some(i64::from(pos.z))) {
-        return Err("Chunk liegt an falscher Stelle in der Datei".into());
+        return Err("Chunk is in the wrong place in the file".into());
     }
     let mut chunk = Chunk::empty(pos, 0);
-    for section in tag.list("sections").ok_or("Sektionen fehlen")?.iter().filter_map(Nbt::as_compound) {
-        let y = section.int("Y").ok_or("Sektion ohne Hoehe")?;
+    for section in tag.list("sections").ok_or("Sections missing")?.iter().filter_map(Nbt::as_compound) {
+        let y = section.int("Y").ok_or("Section without a height")?;
         let index = y - i64::from(MIN_Y >> 4) + 1;
         let Ok(index) = usize::try_from(index) else { continue };
         if index >= SECTIONS + 2 {
@@ -421,7 +421,7 @@ pub fn chunk_from_nbt(data: &GameData, tag: &Compound, pos: ChunkPos) -> Result<
         }
     }
     chunk.rebuild_heights(data);
-    // Andere Server lassen Sektionen ueber dem Gelaende weg, dort ist offener Himmel.
+    // Other servers omit sections above the terrain, there is open sky there.
     chunk.lit = tag.int("isLightOn").unwrap_or(0) != 0;
     let top = chunk.sections.iter().rposition(|s| s.non_air > 0).map_or(0, |i| i + 1);
     for section in &mut chunk.light.sky[top + 1..] {
@@ -446,7 +446,16 @@ pub fn chunk_from_nbt(data: &GameData, tag: &Compound, pos: ChunkPos) -> Result<
     }
 
     let mut extra = Compound::new();
-    for key in ["structures", "InhabitedTime", "blending_data", "block_ticks", "fluid_ticks", "PostProcessing"] {
+    const KEPT: [&str; 7] = [
+        "structures",
+        "InhabitedTime",
+        "blending_data",
+        "block_ticks",
+        "fluid_ticks",
+        "PostProcessing",
+        "rustcraft_entities",
+    ];
+    for key in KEPT {
         if let Some(value) = tag.get(key) {
             extra.put(key, value.clone());
         }

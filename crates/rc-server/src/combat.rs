@@ -1,4 +1,4 @@
-//! Kampf, Schaden, Tod und Explosionen.
+//! Combat, damage, death and explosions.
 
 use rc_protocol::{BlockPos, Text};
 use rc_world::{ChunkPos, ItemStack};
@@ -15,14 +15,14 @@ use crate::player::{GameMode, MAX_HEALTH, Player};
 use crate::server::Server;
 use crate::world::Pid;
 
-/// Zuschlag auf die Reichweite von Angriffen, da beide Spieler sich weiterbewegen
+/// Bonus on the reach of attacks, since both players keep moving
 const REACH_TOLERANCE: f64 = 1.5;
-/// So lange schuetzt ein Treffer vor weiteren, Ticks
+/// A hit protects from further ones for this long, in ticks
 const PROTECTED: u64 = 10;
-/// So lange gilt ein Angreifer noch als Mitverursacher, Ticks
+/// An attacker still counts as a contributor for this long, in ticks
 const BLAME: u64 = 100;
 
-/// Wer getroffen wird: ein Spieler oder ein anderes Wesen
+/// Who is hit: a player or another creature
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     Player(Pid),
@@ -34,9 +34,9 @@ impl Server {
         self.players.get(pid).is_some_and(Player::alive)
     }
 
-    // ---- Angriff ---------------------------------------------------------------------
+    // ---- Attack ----------------------------------------------------------------------
 
-    /// Fuehrt einen Treffer gegen Spieler oder Wesen aus.
+    /// Performs a hit against players or creatures.
     pub fn strike(&mut self, target: Mark, kind: &str, amount: f32, by: Pid) -> bool {
         match target {
             Mark::Player(victim) => self.hurt(victim, kind, amount, Some(by)),
@@ -70,7 +70,7 @@ impl Server {
                 if !mob.alive() {
                     return;
                 }
-                // Bann und Nemesis der Gliederfuesser
+                // Bane of arthropods
                 let weapon = me.hand(false);
                 let smite = if mob.species.undead { me.enchantment(weapon, "smite") } else { 0 };
                 let bane = if mob.species.arthropod { me.enchantment(weapon, "bane_of_arthropods") } else { 0 };
@@ -178,13 +178,13 @@ impl Server {
             }
         }
         if self.players.get(pid).is_some() {
-            // Waffen nutzen sich um 1 ab, zweckentfremdete Werkzeuge um 2.
+            // Weapons wear by 1, misused tools by 2.
             let made_for_it = name.ends_with("_sword") || name.ends_with("_spear") || info.tool.is_none();
             self.wear_hand(pid, false, if made_for_it { 1 } else { 2 });
         }
     }
 
-    /// Lebende Spieler, deren Koerper diesen Bereich beruehrt.
+    /// Living players whose body touches this area.
     pub fn players_near(&self, area: Aabb) -> Vec<Pid> {
         let (low, high) =
             (ChunkPos::at(area.min[0] - 1.0, area.min[2] - 1.0), ChunkPos::at(area.max[0] + 1.0, area.max[2] + 1.0));
@@ -200,7 +200,7 @@ impl Server {
         out
     }
 
-    /// Stoesst einen Spieler in eine waagerechte Richtung. Verschickt wird am Tickende.
+    /// Pushes a player in a horizontal direction. It is sent at the end of the tick.
     pub fn push(&mut self, pid: Pid, direction: [f64; 2], strength: f64) {
         let Some(player) = self.players.get_mut(pid) else { return };
         let armor = player.items[ARMOR..ARMOR + 4].iter();
@@ -220,13 +220,13 @@ impl Server {
         ]);
     }
 
-    // ---- Schaden ---------------------------------------------------------------------
+    // ---- Damage ----------------------------------------------------------------------
 
     pub fn damage_type(&self, kind: &str) -> i32 {
         self.data.registry_id("minecraft:damage_type", &format!("minecraft:{kind}")).unwrap_or(0)
     }
 
-    /// Faengt der Schild einen Angriff aus dieser Richtung ab?
+    /// Does the shield block an attack from this direction?
     fn shielded(&self, pid: Pid, from: [f64; 3]) -> bool {
         let player = &self.players[pid];
         let Some((since, _)) = player.blocking else { return false };
@@ -238,16 +238,16 @@ impl Server {
         dx * -yaw.sin() + dz * yaw.cos() > 0.0
     }
 
-    /// Fuegt Schaden zu. `false`, wenn er wirkungslos blieb.
+    /// Deals damage. `false` if it had no effect.
     pub fn hurt(&mut self, pid: Pid, kind: &str, amount: f32, attacker: Option<Pid>) -> bool {
         self.hurt_by(pid, kind, amount, attacker, None)
     }
 
-    /// Wie [`Self::hurt`], `foe` ist ein Angreifer, der kein Spieler ist.
+    /// Like [`Self::hurt`], `foe` is an attacker that is not a player.
     pub fn hurt_by(&mut self, pid: Pid, kind: &str, amount: f32, attacker: Option<Pid>, foe: Option<Foe>) -> bool {
         let tick = self.world.tick;
         let Some(player) = self.players.get(pid) else { return false };
-        // Der Leere und dem Befehl /kill entkommt auch der Kreativmodus nicht.
+        // Even creative mode does not escape the void and the /kill command.
         let absolute = kind == "generic_kill" || kind == "out_of_world" && player.mode != GameMode::Spectator;
         if !player.alive() || !(absolute || player.mode.mortal()) || amount.is_nan() || amount <= 0.0 {
             return false;
@@ -289,13 +289,13 @@ impl Server {
             damage *= 1.0 - effective / 25.0;
             for slot in ARMOR..ARMOR + 4 {
                 let unbreaking = player.enchantment(&player.items[slot], "unbreaking").max(0) as f32;
-                // Ruestung profitiert schwaecher von Haltbarkeit als Werkzeug.
+                // Armor benefits less from unbreaking than tools.
                 let chance = 0.6 + 0.4 / (unbreaking + 1.0);
                 let wear = (0..wear).filter(|_| self.rng.f32() < chance).count() as i32;
                 if player.items[slot].wear(self.data, wear)
                     && let Some(cell) = player.cell
                 {
-                    // 49 Kopf, 50 Brust, 51 Beine, 52 Fuesse
+                    // 49 head, 50 chest, 51 legs, 52 feet
                     let event = 49 + (slot - ARMOR) as u8;
                     self.tracker.emit(cell, &packets::entity_event(player.entity, event));
                 }
@@ -323,7 +323,7 @@ impl Server {
         if let Some((_, _, Some(name))) = &source {
             player.last_attacker = Some((name.clone(), tick));
         }
-        // Zusaetzliche Herzen fangen den Schaden zuerst ab.
+        // Extra hearts absorb the damage first.
         let soaked = damage.min(player.absorption);
         player.absorption -= soaked;
         player.health = (player.health - (damage - soaked)).max(0.0);
@@ -360,7 +360,7 @@ impl Server {
             let foe = Text::translate(&format!("entity.minecraft.{}", foe.name), Vec::new());
             return Text::translate(&format!("death.attack.{id}"), vec![name(player.name()), foe]);
         }
-        // Ohne direkten Verursacher zaehlt, wer kurz zuvor angegriffen hat.
+        // Without a direct cause, whoever attacked shortly before counts.
         let blamed = player.last_attacker.as_ref().filter(|(_, at)| self.world.tick < at + BLAME);
         match blamed.filter(|(other, _)| other != player.name()) {
             Some((other, _)) => {
@@ -401,15 +401,15 @@ impl Server {
         }
         self.tracker.emit_from(&mut self.players, pid, &metadata);
         let killer = attacker.and_then(|a| self.players.get(a)).map(|a| a.name().to_owned());
-        let blamed = killer.or(foe.map(|foe| foe.name.to_owned())).map(|name| format!(", Gegner: {name}"));
-        info!("{} ist gestorben ({kind}{})", self.players[pid].name(), blamed.unwrap_or_default());
+        let blamed = killer.or(foe.map(|foe| foe.name.to_owned())).map(|name| format!(", opponent: {name}"));
+        info!("{} died ({kind}{})", self.players[pid].name(), blamed.unwrap_or_default());
         if self.level.rules.show_death_messages {
-            // Den fertigen Satz bildet jeder Client in seiner Sprache.
+            // Every client builds the finished sentence in its own language.
             self.broadcast(&packets::system_chat(&message, false));
         }
     }
 
-    /// Verstreut das Inventar. Die Erfahrung geht zum Teil an den Gegner.
+    /// Scatters the inventory. Part of the experience goes to the opponent.
     fn drop_belongings(&mut self, pid: Pid, attacker: Option<Pid>) {
         let player = &mut self.players[pid];
         let [x, y, z] = player.pos;
@@ -466,7 +466,7 @@ impl Server {
         }
     }
 
-    // ---- Erfahrung -------------------------------------------------------------------
+    // ---- Experience ------------------------------------------------------------------
 
     pub fn give_experience(&mut self, pid: Pid, amount: i32) {
         let Some(player) = self.players.get_mut(pid) else { return };
@@ -486,17 +486,17 @@ impl Server {
         self.sound("entity.experience_orb.pickup", sound::PLAYERS, pos, 0.1, pitch);
     }
 
-    // ---- Explosionen -----------------------------------------------------------------
+    // ---- Explosions ------------------------------------------------------------------
 
-    /// Sprengt Bloecke weg und verletzt alles in der Naehe.
+    /// Blasts away blocks and injures everything nearby.
     pub fn explode(&mut self, center: [f64; 3], power: f32, owner: Option<String>) {
         self.blast(center, power, owner, true, None);
     }
 
-    /// Wie [`Self::explode`]. Ohne `breaks` bleiben alle Bloecke heil.
+    /// Like [`Self::explode`]. Without `breaks` all blocks stay intact.
     pub fn blast(&mut self, center: [f64; 3], power: f32, owner: Option<String>, breaks: bool, foe: Option<Foe>) {
         let mut blocks = if breaks { self.blast_area(center, power) } else { Vec::new() };
-        // Zufaellige Reihenfolge, damit sich die Beute gleichmaessig verteilt.
+        // Random order, so that the loot is spread evenly.
         for i in (1..blocks.len()).rev() {
             blocks.swap(i, self.rng.below(i as u32 + 1) as usize);
         }
@@ -515,7 +515,7 @@ impl Server {
         }
     }
 
-    /// Verfolgt Strahlen vom Zentrum nach aussen, bis ihre Kraft verbraucht ist.
+    /// Follows rays outward from the center until their power is used up.
     fn blast_area(&mut self, center: [f64; 3], power: f32) -> Vec<BlockPos> {
         const EDGE: i32 = 16;
         let mut found = FxHashSet::default();
@@ -552,7 +552,7 @@ impl Server {
         blocks
     }
 
-    /// Anteil des Koerpers, der vom Zentrum aus frei zu sehen ist.
+    /// Fraction of the body that is freely visible from the center.
     fn exposure(&self, center: [f64; 3], body: Aabb) -> f64 {
         let steps = [2.0, 3.0, 2.0];
         let (mut open, mut total) = (0, 0);
@@ -617,7 +617,7 @@ impl Server {
             let length = away.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
             let flying = player.flying;
             let kind = if owner.is_some() || foe.is_some() { "player_explosion" } else { "explosion" };
-            // Wer sich selbst sprengt, war es nicht "durch" einen Angreifer.
+            // Whoever blows themselves up was not killed "by" an attacker.
             let other = blame.filter(|b| *b != pid);
             let harm = damage(strength);
             let harm = if foe.is_some() { self.scaled(harm) } else { harm };
@@ -643,7 +643,7 @@ impl Server {
     }
 }
 
-/// Punkte, die eine Stufe zur naechsten braucht.
+/// Points a level needs to reach the next.
 fn level_cost(level: i32) -> i32 {
     match level {
         30.. => 112 + (level - 30) * 9,
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn experience_costs_match_the_known_totals() {
-        // Bekannte Summen: Stufe 16 braucht 352 Punkte, Stufe 30 braucht 1395.
+        // Known sums: level 16 needs 352 points, level 30 needs 1395.
         assert_eq!((0..16).map(level_cost).sum::<i32>(), 352);
         assert_eq!((0..30).map(level_cost).sum::<i32>(), 1395);
     }

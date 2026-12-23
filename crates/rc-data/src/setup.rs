@@ -1,8 +1,8 @@
-//! `rustcraft setup`: leitet die Spieldaten aus einer vorhandenen Installation ab.
+//! `rustcraft setup`: derives the game data from an existing installation.
 //!
-//! Ablauf: Installation und JDK finden, den im Spiel enthaltenen offiziellen
-//! Datengenerator sowie den eigenen Extraktor starten, Ergebnis umwandeln und
-//! die Zwischenablage wieder loeschen. Die Installation wird nur gelesen.
+//! Procedure: find the installation and JDK, start the official data generator contained in the
+//! game as well as our own extractor, convert the result and delete the intermediate files again.
+//! The installation is only read.
 
 use std::env;
 use std::ffi::OsString;
@@ -22,9 +22,9 @@ const JAVAC: &str = if cfg!(windows) { "javac.exe" } else { "javac" };
 #[derive(Default)]
 pub struct Options {
     pub version: String,
-    /// Spielordner des Launchers. Standard ist der uebliche Ort des Betriebssystems.
+    /// Game folder of the launcher. The default is the usual location of the operating system.
     pub minecraft_dir: Option<PathBuf>,
-    /// Statt einer Client-Installation das offizielle Server-JAR benutzen.
+    /// Use the official server JAR instead of a client installation.
     pub server_jar: Option<PathBuf>,
     pub java: Option<PathBuf>,
 }
@@ -35,7 +35,7 @@ pub fn run(options: &Options, log: &mut dyn FnMut(&str)) -> Result<RawData> {
     let work = env::temp_dir().join(format!("rustcraft-setup-{}", std::process::id()));
     fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let result = run_in(&work, options, log);
-    // Der Ordner wurde oben selbst angelegt und enthaelt nur Zwischenergebnisse.
+    // The folder was created by us above and contains only intermediate results.
     let _ = fs::remove_dir_all(&work);
     result
 }
@@ -51,7 +51,7 @@ fn run_in(work: &Path, options: &Options, log: &mut dyn FnMut(&str)) -> Result<R
         let jar = fs::canonicalize(jar).map_err(|e| format!("{}: {e}", jar.display()))?;
         let java = find_java(options.java.as_deref(), 25)?;
         log(&format!("Java: {}", java.display()));
-        log("Starte den offiziellen Datengenerator aus dem Server-JAR ...");
+        log("Starting the official data generator from the server JAR ...");
         let repository = work.join("bundler");
         let mut command = Command::new(&java);
         command
@@ -60,39 +60,40 @@ fn run_in(work: &Path, options: &Options, log: &mut dyn FnMut(&str)) -> Result<R
             .arg("-jar")
             .arg(strip_verbatim(&jar));
         arguments(&mut command);
-        execute(command, "Datengenerator")?;
+        execute(command, "Data generator")?;
         let mut jars = Vec::new();
         collect_jars(&repository, &mut jars);
         (java, join_classpath(&jars)?)
     } else {
         let game = match &options.minecraft_dir {
             Some(dir) => dir.clone(),
-            None => default_game_dir()
-                .ok_or("Kein Spielordner gefunden. Bitte --minecraft-dir oder --server-jar angeben.")?,
+            None => {
+                default_game_dir().ok_or("No game folder found. Please specify --minecraft-dir or --server-jar.")?
+            }
         };
         let (jars, required) = client_classpath(&game, &options.version)?;
         let java = find_java(options.java.as_deref(), required)?;
-        log(&format!("Installation: {} (Version {})", game.display(), options.version));
+        log(&format!("Installation: {} (version {})", game.display(), options.version));
         log(&format!("Java: {}", java.display()));
         let classpath = join_classpath(&jars)?;
-        log("Starte den offiziellen Datengenerator ...");
+        log("Starting the official data generator ...");
         let mut command = Command::new(&java);
         command.arg("-Xmx2G").arg("-cp").arg(&classpath).arg("net.minecraft.data.Main");
         arguments(&mut command);
-        execute(command, "Datengenerator")?;
+        execute(command, "Data generator")?;
         (java, classpath)
     };
 
-    log("Lese Blockeigenschaften aus ...");
+    log("Reading block properties ...");
     let source = work.join("Extractor.java");
     let extracted = work.join("extract.json");
     fs::write(&source, EXTRACTOR).map_err(|e| e.to_string())?;
     let mut command = Command::new(&java);
     command.arg("-Xmx2G").arg("-cp").arg(&classpath).arg(&source).arg(&extracted).current_dir(work);
-    execute(command, "Extraktor")?;
+    execute(command, "Extractor")?;
 
-    log("Wandle die Daten um ...");
-    let text = fs::read_to_string(&extracted).map_err(|e| format!("Extraktor lieferte keine Daten: {e}"))?;
+    log("Converting the data ...");
+    let text = fs::read_to_string(&extracted).map_err(|e| format!("Extractor returned no data: {e}"))?;
     let info: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let version = &info["version"];
     import(
@@ -100,14 +101,14 @@ fn run_in(work: &Path, options: &Options, log: &mut dyn FnMut(&str)) -> Result<R
         &extracted,
         (
             version["id"].as_str().unwrap_or(&options.version),
-            version["protocol"].as_i64().ok_or("Protokollversion fehlt")? as i32,
-            version["data"].as_i64().ok_or("Datenversion fehlt")? as i32,
+            version["protocol"].as_i64().ok_or("Protocol version missing")? as i32,
+            version["data"].as_i64().ok_or("Data version missing")? as i32,
         ),
     )
 }
 
 fn execute(mut command: Command, what: &str) -> Result<()> {
-    let output = command.output().map_err(|e| format!("{what} liess sich nicht starten: {e}"))?;
+    let output = command.output().map_err(|e| format!("{what} could not be started: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
@@ -115,7 +116,7 @@ fn execute(mut command: Command, what: &str) -> Result<()> {
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     let lines: Vec<&str> = text.lines().collect();
     let tail = lines[lines.len().saturating_sub(15)..].join("\n");
-    Err(format!("{what} meldet einen Fehler ({}):\n{tail}", output.status))
+    Err(format!("{what} reports an error ({}):\n{tail}", output.status))
 }
 
 pub fn default_game_dir() -> Option<PathBuf> {
@@ -129,13 +130,13 @@ pub fn default_game_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-/// Klassenpfad laut Versionsbeschreibung des Launchers und benoetigte Java-Version.
+/// Class path according to the launcher's version description and the required Java version.
 fn client_classpath(game: &Path, version: &str) -> Result<(Vec<PathBuf>, u32)> {
     let dir = game.join("versions").join(version);
     let jar = dir.join(format!("{version}.jar"));
     if !jar.is_file() {
         return Err(format!(
-            "Version {version} ist unter {} nicht installiert. Einmal im Launcher starten oder --server-jar angeben.",
+            "Version {version} is not installed in {}. Start it once in the launcher or specify --server-jar.",
             game.display()
         ));
     }
@@ -145,7 +146,7 @@ fn client_classpath(game: &Path, version: &str) -> Result<(Vec<PathBuf>, u32)> {
     for library in meta["libraries"].as_array().into_iter().flatten() {
         let Some(path) = library["downloads"]["artifact"]["path"].as_str() else { continue };
         let path = path.split('/').fold(game.join("libraries"), |p, part| p.join(part));
-        // Bibliotheken anderer Betriebssysteme fehlen lokal und werden nicht gebraucht.
+        // Libraries of other operating systems are missing locally and are not needed.
         if path.is_file() {
             jars.push(path);
         }
@@ -168,21 +169,17 @@ fn collect_jars(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Java kommt mit dem Praefix `\\?\` von `canonicalize` nicht zurecht.
+/// Java cannot cope with the `\\?\` prefix from `canonicalize`.
 fn strip_verbatim(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     text.strip_prefix(r"\\?\").map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
-/// Sucht ein JDK ab Version `required`. Ein reines JRE genuegt nicht, weil der
-/// Extraktor als Quelltext gestartet wird.
+/// Looks for a JDK of version `required` or later. A plain JRE is not enough because the extractor
+/// is started from source.
 fn find_java(explicit: Option<&Path>, required: u32) -> Result<PathBuf> {
     if let Some(path) = explicit {
-        return if path.is_file() {
-            Ok(path.to_path_buf())
-        } else {
-            Err(format!("{} existiert nicht", path.display()))
-        };
+        return if path.is_file() { Ok(path.to_path_buf()) } else { Err(format!("{} does not exist", path.display())) };
     }
     let mut homes: Vec<PathBuf> = env::var_os("JAVA_HOME").map(PathBuf::from).into_iter().collect();
     for entry in env::var_os("PATH").map(|p| env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default() {
@@ -213,7 +210,7 @@ fn find_java(explicit: Option<&Path>, required: u32) -> Result<PathBuf> {
             homes.push(entry.path().join("Contents").join("Home"));
         }
     }
-    // Die niedrigste passende Version ist am ehesten die, mit der das Spiel getestet wurde.
+    // The lowest matching version is most likely the one the game was tested with.
     homes
         .into_iter()
         .filter(|home| home.join("bin").join(JAVAC).is_file())
@@ -221,7 +218,7 @@ fn find_java(explicit: Option<&Path>, required: u32) -> Result<PathBuf> {
         .filter(|(version, _)| *version >= required)
         .min_by_key(|(version, _)| *version)
         .map(|(_, path)| path)
-        .ok_or_else(|| format!("Kein JDK {required} oder neuer gefunden. Pfad mit --java angeben."))
+        .ok_or_else(|| format!("No JDK {required} or newer found. Specify its path with --java."))
 }
 
 fn java_version(home: &Path) -> Option<u32> {

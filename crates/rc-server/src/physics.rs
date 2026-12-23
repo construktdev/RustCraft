@@ -1,4 +1,4 @@
-//! Was die Welt von selbst tut: Nachbarfolgen, Fluessigkeiten, Wachstum und Verfall.
+//! What the world does on its own: neighbor updates, fluids, growth and decay.
 
 use rc_data::loot::{self, LootContext};
 use rc_data::{Rng, state_flags};
@@ -9,7 +9,7 @@ use rc_world::chunk::{Chunk, ChunkPos, MIN_Y};
 use crate::blocks::{Growth, Pair, Support, Tables, face_of, step};
 use crate::world::{Effect, TickKind, World, around};
 
-/// Obergrenze je Tick. Der Rest folgt im naechsten, der Server bleibt fluessig.
+/// Upper limit per tick. The rest follows in the next one, the server stays responsive.
 const MAX_UPDATES: usize = 60_000;
 const MAX_TICKS: usize = 40_000;
 
@@ -17,7 +17,7 @@ const WATER: u8 = 1;
 const LAVA: u8 = 2;
 
 impl World {
-    /// Verarbeitet faellige Blockticks und angestossene Nachbarn.
+    /// Processes due block ticks and triggered neighbors.
     pub fn run_updates(&mut self, tables: &Tables, rng: &mut Rng) {
         for _ in 0..MAX_TICKS {
             let Some((pos, kind)) = self.next_due() else { break };
@@ -25,7 +25,7 @@ impl World {
                 continue;
             }
             match kind {
-                // Am Rand des Geladenen warten, bis sich zeigt, wohin es fliessen kann.
+                // Wait at the edge of what is loaded until it becomes clear where it can flow.
                 TickKind::Fluid if !self.surrounded(pos) => self.schedule(pos, 40, kind),
                 TickKind::Fluid => self.tick_fluid(tables, pos, rng),
                 TickKind::Block => self.tick_block(tables, pos),
@@ -37,13 +37,13 @@ impl World {
         }
     }
 
-    /// Sind auch die Felder nebenan geladen?
+    /// Are the adjacent cells loaded too?
     fn surrounded(&self, pos: BlockPos) -> bool {
         let inside = |v: i32| (1..15).contains(&(v & 15));
         (inside(pos.x) && inside(pos.z)) || around(pos).iter().all(|p| self.is_loaded(ChunkPos::of(*p)))
     }
 
-    /// Prueft einen Block, nachdem sich nebenan etwas geaendert hat.
+    /// Checks a block after something next to it has changed.
     fn refresh(&mut self, tables: &Tables, pos: BlockPos, rng: &mut Rng) {
         let Some(state) = self.get(pos) else { return };
         let data = self.data;
@@ -98,7 +98,7 @@ impl World {
         }
         let next = self.connected(tables, pos, state);
         if next != state {
-            // Verbindungen aendern nur das Aussehen, Treppen und Mauern wirken aber weiter.
+            // Connections only change the appearance, but stairs and walls have further effects.
             self.place(pos, next);
         }
     }
@@ -126,13 +126,13 @@ impl World {
             })
     }
 
-    /// Entfernt einen Block und laesst Wasser stehen, falls er geflutet war.
+    /// Removes a block and leaves water behind if it was waterlogged.
     pub fn replace_with_fluid(&mut self, pos: BlockPos, state: u16) {
         let wet = self.waterlogged(state) || self.submerged_plant(state);
         self.place(pos, if wet { self.data.known.water } else { 0 });
     }
 
-    /// Seegras und Seetang stehen immer im Wasser, ohne es als Eigenschaft zu fuehren.
+    /// Seagrass and kelp always stand in water without carrying it as a property.
     fn submerged_plant(&self, state: u16) -> bool {
         self.data.fluid[usize::from(state)] == WATER && !self.is_plain_fluid(state)
     }
@@ -143,7 +143,7 @@ impl World {
         [k.water, k.lava].iter().any(|s| self.data.block_of[usize::from(*s)] == block)
     }
 
-    /// Zerbricht einen Block ohne Spieler, etwa weil ihm der Halt fehlt.
+    /// Breaks a block without a player, for example because it lacks support.
     pub fn break_block(&mut self, pos: BlockPos, drops: bool, rng: &mut Rng) {
         let Some(state) = self.get(pos).filter(|s| !self.data.is_air(*s)) else { return };
         if drops {
@@ -154,7 +154,7 @@ impl World {
         self.replace_with_fluid(pos, state);
     }
 
-    /// Wuerfelt die Beute eines Blocks aus und legt sie als Folge ab.
+    /// Rolls the loot of a block and stores it as a consequence.
     pub fn drop_loot(&mut self, pos: BlockPos, state: u16, tool: &ItemStack, rng: &mut Rng) {
         let Some(table) = self.data.loot_table(state) else { return };
         let enchantments = tool.enchantments();
@@ -168,7 +168,7 @@ impl World {
         }
     }
 
-    /// Verstreut den Inhalt eines Behaelters.
+    /// Scatters the content of a container.
     pub fn spill(&mut self, pos: BlockPos) {
         if let Some(entity) = self.entity_mut(pos) {
             let items = entity.take_items();
@@ -176,9 +176,9 @@ impl World {
         }
     }
 
-    // ---- Fluessigkeiten -----------------------------------------------------------
+    // ---- Fluids -------------------------------------------------------------------
 
-    /// Art der Fluessigkeit in diesem Feld, auch in gefluteten Bloecken.
+    /// Kind of fluid in this cell, also in waterlogged blocks.
     fn fluid_kind(&self, state: u16) -> u8 {
         match self.data.fluid[usize::from(state)] {
             0 if self.waterlogged(state) => WATER,
@@ -186,7 +186,7 @@ impl World {
         }
     }
 
-    /// Fuellstand 1 bis 8 und ob es sich um eine Quelle handelt.
+    /// Level 1 to 8 and whether it is a source.
     fn fluid_amount(&self, state: u16) -> (i32, bool) {
         if !self.is_plain_fluid(state) {
             return (8, true);
@@ -205,7 +205,7 @@ impl World {
         self.data.with(base, "level", &level.to_string())
     }
 
-    /// Lava erstarrt, sobald sie Wasser beruehrt.
+    /// Lava solidifies as soon as it touches water.
     fn harden(&mut self, pos: BlockPos, state: u16) -> bool {
         let wet = (1..6).any(|face| self.fluid_kind(self.block(step(pos, face))) == WATER);
         if wet {
@@ -217,7 +217,7 @@ impl World {
         wet
     }
 
-    /// Stroemungsrichtung in der Ebene, Laenge hoechstens 1.
+    /// Direction of flow in the plane, length at most 1.
     pub fn flow(&self, pos: BlockPos) -> [f64; 2] {
         let state = self.block(pos);
         let kind = self.fluid_kind(state);
@@ -234,7 +234,7 @@ impl World {
             } else if self.data.collision(beside).is_empty()
                 && self.fluid_kind(self.block(side.offset(0, -1, 0))) == kind
             {
-                // Dahinter geht es hinab, der Sog ist entsprechend staerker.
+                // Beyond it there is a drop, the pull is correspondingly stronger.
                 self.fluid_amount(self.block(side.offset(0, -1, 0))).0 - 8
             } else {
                 own
@@ -297,14 +297,14 @@ impl World {
         for face in self.downhill(tables, pos, kind) {
             let side = step(pos, face);
             let old = self.block(side);
-            // Nur auffuellen, was noch weniger enthaelt.
+            // Only fill up what contains less.
             if self.fluid_kind(old) != kind || self.fluid_amount(old).0 < spread {
                 self.flood(tables, side, target, rng);
             }
         }
     }
 
-    /// Fuellstand, der sich aus den Nachbarn ergibt.
+    /// Level that results from the neighbors.
     fn settle(&self, pos: BlockPos, kind: u8, drop: i32) -> u16 {
         let (mut best, mut sources) = (0, 0);
         for face in 2..6 {
@@ -328,7 +328,7 @@ impl World {
         if best - drop <= 0 { 0 } else { self.fluid_state(kind, best - drop, false) }
     }
 
-    /// Kann sich die Fluessigkeit in dieses Feld ausbreiten?
+    /// Can the fluid spread into this cell?
     fn floods(&self, tables: &Tables, state: u16, kind: u8) -> bool {
         let data = self.data;
         let there = self.fluid_kind(state);
@@ -355,7 +355,7 @@ impl World {
         self.place(pos, fluid);
     }
 
-    /// Richtungen mit dem kuerzesten Weg zu einem Abgrund, sonst alle offenen.
+    /// Directions with the shortest way to a drop, otherwise all open ones.
     fn downhill(&self, tables: &Tables, pos: BlockPos, kind: u8) -> Vec<usize> {
         let reach = if kind == WATER { 4 } else { 2 };
         let open = |at: BlockPos| {
@@ -401,9 +401,9 @@ impl World {
         best.1
     }
 
-    // ---- Zufallsticks -------------------------------------------------------------
+    // ---- Random ticks -------------------------------------------------------------
 
-    /// Waehlt `picks` Felder je Sektion der genannten Chunks und laesst sie wachsen.
+    /// Picks `picks` cells per section of the given chunks and lets them grow.
     pub fn random_ticks(&mut self, tables: &Tables, chunks: &[ChunkPos], picks: u32, rng: &mut Rng) {
         let mut hits = Vec::new();
         for pos in chunks {
@@ -451,7 +451,7 @@ impl World {
                 if grown == state || self.light_above(pos.offset(0, -1, 0)) < 9 {
                     return;
                 }
-                // Bewaesserter Acker und Platz ringsum beschleunigen das Wachstum.
+                // Watered farmland and space all around speed up growth.
                 let mut speed = 1.0f32;
                 for i in 0..9 {
                     let soil = self.block(pos.offset(i % 3 - 1, -1, i / 3 - 1));
@@ -542,7 +542,7 @@ impl World {
         }
     }
 
-    /// Laesst Setzlinge zu einem Baum werden. Mehr als Laub und Luft verdraengt er nicht.
+    /// Lets saplings become a tree. It displaces nothing more than leaves and air.
     pub fn grow_tree(&mut self, tables: &Tables, pos: BlockPos, rng: &mut Rng) -> bool {
         let data = self.data;
         let sapling = self.block(pos);
@@ -554,7 +554,7 @@ impl World {
             return false;
         };
         let same = |at: BlockPos| data.block(self.block(at)).name == data.block(sapling).name;
-        // Dunkle Eiche und Verwandte brauchen vier Setzlinge im Quadrat.
+        // Dark oak and its relatives need four saplings in a square.
         let corner = [(0, 0), (-1, 0), (0, -1), (-1, -1)]
             .map(|(x, z)| pos.offset(x, 0, z))
             .into_iter()
@@ -618,7 +618,7 @@ impl World {
         true
     }
 
-    /// Wirkung von Knochenmehl. `false`, wenn es hier nichts bewirkt.
+    /// Effect of bone meal. `false` if it does nothing here.
     pub fn fertilize(&mut self, tables: &Tables, pos: BlockPos, rng: &mut Rng) -> bool {
         let data = self.data;
         let state = self.block(pos);
@@ -632,7 +632,7 @@ impl World {
                 next != state && self.place(pos, next).is_some()
             }
             Growth::Sapling => {
-                // Auch ein Fehlversuch verbraucht das Mehl.
+                // A failed attempt uses up the meal too.
                 if rng.below(100) < 45 {
                     self.grow_tree(tables, pos, rng);
                 }

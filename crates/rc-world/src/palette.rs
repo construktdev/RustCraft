@@ -1,7 +1,7 @@
-//! Gepackte Speicherung von Blockzustaenden und Biomen einer Sektion.
+//! Packed storage of the block states and biomes of a section.
 //!
-//! Das Speicherformat entspricht dem Netzwerkformat. Das Senden eines Chunks ist
-//! dadurch fast nur noch Kopieren, und eintoenige Sektionen kosten wenige Bytes.
+//! The memory format corresponds to the network format. Sending a chunk is therefore almost nothing
+//! but copying, and uniform sections cost only a few bytes.
 
 use bytes::BufMut;
 use rc_protocol::Write;
@@ -9,12 +9,12 @@ use rc_protocol::Write;
 pub const VOLUME: usize = 4096;
 const MIN_BITS: u8 = 4;
 const MAX_BITS: u8 = 8;
-/// Breite, mit der Zustaende ohne Palette im Speicher liegen.
+/// Width at which states without a palette are stored in memory.
 const DIRECT_BITS: u8 = 16;
 
 #[derive(Clone, Debug)]
 pub enum BlockStorage {
-    /// Alle 4096 Felder gleich
+    /// All 4096 cells equal
     Single(u16),
     Paletted {
         bits: u8,
@@ -24,8 +24,8 @@ pub enum BlockStorage {
     Direct(Box<[u64]>),
 }
 
-/// Ruft `$body` mit der Bitbreite als Konstante auf. So werden Division und Modulo
-/// zu Multiplikationen, was in heissen Schleifen deutlich zaehlt.
+/// Calls `$body` with the bit width as a constant. That turns division and modulo into
+/// multiplications, which matters noticeably in hot loops.
 macro_rules! with_bits {
     ($bits:expr, $b:ident => $body:expr) => {
         match $bits {
@@ -72,7 +72,7 @@ fn write<const B: usize>(data: &mut [u64], index: usize, value: usize) {
 }
 
 impl BlockStorage {
-    /// Baut die kleinste passende Darstellung.
+    /// Builds the smallest suitable representation.
     pub fn from_states(states: &[u16; VOLUME]) -> Self {
         let first = states[0];
         if states.iter().all(|s| *s == first) {
@@ -83,7 +83,7 @@ impl BlockStorage {
         let (mut last, mut last_index) = (first, 0u8);
         palette.push(first);
         for (state, slot) in states.iter().zip(&mut indices) {
-            // Nachbarfelder sind meist gleich, das erspart die Suche.
+            // Neighboring cells are mostly equal, which saves the search.
             if *state != last {
                 last = *state;
                 last_index = match palette.iter().position(|p| *p == last) {
@@ -120,7 +120,7 @@ impl BlockStorage {
         }
     }
 
-    /// Setzt ein Feld und liefert den vorherigen Zustand.
+    /// Sets a cell and returns the previous state.
     pub fn set(&mut self, index: usize, state: u16) -> u16 {
         let old = self.get(index);
         if old == state {
@@ -141,7 +141,7 @@ impl BlockStorage {
                         palette.len() - 1
                     }
                     None => {
-                        // Palette voll: neu aufbauen, dabei fallen verwaiste Eintraege weg.
+                        // Palette full: rebuild, which drops orphaned entries.
                         let mut states = [0u16; VOLUME];
                         self.unpack(&mut states);
                         states[index] = state;
@@ -177,8 +177,8 @@ impl BlockStorage {
         }
     }
 
-    /// Kommt einer der Zustaende vor? Prueft nur die Palette, kann also bei
-    /// verwaisten Eintraegen auch dann `true` liefern, wenn keiner mehr vorkommt.
+    /// Does one of the states occur? Only checks the palette, so with orphaned entries it can
+    /// return `true` even if none occurs any more.
     pub fn may_contain(&self, mut test: impl FnMut(u16) -> bool) -> bool {
         match self {
             Self::Single(state) => test(*state),
@@ -187,7 +187,7 @@ impl BlockStorage {
         }
     }
 
-    /// Belegter Heap-Speicher in Bytes.
+    /// Occupied heap memory in bytes.
     pub fn heap_size(&self) -> usize {
         match self {
             Self::Single(_) => 0,
@@ -196,8 +196,8 @@ impl BlockStorage {
         }
     }
 
-    /// Netzwerkform. `direct_bits` muss der Breite entsprechen, die der Client aus
-    /// der Anzahl aller Zustaende berechnet.
+    /// Network form. `direct_bits` must correspond to the width the client computes from the number
+    /// of all states.
     pub fn encode(&self, direct_bits: u8, out: &mut Vec<u8>) {
         match self {
             Self::Single(state) => {
@@ -238,13 +238,13 @@ fn put_longs(data: &[u64], out: &mut Vec<u8>) {
     data.iter().for_each(|word| out.extend_from_slice(&word.to_be_bytes()));
 }
 
-/// Packt beliebige Werte ohne Eintraege ueber Wortgrenzen hinweg.
+/// Packs arbitrary values without entries crossing word boundaries.
 pub fn pack_values(values: &[u64], bits: usize) -> Vec<u64> {
     let mask = (1u64 << bits) - 1;
     values.chunks(64 / bits).map(|chunk| chunk.iter().rev().fold(0u64, |word, v| word << bits | v & mask)).collect()
 }
 
-/// Gegenstueck zu [`pack_values`]. Liefert `None`, wenn zu wenige Daten vorliegen.
+/// Counterpart to [`pack_values`]. Returns `None` if there is too little data.
 pub fn unpack_values(data: &[i64], bits: usize, count: usize) -> Option<Vec<u64>> {
     if bits == 0 || bits > 32 || data.len() < count.div_ceil(64 / bits) {
         return None;
@@ -254,7 +254,7 @@ pub fn unpack_values(data: &[i64], bits: usize, count: usize) -> Option<Vec<u64>
     Some((0..count).map(|i| data[i / per] as u64 >> (i % per * bits) & mask).collect())
 }
 
-/// Biome einer Sektion im Raster 4x4x4.
+/// Biomes of a section in a 4x4x4 grid.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BiomeStorage {
     Single(u8),
@@ -309,7 +309,7 @@ mod tests {
     use super::*;
     use rc_data::Rng;
 
-    /// Vergleicht gegen ein einfaches Feld als Referenz.
+    /// Compares against a simple array as the reference.
     #[test]
     fn storage_matches_reference_under_random_edits() {
         for variety in [2u32, 15, 16, 40, 200, 255, 256, 300, 4000] {
@@ -329,8 +329,8 @@ mod tests {
             assert!((0..VOLUME).all(|i| storage.get(i) == reference[i]));
             let rebuilt = BlockStorage::from_states(&reference);
             assert!((0..VOLUME).all(|i| rebuilt.get(i) == reference[i]));
-            // Die Startfuellung (5) kommt als weiterer Wert hinzu.
-            assert_eq!(matches!(rebuilt, BlockStorage::Direct(_)), variety + 1 > 256, "Vielfalt {variety}");
+            // The initial fill (5) is added as another value.
+            assert_eq!(matches!(rebuilt, BlockStorage::Direct(_)), variety + 1 > 256, "Variety {variety}");
         }
     }
 
@@ -352,7 +352,7 @@ mod tests {
         let storage = BlockStorage::from_states(&states);
         let mut out = Vec::new();
         storage.encode(16, &mut out);
-        // 4 Bit, zwei Paletteneintraege (9, 0), dann 256 Worte zu je 16 Feldern
+        // 4 bits, two palette entries (9, 0), then 256 words of 16 cells each
         assert_eq!(out[..4], [4, 2, 9, 0]);
         assert_eq!(out.len(), 4 + 256 * 8);
         assert_eq!(out[4..12], 0x1111_1111_1111_1110u64.to_be_bytes());

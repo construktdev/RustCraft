@@ -1,7 +1,7 @@
-//! Statuswirkungen aus Speisen, Traenken und Befehlen.
+//! Status effects from food, potions and commands.
 //!
-//! Was eine Wirkung an Eigenschaften aendert, steht in den Spieldaten. Hier liegt nur,
-//! was darueber hinaus jeden Tick oder einmalig geschieht.
+//! What an effect changes about attributes is in the game data. Here is only what happens beyond
+//! that every tick or once.
 
 use rc_data::raw::{Consumed, Dose};
 use rc_protocol::{BlockPos, Compound, Nbt};
@@ -14,15 +14,15 @@ use crate::player::{Player, WIDTH};
 use crate::server::Server;
 use crate::world::Pid;
 
-/// Dauer einer Wirkung ohne Ende
+/// Duration of an effect without end
 pub const ENDLESS: i32 = -1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effect {
     pub id: i32,
-    /// Stufe ab 0
+    /// Level starting at 0
     pub level: u8,
-    /// Verbleibende Ticks oder [`ENDLESS`]
+    /// Remaining ticks or [`ENDLESS`]
     pub ticks: i32,
     pub ambient: bool,
     pub particles: bool,
@@ -43,11 +43,11 @@ impl Effect {
     }
 }
 
-/// Zuschlag auf eine Eigenschaft: Kennung, Betrag, Rechenart
+/// Modifier of an attribute: ID, amount, operation
 pub type Modifier = (String, f64, u8);
 
-/// Alle Wirkungen eines Spielers. Von mehreren gleicher Art gilt die staerkste, eine
-/// schwaechere mit laengerer Dauer laeuft verdeckt weiter.
+/// All effects of a player. Of several of the same kind the strongest applies, a weaker one with a
+/// longer duration continues hidden.
 #[derive(Clone, Debug, Default)]
 pub struct Effects(Vec<Effect>);
 
@@ -61,7 +61,7 @@ impl Effects {
         self.0.iter().filter(|e| !self.0.iter().any(|o| o.id == e.id && o.level > e.level))
     }
 
-    /// Stufe einer Wirkung, 0 = keine
+    /// Level of an effect, 0 = none
     #[inline]
     pub fn level(&self, name: &str) -> i32 {
         if self.0.is_empty() {
@@ -72,7 +72,7 @@ impl Effects {
         found.map_or(0, |e| i32::from(e.level) + 1)
     }
 
-    /// `false`, wenn eine mindestens ebenso starke und lange Wirkung schon besteht.
+    /// `false` if an effect at least as strong and long already exists.
     pub fn insert(&mut self, new: Effect) -> bool {
         if self.0.iter().any(|e| e.id == new.id && e.level >= new.level && e.left() >= new.left()) {
             return false;
@@ -88,7 +88,7 @@ impl Effects {
         self.0.len() != before
     }
 
-    /// Zaehlt die Zeit herunter und liefert die Arten, bei denen etwas ablief.
+    /// Counts down the time and returns the kinds for which something expired.
     fn age(&mut self) -> Vec<i32> {
         let mut ended = Vec::new();
         self.0.retain_mut(|e| {
@@ -153,7 +153,7 @@ impl Effects {
 }
 
 impl Player {
-    /// Rechnet alle Zuschlaege aus Wirkungen auf eine Eigenschaft an.
+    /// Applies all modifiers from effects to an attribute.
     pub fn affected(&self, attribute: &str, base: f64) -> f64 {
         if self.effects.is_empty() {
             return base;
@@ -172,17 +172,17 @@ impl Player {
         self.health = (self.health + amount).min(self.max_health());
     }
 
-    /// Farben der Teilchen, die den Spieler umgeben
+    /// Colors of the particles surrounding the player
     pub fn swirl(&self) -> Vec<i32> {
         let kinds = &rc_data::data().effects;
         let visible = self.effects.active().filter(|e| e.particles);
-        // Wirkungen aus der Umgebung sind fast durchsichtig.
+        // Effects from the surroundings are almost transparent.
         visible.map(|e| kinds[e.id as usize].color & 0xFF_FFFF | if e.ambient { 38 << 24 } else { -1 << 24 }).collect()
     }
 }
 
 impl Server {
-    /// Gibt eine Wirkung. `share` mindert Sofortwirkungen am Rand einer Trankwolke.
+    /// Gives an effect. `share` reduces instant effects at the edge of a potion cloud.
     pub fn add_effect(&mut self, pid: Pid, effect: Effect, share: f64, source: Option<Pid>) -> bool {
         let Some(kind) = self.data.effects.get(effect.id as usize) else { return false };
         if !self.is_alive(pid) {
@@ -231,7 +231,7 @@ impl Server {
         kinds.iter().filter(|id| self.remove_effect(pid, **id)).count()
     }
 
-    /// Teilt eine Aenderung dem Spieler und allen Zuschauern mit.
+    /// Informs the player and all viewers of a change.
     fn publish_effect(&mut self, pid: Pid, id: i32) {
         let player = &mut self.players[pid];
         let packet = match player.effects.active().find(|e| e.id == id) {
@@ -254,7 +254,7 @@ impl Server {
         Meta::new(player.entity).byte(0, player.visible_flags()).swirl(&player.swirl()).boolean(11, ambient).finish()
     }
 
-    /// Schickt einem frisch verbundenen oder wiederbelebten Client alle Wirkungen.
+    /// Sends all effects to a freshly connected or respawned client.
     pub fn resend_effects(&mut self, pid: Pid) {
         self.update_abilities(pid);
         let player = &mut self.players[pid];
@@ -267,7 +267,7 @@ impl Server {
         self.players[pid].out.send(view);
     }
 
-    /// Eigenschaften, die nur von Wirkungen abhaengen.
+    /// Attributes that depend only on effects.
     fn update_abilities(&mut self, pid: Pid) {
         let health = f64::from(crate::player::MAX_HEALTH);
         let values = [
@@ -280,14 +280,14 @@ impl Server {
         self.send_attributes(pid, &values);
     }
 
-    /// Laesst Wirkungen einen Tick lang wirken und altern.
+    /// Lets effects act and age for one tick.
     pub fn tick_effects(&mut self, pid: Pid) {
         let player = &self.players[pid];
         if player.effects.is_empty() {
             return;
         }
         let tick = self.world.tick;
-        // Je Stufe halbiert sich der Abstand zwischen zwei Schueben.
+        // Each level halves the interval between two bursts.
         let due = |effect: &Effect, base: i32| {
             let gap = base.checked_shr(u32::from(effect.level)).unwrap_or(0);
             let left = if effect.ticks == ENDLESS { (tick % 1_000_000) as i32 } else { effect.ticks };
@@ -314,9 +314,9 @@ impl Server {
         }
     }
 
-    // ---- Verzehr -----------------------------------------------------------------------
+    // ---- Consumption -------------------------------------------------------------------
 
-    /// Folgen von Speisen und Traenken.
+    /// Consequences of food and potions.
     pub fn apply_consumed(&mut self, pid: Pid, consumed: &[Consumed], potion: Option<Potion>) {
         for result in consumed {
             match result {
@@ -337,7 +337,7 @@ impl Server {
         }
     }
 
-    /// Versetzt jemanden an einen zufaelligen festen Platz in der Naehe.
+    /// Teleports someone to a random solid place nearby.
     fn teleport_nearby(&mut self, pid: Pid) {
         let ([x, y, z], yaw, pitch) = (self.players[pid].pos, self.players[pid].yaw, self.players[pid].pitch);
         for _ in 0..16 {
@@ -370,17 +370,17 @@ mod tests {
     fn stronger_effects_hide_longer_ones() {
         let mut effects = Effects::default();
         assert!(effects.insert(Effect::new((1, 600, 0))));
-        assert!(!effects.insert(Effect::new((1, 300, 0))), "kuerzer und gleich stark");
+        assert!(!effects.insert(Effect::new((1, 300, 0))), "shorter and equally strong");
         assert!(effects.insert(Effect::new((1, 2, 2))));
         assert!(effects.insert(Effect::new((5, ENDLESS, 0))));
         let levels = |e: &Effects| e.active().map(|e| (e.id, e.level)).collect::<Vec<_>>();
         assert_eq!(levels(&effects), [(1, 2), (5, 0)]);
         assert!(effects.age().is_empty());
         assert_eq!(effects.age(), [1]);
-        // Nun kommt die laengere, schwaechere wieder zum Vorschein.
+        // Now the longer, weaker one resurfaces.
         assert_eq!(effects.active().map(|e| (e.id, e.level, e.ticks)).collect::<Vec<_>>(), [(1, 0, 598), (5, 0, -1)]);
         assert!(effects.insert(Effect::new((1, ENDLESS, 3))));
-        assert_eq!(effects.0.len(), 2, "alles Schwaechere und Kuerzere ist ersetzt");
+        assert_eq!(effects.0.len(), 2, "everything weaker and shorter is replaced");
         assert!(effects.remove(1) && !effects.remove(1));
     }
 }

@@ -1,7 +1,7 @@
-//! Protokollschicht von RustCraft: Datentypen, Rahmen, Verschluesselung, NBT und Text.
+//! Protocol layer of RustCraft: data types, frames, encryption, NBT and text.
 //!
-//! Dieses Crate kennt keine festen Paket-IDs. Sie werden zur Laufzeit ueber Namen
-//! aufgeloest (siehe `rc-data`), damit eine neue Spielversion nicht hier landet.
+//! This crate knows no fixed packet IDs. They are resolved by name at runtime (see `rc-data`), so
+//! that a new game version does not end up here.
 
 pub mod buf;
 pub mod crypto;

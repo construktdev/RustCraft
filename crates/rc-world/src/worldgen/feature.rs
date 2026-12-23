@@ -1,4 +1,4 @@
-//! Merkmale: alles, was zum nackten Gelaende dazukommt, von Erzen bis zu Baeumen.
+//! Features: everything that is added to the bare terrain, from ores to trees.
 
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use super::climate::BiomeSet;
+use super::jigsaw::Pools;
 use super::placement::Placed;
 use super::predicate::Provider;
 use super::random::Random;
@@ -19,11 +20,11 @@ use super::{Tables, dripstone, ice, multiface, plant, stone, tree};
 type Result<T> = std::result::Result<T, String>;
 
 pub trait Feature: Send + Sync {
-    /// Setzt das Merkmal von `p` aus. Liefert, ob dabei etwas entstanden ist.
+    /// Places the feature starting at `p`. Returns whether anything was created.
     fn place(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos) -> bool;
 }
 
-/// Uebersetzt die Beschreibungen in den Spieldaten und behaelt, was schon uebersetzt ist.
+/// Compiles the descriptions in the game data and keeps what has already been compiled.
 pub struct Library<'a> {
     pub data: &'static GameData,
     pub tables: &'a Tables,
@@ -31,6 +32,7 @@ pub struct Library<'a> {
     features: FxHashMap<String, Arc<dyn Feature>>,
     placed: FxHashMap<String, Arc<Placed>>,
     templates: FxHashMap<String, Arc<Template>>,
+    pools: Option<Pools>,
 }
 
 impl<'a> Library<'a> {
@@ -42,21 +44,22 @@ impl<'a> Library<'a> {
             features: FxHashMap::default(),
             placed: FxHashMap::default(),
             templates: FxHashMap::default(),
+            pools: None,
         }
     }
 
     pub fn entry(&self, section: &str, name: &str) -> Result<&'static Value> {
         let entries = self.data.worldgen.entries.get(section);
-        entries.and_then(|e| e.get(rc_data::short(name))).ok_or_else(|| format!("Es fehlt worldgen/{section}/{name}"))
+        entries.and_then(|e| e.get(rc_data::short(name))).ok_or_else(|| format!("worldgen/{section}/{name} is missing"))
     }
 
-    /// Namen aus einem Eintrag, einer Liste oder einem Tag mit `#`.
+    /// Names from an entry, a list or a tag with `#`.
     pub fn names(&self, section: &str, json: &'static Value) -> Result<Vec<&'static str>> {
         let single = std::slice::from_ref(json);
         let mut out = Vec::new();
         for entry in json.as_array().map_or(single, Vec::as_slice) {
             let name = entry.as_str().or_else(|| entry["id"].as_str());
-            let name = name.ok_or_else(|| format!("Name erwartet: {entry}"))?;
+            let name = name.ok_or_else(|| format!("Name expected: {entry}"))?;
             match name.strip_prefix('#') {
                 Some(tag) => {
                     let tag = self.entry("tags", &format!("{section}/{}", rc_data::short(tag)))?;
@@ -82,7 +85,17 @@ impl<'a> Library<'a> {
         Ok(template)
     }
 
-    /// Merkmal samt Platzierung: ein Name oder die Beschreibung selbst.
+    /// Pools of pieces from which jigsaw structures choose.
+    pub fn pools(&mut self) -> Result<Pools> {
+        if let Some(pools) = &self.pools {
+            return Ok(pools.clone());
+        }
+        let pools = super::jigsaw::load_pools(self)?;
+        self.pools = Some(pools.clone());
+        Ok(pools)
+    }
+
+    /// Feature including its placement: a name or the description itself.
     pub fn placed(&mut self, json: &Value) -> Result<Arc<Placed>> {
         let Some(name) = json.as_str().map(rc_data::short) else {
             return Placed::parse(self, "", json, BiomeSet::default()).map(Arc::new);
@@ -167,19 +180,19 @@ impl<'a> Library<'a> {
             "sequence" => Arc::new(Choice::Sequence(self.placed_list(field(json, "features")?)?)),
             "overlay" => Arc::new(Choice::All(self.placed_list(field(json, "features")?)?)),
             "no_op" => Arc::new(Choice::All(Vec::new())),
-            // Nether, Ende und Knochenmehl kommen beim Erzeugen der Oberwelt nicht vor.
-            other => return Err(format!("Unbekanntes Merkmal {other}")),
+            // Nether, End and bone meal do not occur when generating the Overworld.
+            other => return Err(format!("Unknown feature {other}")),
         })
     }
 }
 
-/// Auswahl aus anderen Merkmalen.
+/// Selection from other features.
 enum Choice {
     Chances(Vec<(f32, Arc<Placed>)>, Arc<Placed>),
     Weighted(Weighted<Arc<Placed>>),
     Coin(Arc<Placed>, Arc<Placed>),
     Any(Vec<Arc<Placed>>),
-    /// Bis zum ersten Fehlschlag
+    /// Until the first failure
     Sequence(Vec<Arc<Placed>>),
     All(Vec<Arc<Placed>>),
 }

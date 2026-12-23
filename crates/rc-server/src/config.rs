@@ -1,5 +1,5 @@
-//! Einstellungen: `server.properties` fuer das Uebliche, `rustcraft.toml` fuer alles,
-//! was bei Paper in den eigenen Konfigurationsdateien stuende.
+//! Settings: `server.properties` for the usual ones, `rustcraft.toml` for everything that would be
+//! in Paper's own configuration files.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,11 +12,11 @@ const PROPERTIES: &str = "server.properties";
 const SETTINGS: &str = "rustcraft.toml";
 const ICON: &str = "server-icon.png";
 
-/// Schluessel und Vorgaben in der Reihenfolge, in der sie geschrieben werden.
+/// Keys and defaults in the order in which they are written.
 const DEFAULTS: &[(&str, &str)] = &[
     ("server-ip", ""),
     ("server-port", "25565"),
-    ("motd", "Ein RustCraft-Server"),
+    ("motd", "A RustCraft server"),
     ("max-players", "100"),
     ("online-mode", "true"),
     ("white-list", "false"),
@@ -24,6 +24,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("level-seed", ""),
     ("level-type", "minecraft:normal"),
     ("generator-settings", ""),
+    ("generate-structures", "true"),
     ("gamemode", "survival"),
     ("force-gamemode", "false"),
     ("difficulty", "easy"),
@@ -46,11 +47,11 @@ const DEFAULTS: &[(&str, &str)] = &[
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Eine oder mehrere Adressen, leer = alle
+    /// One or more addresses, empty = all
     pub ip: String,
     pub port: u16,
     pub motd: String,
-    /// Bild fuer die Serverliste als `data:`-Adresse
+    /// Image for the server list as a `data:` address
     pub icon: Option<String>,
     pub max_players: usize,
     pub online_mode: bool,
@@ -59,6 +60,7 @@ pub struct Config {
     pub seed: Option<i64>,
     pub flat: bool,
     pub generator_settings: String,
+    pub structures: bool,
     pub game_mode: String,
     pub force_game_mode: bool,
     pub difficulty: String,
@@ -103,9 +105,9 @@ section!(Settings {
 });
 
 section!(Performance {
-    /// 0 = automatisch
+    /// 0 = automatic
     worker_threads: usize = 0,
-    /// 0 = automatisch
+    /// 0 = automatic
     network_threads: usize = 0,
     entity_tracking_chunks: i32 = 6,
     max_chunks_per_tick: f32 = 40.0,
@@ -126,13 +128,13 @@ section!(AntiXraySettings {
 
 section!(Network {
     compression_level: u32 = 4,
-    /// Mehr Pakete je Sekunde trennt der Server.
+    /// The server disconnects clients that send more packets per second.
     max_packets_per_second: u32 = 800,
-    /// Mindestabstand zweier Anmeldungen derselben Adresse, 0 = aus
+    /// Minimum interval between two logins from the same address, 0 = off
     connection_throttle_ms: u64 = 2000,
-    /// 0 = beliebig viele
+    /// 0 = any number
     max_connections_per_ip: usize = 8,
-    /// Dienst, der Anmeldungen bestaetigt, wenn online-mode an ist.
+    /// Service that confirms logins when online-mode is on.
     session_server: String = "https://sessionserver.mojang.com".into(),
 });
 
@@ -143,14 +145,14 @@ section!(Proxy {
 });
 
 section!(Chat {
-    /// Platzhalter: {name}, {message}
+    /// Placeholders: {name}, {message}
     format: String = "<{name}> {message}".into(),
-    join_message: String = "&e{name} ist dem Spiel beigetreten".into(),
-    quit_message: String = "&e{name} hat das Spiel verlassen".into(),
-    /// Platzhalter: {online}, {max}, {tps}, {mspt}, {ram} in MB, {ping}
+    join_message: String = "&e{name} joined the game".into(),
+    quit_message: String = "&e{name} left the game".into(),
+    /// Placeholders: {online}, {max}, {tps}, {mspt}, {ram} in MB, {ping}
     tab_header: String = "&6&lRustCraft".into(),
     tab_footer: String = "&7TPS &a{tps} &8| &7MSPT &a{mspt} &8| &7Ping &a{ping} ms".into(),
-    /// Leiste am oberen Bildrand, leer = aus. Platzhalter wie oben, nur ohne {ping}
+    /// Bar at the top of the screen, empty = off. Placeholders as above, only without {ping}
     boss_bar: String = "&7RAM &a{ram} MB &8| &7TPS &a{tps}".into(),
     messages_per_ten_seconds: u32 = 12,
 });
@@ -158,13 +160,13 @@ section!(Chat {
 section!(Game { item_despawn_seconds: u32 = 300, max_entity_items_per_chunk: usize = 400 });
 
 const SETTINGS_HEADER: &str = "\
-# Einstellungen von RustCraft. Fehlende Angaben werden mit Vorgaben ergaenzt.
-# Aenderungen wirken nach einem Neustart, [chat] und [game] schon nach /reload.
+# RustCraft settings. Missing entries are filled in with defaults.
+# Changes take effect after a restart, [chat] and [game] already after /reload.
 
 ";
 
 impl Config {
-    /// Liest beide Dateien und legt fehlende mit Vorgaben an.
+    /// Reads both files and creates missing ones with defaults.
     pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(PROPERTIES);
         let text = match read_properties(&path) {
@@ -188,14 +190,14 @@ impl Config {
         let mut config = Self::from_values(&values, Self::load_settings(dir)?)?;
         match fs::read(dir.join(ICON)).map(|png| encode_icon(&png)) {
             Ok(Ok(icon)) => config.icon = Some(icon),
-            Ok(Err(e)) => warning!("{ICON} bleibt ungenutzt: {e}"),
+            Ok(Err(e)) => warning!("{ICON} is not used: {e}"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warning!("{ICON}: {e}"),
         }
         Ok(config)
     }
 
-    /// Aendert einen Wert in `server.properties`, alles andere bleibt stehen.
+    /// Changes a value in `server.properties`, everything else stays.
     pub fn set_property(dir: &Path, key: &str, value: &str) -> Result<(), String> {
         let path = dir.join(PROPERTIES);
         let error = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -239,37 +241,37 @@ impl Config {
             text: &str,
             range: std::ops::RangeInclusive<T>,
         ) -> Result<T, String> {
-            let value: T = text.parse().map_err(|_| format!("{PROPERTIES}: {key}={text} ist keine gueltige Zahl"))?;
+            let value: T = text.parse().map_err(|_| format!("{PROPERTIES}: {key}={text} is not a valid number"))?;
             if range.contains(&value) {
                 return Ok(value);
             }
-            Err(format!("{PROPERTIES}: {key}={text} liegt nicht zwischen {} und {}", range.start(), range.end()))
+            Err(format!("{PROPERTIES}: {key}={text} is not between {} and {}", range.start(), range.end()))
         }
         let flag = |key: &str| match text(key) {
             "true" => Ok(true),
             "false" => Ok(false),
-            other => Err(format!("{PROPERTIES}: {key}={other} muss true oder false sein")),
+            other => Err(format!("{PROPERTIES}: {key}={other} must be true or false")),
         };
         let level_type = rc_data::short(text("level-type")).to_owned();
         if !["normal", "default", "flat"].contains(&level_type.as_str()) {
-            return Err(format!("{PROPERTIES}: level-type={level_type} wird nicht unterstuetzt (normal, flat)"));
+            return Err(format!("{PROPERTIES}: level-type={level_type} is not supported (normal, flat)"));
         }
         let threshold: i32 =
             number("network-compression-threshold", text("network-compression-threshold"), -1..=65536)?;
         let rcon = match flag("enable-rcon")? {
             true if text("rcon.password").is_empty() => {
-                return Err(format!("{PROPERTIES}: enable-rcon braucht ein rcon.password"));
+                return Err(format!("{PROPERTIES}: enable-rcon requires an rcon.password"));
             }
             true => Some((number("rcon.port", text("rcon.port"), 1..=65535)?, text("rcon.password").to_owned())),
             false => None,
         };
         if settings.proxy.velocity && settings.proxy.velocity_secret.len() < 8 {
-            return Err(format!("{SETTINGS}: proxy.velocity braucht das velocity-secret des Proxys"));
+            return Err(format!("{SETTINGS}: proxy.velocity requires the velocity-secret of the proxy"));
         }
         let name = text("level-name");
-        // Der Weltname wird zum Ordnernamen und darf nicht aus dem Serverordner fuehren.
+        // The world name becomes the folder name and must not lead out of the server folder.
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
-            return Err(format!("{PROPERTIES}: level-name={name} ist kein gueltiger Ordnername"));
+            return Err(format!("{PROPERTIES}: level-name={name} is not a valid folder name"));
         }
         Ok(Self {
             ip: text("server-ip").into(),
@@ -283,6 +285,7 @@ impl Config {
             seed: parse_seed(text("level-seed")),
             flat: level_type == "flat",
             generator_settings: flat_layers(text("generator-settings"))?,
+            structures: flag("generate-structures")?,
             game_mode: text("gamemode").into(),
             force_game_mode: flag("force-gamemode")?,
             difficulty: text("difficulty").into(),
@@ -303,7 +306,7 @@ impl Config {
         })
     }
 
-    /// Worker fuer Erzeugung, Licht, Kodierung und Speichern.
+    /// Workers for generation, light, encoding and saving.
     pub fn workers(&self) -> usize {
         match self.settings.performance.worker_threads {
             0 => std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).clamp(2, 32)),
@@ -312,7 +315,7 @@ impl Config {
     }
 }
 
-/// Aeltere Dateien sind in Latin-1 geschrieben, dort ist jedes Byte ein Zeichen.
+/// Older files are written in Latin-1, where every byte is a character.
 fn read_properties(path: &Path) -> std::io::Result<String> {
     let latin = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect();
     Ok(String::from_utf8(fs::read(path)?).unwrap_or_else(|e| latin(e.into_bytes())))
@@ -320,17 +323,17 @@ fn read_properties(path: &Path) -> std::io::Result<String> {
 
 fn encode_icon(png: &[u8]) -> Result<String, &'static str> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x40\0\0\0\x40") {
-        return Err("Es muss ein PNG mit 64 mal 64 Pixeln sein");
+        return Err("It must be a PNG of 64 by 64 pixels");
     }
-    // Die Antwort an die Serverliste darf samt Beschreibung hoechstens 32767 Zeichen haben.
+    // The answer to the server list may have at most 32767 characters including the description.
     if png.len() > 22 * 1024 {
-        return Err("Es darf hoechstens 22 KiB gross sein");
+        return Err("It must not be larger than 22 KiB");
     }
     Ok(format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png)))
 }
 
-/// Schichten einer Flachwelt fuer [`rc_world::generator::Generator::flat`]. Versteht
-/// auch das JSON, das der Server des Spiels an dieser Stelle erwartet.
+/// Layers of a flat world for [`rc_world::generator::Generator::flat`]. Also understands the JSON
+/// that the game's server expects here.
 fn flat_layers(text: &str) -> Result<String, String> {
     if !text.starts_with('{') {
         return Ok(text.into());
@@ -345,7 +348,7 @@ fn flat_layers(text: &str) -> Result<String, String> {
     Ok(format!("{};{}", layers.join(","), settings["biome"].as_str().unwrap_or("plains")))
 }
 
-/// Zahl oder beliebiger Text, der dann wie ueblich ueber seinen Hash zur Zahl wird.
+/// Number or arbitrary text, which then becomes a number through its hash as usual.
 fn parse_seed(text: &str) -> Option<i64> {
     if text.is_empty() {
         return None;
@@ -364,7 +367,7 @@ fn parse_properties(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Loest `\:`, `\=`, `\n` und `\uXXXX` auf, wie sie Java in diese Dateien schreibt.
+/// Resolves `\:`, `\=`, `\n` and `\uXXXX` as Java writes them to these files.
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut units: Vec<u16> = Vec::new();
@@ -425,16 +428,16 @@ mod tests {
             ("view-distance", "99"),
             ("pvp", "ja"),
             ("enable-rcon", "true"),
-            ("level-name", "../weg"),
+            ("level-name", "../away"),
             ("level-type", "amplified"),
         ] {
             let error = Config::from_values(&values(&[(key, value)]), Settings::default()).unwrap_err();
             assert!(error.contains(key) || error.contains("rcon"), "{error}");
         }
-        assert!(toml::from_str::<Settings>("[performance]\nunbekannt = 1").is_err());
+        assert!(toml::from_str::<Settings>("[performance]\nunknown = 1").is_err());
     }
 
-    /// So schreibt der Server des Spiels die Datei.
+    /// This is how the game's server writes the file.
     #[test]
     fn files_of_the_original_server_work() {
         let load = |text: &str| {
@@ -453,19 +456,19 @@ motd=A Minecraft Server
         assert!(config.flat && config.generator_settings.is_empty());
         let layers = r#"generator-settings={"layers"\:[{"block"\:"minecraft\:stone","height"\:5},{"block"\:"sand"}],"biome"\:"minecraft\:desert"}"#;
         assert_eq!(load(layers).unwrap().generator_settings, "5*minecraft:stone,1*sand;minecraft:desert");
-        assert!(load("generator-settings={kaputt").is_err_and(|e| e.contains("generator-settings")));
+        assert!(load("generator-settings={broken").is_err_and(|e| e.contains("generator-settings")));
     }
 
     #[test]
     fn old_files_in_latin_1_stay_readable() {
         let dir = std::env::temp_dir().join(format!("rustcraft-config-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(PROPERTIES), b"motd=Gr\xFC\xDFe\neigenes=bleibt\n").unwrap();
-        assert_eq!(Config::load(&dir).unwrap().motd, "Grüße");
+        fs::write(dir.join(PROPERTIES), b"motd=Caf\xE9\nown=stays\n").unwrap();
+        assert_eq!(Config::load(&dir).unwrap().motd, "Café");
         Config::set_property(&dir, "white-list", "true").unwrap();
         let config = Config::load(&dir).unwrap();
-        assert!(config.whitelist && config.motd == "Grüße");
-        assert!(fs::read_to_string(dir.join(PROPERTIES)).unwrap().contains("eigenes=bleibt"));
+        assert!(config.whitelist && config.motd == "Café");
+        assert!(fs::read_to_string(dir.join(PROPERTIES)).unwrap().contains("own=stays"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -474,7 +477,7 @@ motd=A Minecraft Server
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x40\0\0\0\x40".to_vec();
         assert!(encode_icon(&png).unwrap().starts_with("data:image/png;base64,iVBORw0KGgo"));
         png[19] = 65;
-        assert!(encode_icon(&png).is_err_and(|e| e.contains("64 mal 64")));
+        assert!(encode_icon(&png).is_err_and(|e| e.contains("64 by 64")));
         png[19] = 64;
         png.resize(30_000, 0);
         assert!(encode_icon(&png).is_err_and(|e| e.contains("KiB")));
@@ -482,9 +485,11 @@ motd=A Minecraft Server
 
     #[test]
     fn java_escapes_and_seeds() {
-        let parsed = parse_properties("# x\nmotd=\\u00A7aGr\\u00fc\\u00dfe \\: \\uD83D\\uDE00\nlevel-seed = hallo\n");
-        assert_eq!(parsed["motd"], "§aGrüße : 😀");
-        assert_eq!(parse_seed(&parsed["level-seed"]), Some(99_043_158));
+        let parsed = parse_properties(
+            "# x\nmotd=\\u00A7aCr\\u00e8me br\\u00fbl\\u00e9e \\: \\uD83D\\uDE00\nlevel-seed = hello\n",
+        );
+        assert_eq!(parsed["motd"], "§aCrème brûlée : 😀");
+        assert_eq!(parse_seed(&parsed["level-seed"]), Some(99_162_322));
         assert_eq!((parse_seed("-12"), parse_seed("")), (Some(-12), None));
     }
 }

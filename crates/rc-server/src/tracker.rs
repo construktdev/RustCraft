@@ -1,8 +1,8 @@
-//! Wer sieht wen: Entitaeten sind nach Chunks sortiert, Beobachter ebenso.
+//! Who sees whom: entities are sorted by chunk, and so are viewers.
 //!
-//! Alles, was in einem Tick rund um einen Chunk geschieht, landet einmal fertig
-//! gerahmt in dessen Puffer. Jeder Beobachter bekommt denselben Puffer. Der Aufwand
-//! waechst dadurch mit der Zahl der Ereignisse und nicht mit Ereignissen mal Zuschauern.
+//! Everything that happens around a chunk in one tick ends up, framed once, in its buffer. Every
+//! viewer receives the same buffer. The effort therefore grows with the number of events and not
+//! with events times viewers.
 
 use bytes::BytesMut;
 use rc_world::ChunkPos;
@@ -37,7 +37,7 @@ impl Tracker {
         Self { cells: FxHashMap::default(), dirty: Vec::new(), threshold }
     }
 
-    /// Meldet ein Ereignis an alle Beobachter dieses Chunks. Liefert den belegten Bereich.
+    /// Reports an event to all viewers of this chunk. Returns the occupied range.
     pub fn emit(&mut self, pos: ChunkPos, payload: &[u8]) -> (usize, usize) {
         let Some(cell) = self.cells.get_mut(&pos).filter(|c| !c.watchers.is_empty()) else { return (0, 0) };
         if cell.buffer.is_empty() {
@@ -48,7 +48,7 @@ impl Tracker {
         (start, cell.buffer.len())
     }
 
-    /// Meldet ein Ereignis eines Spielers an alle ausser ihn selbst.
+    /// Reports an event of a player to everyone except themselves.
     pub fn emit_from(&mut self, players: &mut Players, pid: Pid, payload: &[u8]) {
         let player = &mut players[pid];
         let Some(pos) = player.cell else { return };
@@ -120,7 +120,7 @@ impl Tracker {
         }
     }
 
-    /// Verteilt die gesammelten Ereignisse des Ticks.
+    /// Distributes the collected events of the tick.
     pub fn flush(&mut self, players: &mut Players) {
         for pos in std::mem::take(&mut self.dirty) {
             let Some(cell) = self.cells.get_mut(&pos) else { continue };

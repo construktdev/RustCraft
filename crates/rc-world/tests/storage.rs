@@ -1,4 +1,4 @@
-//! Speichern und Laden: Inhalte bleiben gleich, Schaeden vernichten nichts.
+//! Saving and loading: contents stay the same, damage destroys nothing.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,13 +13,13 @@ use rc_world::storage::{Loaded, Records, Storage};
 fn game() -> Option<&'static GameData> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
     if !path.exists() {
-        eprintln!("uebersprungen: {} fehlt", path.display());
+        eprintln!("skipped: {} is missing", path.display());
         return None;
     }
     Some(rc_data::init(&path).unwrap())
 }
 
-/// Eigener Ordner je Test, wird am Ende entfernt.
+/// A folder of its own per test, removed at the end.
 struct Dir(PathBuf);
 
 impl Dir {
@@ -76,7 +76,7 @@ fn chunks_survive_a_round_trip() {
     let mut chunks = Vec::new();
     {
         let storage = Storage::open(&dir).unwrap();
-        // Negative Koordinaten, kleine, volle und riesige Paletten
+        // Negative coordinates, small, full and huge palettes
         for (i, variety) in [2u32, 16, 17, 256, 300, 3000].into_iter().enumerate() {
             let mut chunk = sample(data, ChunkPos::new(i as i32 - 3, -40 + i as i32), variety, i as u64);
             let at = BlockPos::new(chunk.pos.x * 16 + 5, 80, chunk.pos.z * 16 + 6);
@@ -91,7 +91,7 @@ fn chunks_survive_a_round_trip() {
             let sign = BlockPos::new(at.x, 81, at.z);
             chunk.set(data, sign.x, sign.y, sign.z, data.parse_state("oak_sign[rotation=4]").unwrap());
             let text =
-                Sign { front: ["Hallo".into(), "Wörld ☃".into(), String::new(), "😀".into()], ..Sign::default() };
+                Sign { front: ["Hello".into(), "Wörld ☃".into(), String::new(), "😀".into()], ..Sign::default() };
             chunk.block_entities.insert(Chunk::entity_key(sign), BlockEntity::Sign(Box::new(text)));
             storage.save_chunk(data, &chunk, 1234).unwrap();
             chunks.push(chunk);
@@ -100,16 +100,16 @@ fn chunks_survive_a_round_trip() {
     }
     let storage = Storage::open(&dir).unwrap();
     for chunk in &chunks {
-        let Loaded::Chunk(loaded) = storage.load_chunk(data, chunk.pos) else { panic!("nicht geladen") };
+        let Loaded::Chunk(loaded) = storage.load_chunk(data, chunk.pos) else { panic!("not loaded") };
         assert_same(chunk, &loaded);
         let at = BlockPos::new(chunk.pos.x * 16 + 5, 80, chunk.pos.z * 16 + 6);
         let Some(BlockEntity::Container(items)) = loaded.block_entities.get(&Chunk::entity_key(at)) else {
-            panic!("Truhe fehlt")
+            panic!("Chest is missing")
         };
         assert_eq!((items[13].damage(), items[13].enchantments()), (17, vec![("minecraft:sharpness", 4)]));
         assert_eq!(items[26].count, 64);
         let Some(BlockEntity::Sign(sign)) = loaded.block_entities.get(&Chunk::entity_key(at.offset(0, 1, 0))) else {
-            panic!("Schild fehlt")
+            panic!("Sign is missing")
         };
         assert_eq!((sign.front[1].as_str(), sign.front[3].as_str()), ("Wörld ☃", "😀"));
     }
@@ -128,14 +128,14 @@ fn region_file_survives_many_rewrites() {
         e.finish().unwrap()
     };
     for round in 0..6 {
-        // Neu oeffnen, damit auch der Dateikopf geprueft wird
+        // Open again, so that the file header is checked too
         let regions = Regions::new(dir.to_path_buf()).unwrap();
         for (i, value) in expected.iter().enumerate() {
-            assert_eq!(regions.read(ChunkPos::new(i as i32 - 32, 3)).unwrap(), *value, "Runde {round}");
+            assert_eq!(regions.read(ChunkPos::new(i as i32 - 32, 3)).unwrap(), *value, "Round {round}");
         }
         for _ in 0..120 {
             let i = rng.below(64) as usize;
-            // Vereinzelt groesser als 1 MiB, das landet in einer eigenen Datei
+            // Occasionally larger than 1 MiB, that ends up in a file of its own
             let size = if rng.below(40) == 0 { 1_200_000 } else { rng.below(20_000) as usize };
             let raw: Vec<u8> = (0..size).map(|_| rng.next_u64() as u8).collect();
             regions.write(ChunkPos::new(i as i32 - 32, 3), &pack(&raw)).unwrap();
@@ -144,7 +144,7 @@ fn region_file_survives_many_rewrites() {
     }
     let size: u64 = fs::read_dir(&*dir).unwrap().map(|f| f.unwrap().metadata().unwrap().len()).sum();
     let payload: usize = expected.iter().flatten().map(Vec::len).sum();
-    assert!(size < payload as u64 * 3 + (1 << 20), "Platz wird nicht wiederverwendet: {size} fuer {payload}");
+    assert!(size < payload as u64 * 3 + (1 << 20), "Space is not reused: {size} for {payload}");
 }
 
 #[test]
@@ -156,12 +156,12 @@ fn damaged_chunks_are_kept_aside() {
         let regions = Regions::new(dir.join("dimensions/minecraft/overworld/region")).unwrap();
         use std::io::Write;
         let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        e.write_all(b"\x0a\x00\x00kein nbt").unwrap();
+        e.write_all(b"\x0a\x00\x00not nbt").unwrap();
         regions.write(pos, &e.finish().unwrap()).unwrap();
     }
     let storage = Storage::open(&dir).unwrap();
-    let Loaded::Damaged(message) = storage.load_chunk(data, pos) else { panic!("Schaden nicht erkannt") };
-    assert!(message.contains("Rohdaten liegen in"), "{message}");
+    let Loaded::Damaged(message) = storage.load_chunk(data, pos) else { panic!("Damage not detected") };
+    assert!(message.contains("Raw data is in"), "{message}");
     assert_eq!(fs::read_dir(dir.join("corrupt")).unwrap().count(), 1);
 }
 
@@ -176,9 +176,9 @@ fn world_can_only_be_opened_once() {
 
 #[test]
 fn old_layouts_are_refused_untouched() {
-    let dir = Dir::new("alt");
+    let dir = Dir::new("old");
     fs::create_dir_all(dir.join("region")).unwrap();
-    assert!(Storage::open(&dir).is_err_and(|e| e.to_string().contains("vor 26.1")));
+    assert!(Storage::open(&dir).is_err_and(|e| e.to_string().contains("before 26.1")));
     assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
 }
 
@@ -201,6 +201,6 @@ fn players_and_level_round_trip() {
     storage.save_records(records(98)).unwrap();
     storage.save_records(records(99)).unwrap();
     let read = storage.load_records().unwrap().unwrap();
-    // Der Generator steht seit dem ersten Speichern fest.
+    // The generator is fixed from the first save on.
     assert_eq!((read.level.int("Time"), read.generator.int("seed")), (Some(99), Some(98)));
 }

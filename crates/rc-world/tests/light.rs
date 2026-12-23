@@ -1,4 +1,4 @@
-//! Prueft die schrittweise Lichtberechnung gegen eine vollstaendige Neuberechnung.
+//! Checks the incremental light calculation against a complete recalculation.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use rc_world::light::{self, Region};
 fn game() -> Option<&'static GameData> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
     if !path.exists() {
-        eprintln!("uebersprungen: {} fehlt", path.display());
+        eprintln!("skipped: {} is missing", path.display());
         return None;
     }
     Some(rc_data::init(&path).unwrap())
@@ -24,7 +24,7 @@ fn area(world: &World, center: ChunkPos) -> [&Chunk; 9] {
     std::array::from_fn(|i| &*world[&center.offset(i as i32 % 3 - 1, i as i32 / 3 - 1)])
 }
 
-/// Huegeliger Boden mit Hoehlen, Wasser, Laub und Lichtquellen auf 7x7 Chunks.
+/// Hilly ground with caves, water, leaves and light sources on 7x7 chunks.
 fn build(data: &GameData, seed: u64) -> World {
     let mut rng = Rng::new(seed);
     let k = &data.known;
@@ -71,7 +71,7 @@ fn incremental_updates_match_full_recomputation() {
         let mut world = build(data, seed);
         let mut rng = Rng::new(seed + 100);
         for round in 0..30 {
-            // Mal einzelne, mal viele Aenderungen auf einmal
+            // Sometimes single, sometimes many changes at once
             let count = if round % 3 == 0 { 60 } else { 1 };
             let mut changes = Vec::new();
             for _ in 0..count {
@@ -95,8 +95,8 @@ fn incremental_updates_match_full_recomputation() {
                         let (x, z) = (i & 15, i >> 4);
                         let section = ((y - MIN_Y) >> 4) as usize + 1;
                         let index = rc_world::chunk::index(x, y, z);
-                        let at = format!("seed {seed} Runde {round} Chunk {dx},{dz} Feld {x},{y},{z}");
-                        assert_eq!(chunk.sky_light(x, y, z), expected.sky[section].get(index), "Himmel {at}");
+                        let at = format!("seed {seed} round {round} chunk {dx},{dz} cell {x},{y},{z}");
+                        assert_eq!(chunk.sky_light(x, y, z), expected.sky[section].get(index), "Sky {at}");
                         assert_eq!(chunk.block_light(x, y, z), expected.block[section].get(index), "Block {at}");
                     }
                 }
@@ -112,7 +112,7 @@ fn open_sky_and_single_lamp_have_known_values() {
         .flat_map(|x| (-1..=1).map(move |z| ChunkPos::new(x, z)))
         .map(|pos| (pos, Arc::new(Chunk::empty(pos, 0))))
         .collect();
-    // Geschlossene Steinplatte in y = 100, darunter eine Lampe
+    // Closed stone slab at y = 100, with a lamp below it
     for chunk in world.values_mut() {
         for i in 0..256 {
             Arc::make_mut(chunk).set(data, i & 15, 100, i >> 4, data.known.stone);

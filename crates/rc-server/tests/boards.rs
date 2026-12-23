@@ -1,6 +1,6 @@
-//! Fenster und Rezepte ohne laufenden Server.
+//! Windows and recipes without a running server.
 //!
-//! Der wichtigste Satz hier: Kein Klick darf Gegenstaende vermehren oder verschlucken.
+//! The most important rule here: no click may duplicate or swallow items.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,18 +17,18 @@ use rc_world::chunk::Furnace;
 fn data() -> Option<&'static GameData> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
     if !path.exists() {
-        eprintln!("Uebersprungen: {} fehlt, siehe `rustcraft setup`", path.display());
+        eprintln!("Skipped: {} is missing, see `rustcraft setup`", path.display());
         return None;
     }
-    Some(rc_data::init(&path).expect("Spieldaten"))
+    Some(rc_data::init(&path).expect("game data"))
 }
 
 fn stack(data: &GameData, name: &str, count: i32) -> ItemStack {
-    ItemStack::new(data.item_id(name).unwrap_or_else(|| panic!("{name} fehlt")), count)
+    ItemStack::new(data.item_id(name).unwrap_or_else(|| panic!("{name} is missing")), count)
 }
 
 fn board<'a>(data: &'static GameData, recipes: &'a Recipes, kind: Kind) -> Board<'a> {
-    // Hinter jedem fremden Fenster folgen Rucksack, Leiste und die Nebenhand.
+    // Every foreign window is followed by the backpack, hotbar and off hand.
     let size = if kind == Kind::Own { SLOTS } else { kind.size() + 37 };
     let slots = vec![ItemStack::EMPTY; size];
     Board { data, recipes, kind, slots, cursor: ItemStack::EMPTY, creative: false, dropped: Vec::new(), smelted: 0 }
@@ -47,7 +47,7 @@ fn clicks_never_create_or_destroy_items() {
     let Some(data) = data() else { return };
     let recipes = Recipes::new(data);
     let mut rng = SmallRng::seed_from_u64(263);
-    // Aus nichts davon laesst sich etwas herstellen, das Ergebnisfeld bleibt also leer.
+    // Nothing can be crafted from any of this, so the result cell stays empty.
     let names =
         ["bedrock", "barrier", "diamond_sword", "diamond_helmet", "egg", "ender_pearl", "shield", "black_shulker_box"];
     let kinds = [
@@ -78,7 +78,7 @@ fn clicks_never_create_or_destroy_items() {
         for _ in 0..120 {
             let slot =
                 if rng.random_range(0..25) == 0 { -999 } else { rng.random_range(-1..=board.slots.len() as i16) };
-            // Auch unsinnige Tasten und Arten muessen folgenlos bleiben.
+            // Even nonsensical buttons and kinds must have no consequences.
             let (button, mode) = match rng.random_range(0..9) {
                 0..3 => (rng.random_range(0..2), 0),
                 3 => (rng.random_range(0..2), 1),
@@ -91,9 +91,9 @@ fn clicks_never_create_or_destroy_items() {
             trace.push((slot, button, mode));
             board.click(slot, button as i8, mode, &mut drag);
             clicks += 1;
-            assert_eq!(tally(&board), before, "{kind:?} nach {trace:?}");
+            assert_eq!(tally(&board), before, "{kind:?} after {trace:?}");
             let over = board.slots.iter().chain([&board.cursor]).find(|i| i.count > i.max_stack() || i.count < 0);
-            assert!(over.is_none(), "{kind:?}: Stapel {over:?} nach {trace:?}");
+            assert!(over.is_none(), "{kind:?}: stack {over:?} after {trace:?}");
         }
     }
     assert_eq!(clicks, 192_000);
@@ -108,16 +108,16 @@ fn crafting_uses_up_exactly_its_ingredients() {
     own.slots[1] = log.clone();
     own.refresh();
     assert_eq!(own.slots[0], planks);
-    // Einzeln entnehmen
+    // Take individually
     own.click(0, 0, 0, &mut Drag::default());
     assert_eq!((own.cursor.count, own.slots[1].count), (4, 2));
-    // Mit Umschalttaste alles auf einmal
+    // Everything at once with the shift key
     own.click(-999, 0, 0, &mut Drag::default());
     own.click(0, 0, 1, &mut Drag::default());
     assert!(own.slots[0].is_empty() && own.slots[1].is_empty());
     assert_eq!(tally(&own), BTreeMap::from([(planks.id, 12)]));
 
-    // Was nicht mehr hineinpasst, wird gar nicht erst hergestellt.
+    // What no longer fits is not crafted in the first place.
     let mut full = board(data, &recipes, Kind::Own);
     full.slots[1] = log;
     full.slots[MAIN..OFFHAND].fill(stack(data, "bedrock", 64));
@@ -126,7 +126,7 @@ fn crafting_uses_up_exactly_its_ingredients() {
     full.click(0, 0, 1, &mut Drag::default());
     assert_eq!((full.slots[MAIN].count, full.slots[1].count, full.dropped.len()), (62, 2, 0));
 
-    // Ein Eimer bleibt beim Herstellen eines Kuchens uebrig.
+    // A bucket is left over when crafting a cake.
     let mut table = board(data, &recipes, Kind::Crafting);
     let row = |names: [&str; 3]| names.map(|name| stack(data, name, 1));
     let cake = [row(["milk_bucket"; 3]), row(["sugar", "egg", "sugar"]), row(["wheat"; 3])].concat();
@@ -166,11 +166,11 @@ fn recipes_match_shapes_mirrors_and_tags() {
     };
     assert_eq!(find(&["DDD", " S ", " S "]), "1 diamond_pickaxe");
     assert_eq!(find(&["CC ", "CS ", " S "]), "1 stone_axe");
-    assert_eq!(find(&[" CC", " SC", " S "]), "1 stone_axe", "gespiegelt und versetzt");
-    assert_eq!(find(&["CC ", "C S", "  S"]), "", "Stiele an der falschen Stelle");
-    assert_eq!(find(&["BO", "OB"]), "1 crafting_table", "Bretter verschiedener Baeume");
+    assert_eq!(find(&[" CC", " SC", " S "]), "1 stone_axe", "mirrored and shifted");
+    assert_eq!(find(&["CC ", "C S", "  S"]), "", "Sticks in the wrong place");
+    assert_eq!(find(&["BO", "OB"]), "1 crafting_table", "Planks of different trees");
     assert_eq!(find(&["K ", "S "]), "4 torch");
-    assert_eq!(find(&["Y ", " R"]), "2 orange_dye", "Reihenfolge egal");
+    assert_eq!(find(&["Y ", " R"]), "2 orange_dye", "Order does not matter");
     assert_eq!(find(&["  ", "  "]), "");
 }
 
@@ -190,12 +190,12 @@ fn furnaces_know_times_fuel_and_kinds() {
     let chances = ["oak_sapling", "cactus", "apple", "bread", "cake", "stone"].map(|n| data.item(id(n)).compost);
     assert_eq!(chances, [0.3, 0.5, 0.65, 0.85, 1.0, 0.0]);
 
-    // Ein Stueck Kohle schmilzt ueberall acht Barren, im Schmelzofen in der halben Zeit.
+    // A piece of coal smelts eight ingots everywhere, in the blast furnace in half the time.
     for (kind, seconds) in [(furnace, 80), (blast, 40)] {
         let items = [stack(data, "raw_iron", 10), stack(data, "coal", 1), ItemStack::EMPTY];
         let mut oven = Furnace { items, burn_left: 0, burn_total: 0, progress: 0 };
         let lit = (0..10_000).take_while(|_| burn(data, &recipes, kind, &mut oven)).count();
-        assert_eq!((oven.items[0].count, oven.items[2].count), (2, 8), "Ofenart {kind}");
-        assert!((seconds * 20..seconds * 20 + 3).contains(&lit), "Ofenart {kind}: {lit} Ticks");
+        assert_eq!((oven.items[0].count, oven.items[2].count), (2, 8), "Furnace type {kind}");
+        assert!((seconds * 20..seconds * 20 + 3).contains(&lit), "Furnace type {kind}: {lit} ticks");
     }
 }

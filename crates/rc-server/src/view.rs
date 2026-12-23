@@ -1,4 +1,4 @@
-//! Was ein Spieler von der Welt sieht: Auswahl, Reihenfolge und Dosierung der Chunks.
+//! What a player sees of the world: selection, order and pacing of the chunks.
 
 use rc_world::ChunkPos;
 
@@ -6,37 +6,37 @@ use crate::link::Outbox;
 use crate::packets;
 use crate::world::{Pid, World};
 
-/// Kantenlaenge des Rasters fuer gesendete Chunks, groesser als jeder Sichtbereich.
+/// Edge length of the grid for sent chunks, larger than any view area.
 const GRID: i32 = 71;
-/// So viele der naechsten offenen Chunks werden gleichzeitig vorbereitet.
+/// This many of the nearest pending chunks are prepared at the same time.
 const WINDOW: usize = 48;
 
-/// Gleiche Form wie im Client: ein Quadrat mit abgerundeten Ecken.
+/// Same shape as in the client: a square with rounded corners.
 pub fn within(center: ChunkPos, radius: i32, pos: ChunkPos) -> bool {
     let (dx, dz) = ((pos.x - center.x).abs(), (pos.z - center.z).abs());
     let (x, z) = ((dx - 2).max(0), (dz - 2).max(0));
     x * x + z * z < radius * radius
 }
 
-/// Alle Chunks eines Quadrats mit diesem Radius.
+/// All chunks of a square with this radius.
 pub fn square(center: ChunkPos, radius: i32) -> impl Iterator<Item = ChunkPos> {
     (-radius..=radius).flat_map(move |z| (-radius..=radius).map(move |x| center.offset(x, z)))
 }
 
 pub struct View {
     pub center: ChunkPos,
-    /// 0 = noch keine Sicht
+    /// 0 = no view yet
     pub radius: i32,
-    /// Umkreis, in dem die Welt um diesen Spieler lebt
+    /// Radius within which the world around this player is alive
     pub simulated: i32,
-    /// Umkreis, in dem er andere Entitaeten sieht
+    /// Radius within which they see other entities
     pub watching: i32,
-    /// Offene Chunks, der naechste steht am Ende.
+    /// Pending chunks, the nearest one is at the end.
     queue: Vec<ChunkPos>,
     sent: Vec<u64>,
     quota: f32,
     rate: f32,
-    /// Noch unbestaetigte Stapel und wie viele davon erlaubt sind
+    /// Batches not yet confirmed and how many of them are allowed
     open: i32,
     limit: i32,
 }
@@ -82,7 +82,7 @@ impl View {
         self.queue.len()
     }
 
-    /// Der Client nennt nach jedem Stapel, wie viele Chunks je Tick er verkraftet.
+    /// After every batch the client states how many chunks per tick it can handle.
     pub fn acknowledged(&mut self, rate: f32, max: f32) {
         self.open = (self.open - 1).max(0);
         self.rate = rate.clamp(0.01, max);
@@ -92,7 +92,7 @@ impl View {
         }
     }
 
-    /// Verschiebt den Sichtbereich. `radius` 0 gibt ihn vollstaendig frei.
+    /// Moves the view area. `radius` 0 releases it completely.
     pub fn recenter(
         &mut self,
         pid: Pid,
@@ -112,7 +112,7 @@ impl View {
             }
             out.send(packets::chunk_center(center));
         }
-        // Erst neu belegen, dann freigeben: gemeinsame Chunks bleiben dadurch durchgehend belegt.
+        // Claim the new first, then release: that way shared chunks stay claimed throughout.
         let inside = |c: ChunkPos, r: i32, pos: ChunkPos| r > 0 && within(c, r, pos);
         if radius > 0 {
             for pos in square(center, radius + 1) {
@@ -153,7 +153,7 @@ impl View {
         }
     }
 
-    /// Sendet, was bereitsteht und der Client verkraftet.
+    /// Sends what is ready and what the client can handle.
     pub fn stream(&mut self, pid: Pid, world: &mut World, out: &mut Outbox) {
         if self.queue.is_empty() {
             return;
@@ -164,7 +164,7 @@ impl View {
         let mut kept = Vec::new();
         for _ in 0..WINDOW.max(budget) {
             let Some(pos) = self.queue.pop() else { break };
-            // Auch ueber das Guthaben hinaus anfordern, damit der Nachschub bereitliegt.
+            // Request beyond the allowance too, so that more is ready to follow.
             let ready = world.request(pos);
             let packet = if ready && batch < budget { world.packet(pos) } else { None };
             let Some((bytes, updates)) = packet else {

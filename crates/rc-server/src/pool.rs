@@ -1,4 +1,4 @@
-//! Hintergrundfaeden fuer alles, was den Spieltakt aufhalten wuerde.
+//! Background threads for everything that would hold up the game loop.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -11,11 +11,11 @@ type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone, Copy)]
 pub enum Priority {
-    /// Darauf wartet bereits ein Spieler: Licht und Kodierung.
+    /// A player is already waiting for this: light and encoding.
     High,
-    /// Laden und Erzeugen
+    /// Loading and generating
     Normal,
-    /// Speichern
+    /// Saving
     Low,
 }
 
@@ -41,7 +41,7 @@ impl Pool {
         Ok(Self { queues: Some([high, normal, low]), threads, open })
     }
 
-    /// Platzhalter ohne Faeden, der keine Aufgaben annimmt.
+    /// Placeholder without threads that accepts no jobs.
     pub fn idle() -> Self {
         Self { queues: None, threads: Vec::new(), open: Arc::default() }
     }
@@ -53,7 +53,7 @@ impl Pool {
         }
     }
 
-    /// Wartende und laufende Aufgaben.
+    /// Waiting and running jobs.
     pub fn open(&self) -> usize {
         self.open.load(Ordering::Relaxed)
     }
@@ -62,7 +62,7 @@ impl Pool {
         self.threads.len()
     }
 
-    /// Arbeitet alles Offene ab und beendet die Faeden.
+    /// Finishes everything pending and ends the threads.
     pub fn finish(&mut self) {
         self.queues = None;
         for thread in self.threads.drain(..) {
@@ -83,9 +83,9 @@ fn run(queues: &[Receiver<Job>; 3], open: &AtomicUsize) {
         };
         match job {
             Ok(job) => {
-                // Ein Fehler in einer Aufgabe darf den Faden nicht mitreissen.
+                // An error in a job must not take the thread down with it.
                 if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                    crate::error!("Eine Hintergrundaufgabe ist abgestuerzt");
+                    crate::error!("A background job crashed");
                 }
                 open.fetch_sub(1, Ordering::Relaxed);
             }

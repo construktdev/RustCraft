@@ -1,4 +1,4 @@
-//! Wegfindung am Boden: der guenstigste Weg ueber begehbare Felder.
+//! Pathfinding on the ground: the cheapest path over walkable cells.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -10,27 +10,27 @@ use crate::blocks::{Hazard, Tables};
 use crate::motion::Aabb;
 use crate::world::World;
 
-/// Mehr Felder sieht sich ein Tier fuer einen Weg nicht an.
+/// An animal does not look at more cells than this for a path.
 const MAX_FIELDS: usize = 500;
-/// Aufwand je Feld, waagerecht und schraeg
+/// Cost per cell, straight and diagonal
 const STRAIGHT: u32 = 10;
 const SLANTED: u32 = 14;
 const WATER: u32 = 80;
-/// Hoeher als eine Stufe springt nichts.
+/// Nothing jumps higher than one step.
 const LEAP: f32 = 1.125;
 
 pub struct Walker {
     pub width: f64,
     pub height: f64,
-    /// Wasser ist kein Hindernis.
+    /// Water is no obstacle.
     pub swims: bool,
     pub fireproof: bool,
-    /// So tief springt es hinab.
+    /// It jumps down this far.
     pub drop: i32,
 }
 
 impl World {
-    /// Hoechste feste Stelle in diesem Feld, 0 wenn es frei ist.
+    /// Highest solid point in this cell, 0 if it is free.
     fn top(&self, pos: BlockPos) -> f32 {
         self.data.collision(self.block(pos)).iter().map(|b| b[4]).fold(0.0, f32::max)
     }
@@ -46,13 +46,13 @@ impl World {
         }
     }
 
-    /// Aufwand, in diesem Feld zu stehen, `None` wenn es nicht geht.
+    /// Cost of standing in this cell, `None` if that is impossible.
     fn standing(&self, tables: &Tables, walker: &Walker, pos: BlockPos) -> Option<u32> {
         let below = pos.offset(0, -1, 0);
         let wet = self.data.fluid[usize::from(self.block(pos))] == 1;
         let own = self.top(pos);
         let under = self.top(below);
-        // Zaeune und Mauern ragen ueber ihr Feld hinaus, darauf laeuft niemand.
+        // Fences and walls extend above their cell, nobody walks on them.
         let firm = own > 0.0 && own <= 0.6 || under > 0.6 && under <= 1.0;
         if !(firm || wet) || own > 0.6 || under > 1.0 {
             return None;
@@ -69,7 +69,7 @@ impl World {
         (!self.collides(body)).then_some(if wet && !walker.swims { WATER } else { 0 })
     }
 
-    /// Wohin ein Schritt in diese Spalte fuehrt: gerade, eine Stufe hoch oder hinab.
+    /// Where a step into this column leads: level, one step up or down.
     fn stride(&self, tables: &Tables, walker: &Walker, from: BlockPos, x: i32, z: i32) -> Option<(BlockPos, u32)> {
         let level = BlockPos::new(x, from.y, z);
         if let Some(cost) = self.standing(tables, walker, level) {
@@ -96,7 +96,7 @@ impl World {
         None
     }
 
-    /// Weg von `from` nach `to`. Ist das Ziel nicht zu erreichen, endet er so nah wie moeglich.
+    /// Path from `from` to `to`. If the target cannot be reached, it ends as close as possible.
     pub fn route(&self, tables: &Tables, walker: &Walker, from: BlockPos, to: BlockPos) -> Vec<BlockPos> {
         let guess = |p: BlockPos| {
             let (x, z) = ((p.x - to.x).unsigned_abs(), (p.z - to.z).unsigned_abs());
@@ -153,7 +153,7 @@ impl World {
         path
     }
 
-    /// Standfeld nahe `pos`, von dem ein Weg beginnen kann.
+    /// Standing cell near `pos` from which a path can begin.
     pub fn footing(&self, tables: &Tables, walker: &Walker, pos: BlockPos) -> Option<BlockPos> {
         (0..4)
             .map(|d| pos.offset(0, -d, 0))

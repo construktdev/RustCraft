@@ -1,4 +1,4 @@
-//! Paketrahmen: Laengenpraefix und optionale zlib-Kompression.
+//! Packet framing: length prefix and optional zlib compression.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -8,32 +8,32 @@ use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, 
 
 use crate::buf::{Write, varint_len};
 
-/// Groesster zulaessiger Rahmen auf der Leitung (drei VarInt-Bytes).
+/// Largest permitted frame on the wire (three VarInt bytes).
 pub const MAX_FRAME: usize = (1 << 21) - 1;
-/// Obergrenze fuer entpackte eingehende Pakete. Schuetzt vor zip-Bomben.
+/// Upper limit for decompressed incoming packets. Protects against zip bombs.
 pub const MAX_INBOUND_UNCOMPRESSED: usize = 2 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
     BadLength,
     TooLarge(usize),
-    /// Unterhalb der Schwelle komprimiert oder Groessenangabe passt nicht.
+    /// Compressed below the threshold, or the stated size does not match.
     BadCompression,
 }
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadLength => f.write_str("ungueltige Paketlaenge"),
-            Self::TooLarge(n) => write!(f, "Paket zu gross ({n} Bytes)"),
-            Self::BadCompression => f.write_str("ungueltige Kompression"),
+            Self::BadLength => f.write_str("invalid packet length"),
+            Self::TooLarge(n) => write!(f, "Packet too large ({n} bytes)"),
+            Self::BadCompression => f.write_str("invalid compression"),
         }
     }
 }
 
 impl std::error::Error for FrameError {}
 
-/// Zustand zum Komprimieren, rund 300 KiB gross.
+/// State for compressing, about 300 KiB in size.
 struct Packer {
     level: u32,
     compressor: Compress,
@@ -41,8 +41,8 @@ struct Packer {
 }
 
 thread_local! {
-    // Jedes Paket wird fuer sich komprimiert. Der grosse zlib-Zustand gehoert deshalb
-    // dem Faden und nicht der Verbindung, das spart viel Speicher je Spieler.
+    // Every packet is compressed on its own. The large zlib state therefore belongs to the thread
+    // and not to the connection, which saves a lot of memory per player.
     static PACKER: RefCell<Option<Packer>> = const { RefCell::new(None) };
     static UNPACKER: RefCell<Option<Decompress>> = const { RefCell::new(None) };
 }
@@ -66,7 +66,7 @@ impl Packer {
     }
 }
 
-/// Verpackt Pakete.
+/// Packs packets.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameEncoder {
     threshold: Option<usize>,
@@ -74,7 +74,7 @@ pub struct FrameEncoder {
 }
 
 impl FrameEncoder {
-    /// `threshold`: ab dieser Paketgroesse wird komprimiert, `None` schaltet ab.
+    /// `threshold`: packets are compressed from this size on, `None` turns it off.
     pub fn new(threshold: Option<usize>, level: u32) -> Self {
         Self { threshold, level: level.min(9) }
     }
@@ -87,7 +87,7 @@ impl FrameEncoder {
         self.threshold = threshold;
     }
 
-    /// Haengt `payload` (Paket-ID und Daten) als fertigen Rahmen an `out` an.
+    /// Appends `payload` (packet ID and data) to `out` as a finished frame.
     pub fn encode(&self, payload: &[u8], out: &mut BytesMut) -> Result<(), FrameError> {
         let Some(threshold) = self.threshold else {
             if payload.len() > MAX_FRAME {
@@ -127,7 +127,7 @@ impl FrameEncoder {
     }
 }
 
-/// Entpackt den eingehenden Datenstrom in einzelne Pakete.
+/// Unpacks the incoming data stream into individual packets.
 pub struct FrameDecoder {
     threshold: Option<usize>,
     max_uncompressed: usize,
@@ -142,8 +142,7 @@ impl FrameDecoder {
         self.threshold = threshold;
     }
 
-    /// Schreibt das naechste vollstaendige Paket nach `out`. `Ok(false)` bedeutet,
-    /// dass noch Daten fehlen.
+    /// Writes the next complete packet to `out`. `Ok(false)` means that data is still missing.
     pub fn next(&mut self, input: &mut BytesMut, out: &mut Vec<u8>) -> Result<bool, FrameError> {
         let Some((len, header)) = peek_varint21(input)? else { return Ok(false) };
         if len == 0 {
@@ -187,9 +186,9 @@ impl FrameDecoder {
     }
 }
 
-/// Entpackt genau `size` Bytes, alles andere ist ein Fehler.
+/// Decompresses exactly `size` bytes, anything else is an error.
 fn unpack(unpacker: &mut Decompress, body: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), FrameError> {
-    // Ein Byte Reserve: liefert der Strom mehr als angekuendigt, faellt es auf.
+    // One spare byte: if the stream yields more than announced, it is noticed.
     out.resize(size + 1, 0);
     loop {
         let (read, written) = (unpacker.total_in(), unpacker.total_out());
@@ -211,7 +210,7 @@ fn unpack(unpacker: &mut Decompress, body: &[u8], size: usize, out: &mut Vec<u8>
     Ok(())
 }
 
-/// Rahmenlaenge: hoechstens drei Bytes. Liefert Wert und Anzahl gelesener Bytes.
+/// Frame length: at most three bytes. Returns the value and the number of bytes read.
 fn peek_varint21(buf: &[u8]) -> Result<Option<(usize, usize)>, FrameError> {
     peek(buf, 3)
 }
@@ -244,7 +243,7 @@ mod tests {
         for p in payloads {
             encoder.encode(p, &mut wire).unwrap();
         }
-        // Byteweise anliefern: der Decoder muss mit beliebigen Teilstuecken umgehen.
+        // Deliver byte by byte: the decoder has to cope with arbitrary fragments.
         let mut input = BytesMut::new();
         let mut out = Vec::new();
         let mut got = Vec::new();
@@ -276,7 +275,7 @@ mod tests {
         decoder.set_threshold(Some(64));
         assert_eq!(decoder.next(&mut wire, &mut Vec::new()), Err(FrameError::TooLarge(4 << 20)));
 
-        // Behauptete Groesse kleiner als der wirkliche Inhalt.
+        // Claimed size smaller than the actual content.
         let mut lie = BytesMut::new();
         let mut packed = Vec::new();
         let mut c = Compress::new(Compression::fast(), true);

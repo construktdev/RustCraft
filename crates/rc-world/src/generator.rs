@@ -1,18 +1,18 @@
-//! Weltgenerator von RustCraft.
+//! World generator of RustCraft.
 //!
-//! Die Oberwelt entsteht in [`crate::worldgen`] nach den Vorschriften des Spiels, gleiche
-//! Startwerte ergeben dort gleiche Welten. Flachwelten bestehen nur aus Schichten.
+//! The Overworld is created in [`crate::worldgen`] by the rules of the game, equal seeds result in
+//! equal worlds there. Flat worlds consist only of layers.
 
 use std::sync::Arc;
 
 use rc_data::GameData;
 use rc_protocol::BlockPos;
 
-use crate::chunk::{Chunk, ChunkPos, HEIGHT, MIN_Y, SECTIONS, Section};
+use crate::chunk::{Chunk, ChunkPos, HEIGHT, MIN_Y, Section};
 use crate::palette::{BiomeStorage, VOLUME};
 use crate::worldgen::{Field, Overworld};
 
-/// Oberste Wasserschicht
+/// Topmost water layer
 pub const SEA: i32 = 62;
 
 pub enum Generator {
@@ -21,12 +21,12 @@ pub enum Generator {
 }
 
 impl Generator {
-    pub fn terrain(data: &'static GameData, seed: i64) -> Result<Self, String> {
-        Ok(Self::Terrain(Box::new(Field::new(Overworld::new(data, seed)?))))
+    pub fn terrain(data: &'static GameData, seed: i64, structures: bool) -> Result<Self, String> {
+        Ok(Self::Terrain(Box::new(Field::new(Overworld::new(data, seed, structures)?))))
     }
 
-    /// `layers` von unten nach oben und dahinter auf Wunsch das Biom, etwa
-    /// `bedrock,2*dirt,grass_block;plains`. Leer = Leere.
+    /// `layers` from bottom to top, optionally followed by the biome, such as
+    /// `bedrock,2*dirt,grass_block;plains`. Empty = void.
     pub fn flat(data: &GameData, layers: &str) -> Result<Self, String> {
         let mut parts = layers.split(';').map(str::trim);
         let (layers, biome) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
@@ -34,13 +34,13 @@ impl Generator {
         for part in layers.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let (count, name) = match part.split_once('*') {
                 Some((n, name)) => {
-                    (n.trim().parse().map_err(|_| format!("Schichtdicke in `{part}` ist keine Zahl"))?, name)
+                    (n.trim().parse().map_err(|_| format!("Layer thickness in `{part}` is not a number"))?, name)
                 }
                 None => (1usize, part),
             };
-            let state = data.parse_state(name.trim()).ok_or_else(|| format!("Unbekannter Block `{name}`"))?;
+            let state = data.parse_state(name.trim()).ok_or_else(|| format!("Unknown block `{name}`"))?;
             if states.len() + count > HEIGHT as usize {
-                return Err("Die Schichten sind hoeher als die Welt".into());
+                return Err("The layers are higher than the world".into());
             }
             states.extend(std::iter::repeat_n(state, count));
         }
@@ -50,7 +50,7 @@ impl Generator {
             name => rc_data::short(name),
         };
         let id = data.registry_id("minecraft:worldgen/biome", &format!("minecraft:{biome}"));
-        let biome = id.ok_or_else(|| format!("Unbekanntes Biom `{biome}`"))? as u8;
+        let biome = id.ok_or_else(|| format!("Unknown biome `{biome}`"))? as u8;
         Ok(Self::Flat { layers: states, biome })
     }
 
@@ -72,14 +72,14 @@ impl Generator {
         }
     }
 
-    /// Raeumt auf, wenn laenger kein Chunk gebraucht wurde. Einmal je Sekunde.
+    /// Cleans up when no chunk has been needed for a while. Once per second.
     pub fn rest(&self) {
         if let Self::Terrain(terrain) = self {
             terrain.rest();
         }
     }
 
-    /// Geeigneter Einstiegspunkt nahe dem Ursprung.
+    /// Suitable spawn point near the origin.
     pub fn find_spawn(&self) -> BlockPos {
         match self {
             Self::Terrain(terrain) => terrain.find_spawn(),

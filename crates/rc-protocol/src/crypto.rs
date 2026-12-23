@@ -1,7 +1,7 @@
-//! Verbindungsverschluesselung, Anmeldeschluessel und Signaturen.
+//! Connection encryption, login keys and signatures.
 //!
-//! AES-128-CFB8 fuer den Datenstrom gibt der Client fest vor und ist nicht waehlbar.
-//! Die Groesse des Anmeldeschluessels bestimmt dagegen der Server.
+//! AES-128-CFB8 for the data stream is dictated by the client and cannot be chosen. The size of the
+//! login key, on the other hand, is determined by the server.
 
 use aes::Aes128Enc;
 use aes::cipher::{Block, BlockCipherEncrypt, KeyInit};
@@ -10,11 +10,11 @@ use rsa::pkcs8::EncodePublicKey;
 use rsa::{Pkcs1v15Encrypt, PrivateKey};
 use sha1::Digest;
 
-/// Bloecke, die beim Entschluesseln gleichzeitig durch die AES-Einheit laufen.
+/// Blocks that pass through the AES unit simultaneously when decrypting.
 const LANES: usize = 16;
 
-/// Verschluesselt den ausgehenden Datenstrom. CFB8 haengt jedes Byte vom vorigen
-/// Chiffrat ab und laesst sich daher in dieser Richtung nicht parallelisieren.
+/// Encrypts the outgoing data stream. CFB8 makes every byte depend on the previous ciphertext and
+/// therefore cannot be parallelized in this direction.
 pub struct Encryptor {
     cipher: Aes128Enc,
     iv: [u8; 16],
@@ -27,7 +27,7 @@ impl Encryptor {
 
     pub fn apply(&mut self, data: &mut [u8]) {
         const STEP: usize = 128;
-        // Gleitendes Fenster statt 16-Byte-Verschiebung pro Datenbyte.
+        // Sliding window instead of a 16-byte shift per data byte.
         let mut window = [0u8; 16 + STEP];
         for chunk in data.chunks_mut(STEP) {
             window[..16].copy_from_slice(&self.iv);
@@ -43,8 +43,8 @@ impl Encryptor {
     }
 }
 
-/// Entschluesselt den eingehenden Datenstrom. Hier sind alle Eingabebloecke vorab
-/// bekannt, deshalb werden mehrere gleichzeitig berechnet.
+/// Decrypts the incoming data stream. Here all input blocks are known in advance, so several are
+/// computed at once.
 pub struct Decryptor {
     cipher: Aes128Enc,
     iv: [u8; 16],
@@ -74,19 +74,19 @@ impl Decryptor {
     }
 }
 
-/// Schluesselpaar des Servers. Wird bei jedem Start neu erzeugt und dient nur dem
-/// Austausch des Sitzungsschluessels.
+/// Key pair of the server. It is regenerated at every start and only serves to exchange the session
+/// key.
 pub struct ServerKey {
     private: PrivateKey,
     pub public_der: Vec<u8>,
 }
 
 impl ServerKey {
-    /// Schluessellaenge in Bit. Der Client uebernimmt den mitgesendeten Schluessel in
-    /// jeder Groesse, daher wird nicht die traditionelle Laenge von 1024 Bit benutzt.
+    /// Key length in bits. The client accepts the key sent along in any size, so the traditional
+    /// length of 1024 bits is not used.
     pub const BITS: usize = 3072;
 
-    /// Dauert je nach Rechner bis zu einigen Sekunden, gehoert also in einen eigenen Thread.
+    /// Takes up to a few seconds depending on the machine, so it belongs in a thread of its own.
     pub fn generate() -> Result<Self, String> {
         Self::generate_with(Self::BITS)
     }
@@ -102,7 +102,7 @@ impl ServerKey {
     }
 }
 
-/// Server-Hash fuer die Sitzungspruefung: SHA-1 als vorzeichenbehaftete Hexzahl.
+/// Server hash for the session check: SHA-1 as a signed hexadecimal number.
 pub fn session_hash(secret: &[u8], public_der: &[u8]) -> String {
     let mut sha = sha1::Sha1::new();
     sha.update(secret);
@@ -125,14 +125,14 @@ fn signed_hex(mut digest: [u8; 20]) -> String {
     format!("{}{}", if negative { "-" } else { "" }, if trimmed.is_empty() { "0" } else { trimmed })
 }
 
-/// Signiert eine Proxy-Weiterleitung, wie es Velocity tut.
+/// Signs a proxy forwarding the way Velocity does.
 pub fn sign_forwarding(secret: &[u8], data: &[u8]) -> Option<[u8; 32]> {
     let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret).ok()?;
     mac.update(data);
     Some(mac.finalize().into_bytes().into())
 }
 
-/// Prueft die HMAC-SHA256-Signatur einer Proxy-Weiterleitung in konstanter Zeit.
+/// Checks the HMAC-SHA256 signature of a proxy forwarding in constant time.
 pub fn verify_forwarding(secret: &[u8], signature: &[u8], data: &[u8]) -> bool {
     let Ok(mut mac) = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret) else {
         return false;
@@ -141,7 +141,7 @@ pub fn verify_forwarding(secret: &[u8], signature: &[u8], data: &[u8]) -> bool {
     mac.verify_slice(signature).is_ok()
 }
 
-/// Erste acht Bytes des SHA-256 ueber dem Seed, wie sie der Client erwartet.
+/// First eight bytes of the SHA-256 of the seed, as the client expects them.
 pub fn hashed_seed(seed: i64) -> i64 {
     let digest: [u8; 32] = sha2::Sha256::digest(seed.to_le_bytes()).into();
     i64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn session_hash_matches_documented_examples() {
-        // Oeffentlich dokumentierte Pruefwerte des Anmeldeverfahrens.
+        // Publicly documented test values of the login procedure.
         assert_eq!(session_hash(b"Notch", b""), "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48");
         assert_eq!(session_hash(b"jeb_", b""), "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1");
         assert_eq!(session_hash(b"simon", b""), "88e16a1019277b15d58faf0541e11910eb756f6");
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn cfb8_matches_nist_vector() {
-        // NIST SP 800-38A, F.3.7 (CFB8-AES128). Schluessel und IV sind dort verschieden.
+        // NIST SP 800-38A, F.3.7 (CFB8-AES128). Key and IV differ there.
         let key: [u8; 16] = 0x2b7e1516_28aed2a6_abf71588_09cf4f3cu128.to_be_bytes();
         let iv: [u8; 16] = 0x00010203_04050607_08090a0b_0c0d0e0fu128.to_be_bytes();
         let plain = [
@@ -208,9 +208,9 @@ mod tests {
         assert_eq!(key.decrypt(&sealed).as_deref(), Some(&secret[..]));
         assert_eq!(key.decrypt(&[0; 5]), None);
 
-        let signature = sign_forwarding(b"geheim", b"daten").unwrap();
-        assert!(verify_forwarding(b"geheim", &signature, b"daten"));
-        assert!(!verify_forwarding(b"falsch", &signature, b"daten"));
-        assert!(!verify_forwarding(b"geheim", &signature, b"Daten"));
+        let signature = sign_forwarding(b"secret", b"data").unwrap();
+        assert!(verify_forwarding(b"secret", &signature, b"data"));
+        assert!(!verify_forwarding(b"wrong", &signature, b"data"));
+        assert!(!verify_forwarding(b"secret", &signature, b"Data"));
     }
 }

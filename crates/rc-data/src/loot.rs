@@ -1,19 +1,19 @@
-//! Auswertung der Beutetabellen fuer Bloecke, Wesen und Truhen.
+//! Evaluation of the loot tables for blocks, creatures and chests.
 
 use crate::raw::{Amount, Condition, Entry, LootTable, Modifier};
 use crate::{GameData, Rng};
 
-/// Verweise zwischen Tabellen enden spaetestens in dieser Tiefe.
+/// References between tables end at this depth at the latest.
 const MAX_DEPTH: u32 = 8;
 
-/// Umstaende, von denen die Beute abhaengt.
+/// Circumstances the loot depends on.
 #[derive(Clone, Copy, Default)]
 pub struct LootContext<'a> {
     pub state: u16,
     pub tool: i32,
-    /// Verzauberungen des Werkzeugs als Name und Stufe
+    /// Enchantments of the tool as name and level
     pub enchantments: &'a [(&'a str, i32)],
-    /// Ein Spieler war beteiligt.
+    /// A player was involved.
     pub by_player: bool,
     pub burning: bool,
     pub size: i32,
@@ -21,12 +21,12 @@ pub struct LootContext<'a> {
     pub biome: &'a str,
 }
 
-/// Ein ausgewuerfelter Stapel samt Besonderheiten
+/// A rolled stack including its special features
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Drop {
     pub item: i32,
     pub count: i32,
-    /// Verbleibende Haltbarkeit als Anteil
+    /// Remaining durability as a fraction
     pub wear: Option<f32>,
     pub potion: Option<i32>,
     pub enchantments: Vec<(i32, i32)>,
@@ -38,12 +38,12 @@ impl LootContext<'_> {
     }
 }
 
-/// Wuerfelt die Beute aus. Ergebnis sind Item-IDs mit Anzahl.
+/// Rolls the loot. The result is item IDs with counts.
 pub fn roll(data: &GameData, table: &LootTable, context: &LootContext<'_>, rng: &mut Rng) -> Vec<(i32, i32)> {
     draw(data, table, context, rng).into_iter().map(|drop| (drop.item, drop.count)).collect()
 }
 
-/// Wuerfelt die Beute mit allen Besonderheiten aus.
+/// Rolls the loot with all special features.
 pub fn draw(data: &GameData, table: &LootTable, context: &LootContext<'_>, rng: &mut Rng) -> Vec<Drop> {
     let mut out = Vec::new();
     fill(data, table, context, rng, &mut out, 0);
@@ -70,7 +70,7 @@ fn fill(data: &GameData, table: &LootTable, context: &LootContext<'_>, rng: &mut
     }
 }
 
-/// Gewichtete Auswahl eines Eintrags unter den zutreffenden.
+/// Weighted choice of one entry among those that apply.
 fn pick(data: &GameData, entries: &[Entry], context: &LootContext<'_>, rng: &mut Rng, out: &mut Vec<Drop>, depth: u32) {
     let mut candidates: Vec<(&Entry, i32)> = Vec::new();
     for entry in entries {
@@ -107,7 +107,7 @@ fn pick(data: &GameData, entries: &[Entry], context: &LootContext<'_>, rng: &mut
     }
 }
 
-/// Loest Alternativen und Gruppen in einfache Eintraege auf.
+/// Resolves alternatives and groups into simple entries.
 fn expand<'a>(
     data: &GameData,
     entry: &'a Entry,
@@ -253,14 +253,14 @@ fn binomial(n: i32, p: f32, rng: &mut Rng) -> i32 {
     (0..n).filter(|_| rng.f32() < p).count() as i32
 }
 
-/// Ein verzaubertes Buch ist ein anderer Gegenstand als ein leeres.
+/// An enchanted book is a different item from an empty one.
 fn bind(data: &GameData, drop: &mut Drop) {
     if data.item(drop.item).short_name() == "book" && !drop.enchantments.is_empty() {
         drop.item = data.item_id("enchanted_book").unwrap_or(drop.item);
     }
 }
 
-/// Verzauberungen wie am Tisch: hohe Kosten bringen hohe Stufen und oefter mehrere.
+/// Enchantments as at the table: high costs bring high levels and more often several.
 fn choose_enchantments(data: &GameData, item: i32, choices: &[i32], levels: i32, rng: &mut Rng) -> Vec<(i32, i32)> {
     let ability = data.item(item).enchantable;
     let mut out: Vec<(i32, i32)> = Vec::new();

@@ -1,8 +1,8 @@
 /target
-# Aus der eigenen Spielinstallation abgeleitet, nicht weitergeben
+# Derived from your own game installation, do not redistribute
 /data
-# Rechnerspezifische Toolchain-Einstellungen
+# Machine-specific toolchain settings
 /.cargo
-# Laufzeitdaten des Servers
+# Runtime data of the server
 /run
 /.idea

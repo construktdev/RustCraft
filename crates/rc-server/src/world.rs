@@ -1,9 +1,9 @@
-//! Die laufende Welt: welche Chunks geladen sind, was sich aendert und was davon auf
-//! Datentraeger und Leitungen gehoert.
+//! The running world: which chunks are loaded, what changes and what of it belongs on the disk and
+//! the wire.
 //!
-//! Weg eines Chunks: laden oder erzeugen, beleuchten (braucht die 3x3-Nachbarschaft),
-//! kodieren. Alles davon laeuft auf Hintergrundfaeden mit unveraenderlichen
-//! Schnappschuessen, der Spieltakt verteilt nur Auftraege und setzt Ergebnisse ein.
+//! Path of a chunk: load or generate, light (needs the 3x3 neighborhood), encode. All of this runs
+//! on background threads with immutable snapshots, the game loop only hands out jobs and inserts
+//! results.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -15,7 +15,7 @@ use rc_data::{GameData, state_flags};
 use rc_protocol::frame::FrameEncoder;
 use rc_protocol::{BlockPos, Compound, Nbt, Write};
 use rc_world::ItemStack;
-use rc_world::chunk::{self, AntiXray, BlockEntity, Chunk, ChunkPos, HEIGHT, Light, MIN_Y};
+use rc_world::chunk::{self, AntiXray, BlockEntity, Chunk, ChunkPos, HEIGHT, LOOSE, Light, MIN_Y};
 use rc_world::generator::Generator;
 use rc_world::light::{self, Region};
 use rc_world::storage::{Loaded, Storage};
@@ -24,10 +24,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::Event;
 use crate::pool::{Pool, Priority};
 
-/// Kennung eines Spielers im laufenden Betrieb.
+/// ID of a player while the server is running.
 pub type Pid = usize;
 
-/// Ab so vielen Aenderungen lohnt eine frische Kodierung.
+/// From this many changes on, a fresh encoding is worthwhile.
 const MAX_STALE: usize = 256;
 
 pub enum Done {
@@ -41,7 +41,7 @@ pub enum Done {
 enum Stage {
     Absent,
     Loading,
-    /// Bloecke vorhanden, Licht fehlt noch
+    /// Blocks present, light still missing
     Raw(Arc<Chunk>),
     Lighting(Arc<Chunk>),
     Full(Box<Live>),
@@ -49,12 +49,12 @@ enum Stage {
 
 struct Slot {
     stage: Stage,
-    /// Anzahl der Sichtbereiche, in denen der Chunk liegt
+    /// Number of view areas the chunk lies in
     refs: u32,
-    /// Anzahl der Spieler, die nah genug sind, damit hier etwas geschieht
+    /// Number of players close enough for something to happen here
     active: i32,
     wanted: bool,
-    /// Die ganze Nachbarschaft ist geladen oder in Arbeit.
+    /// The whole neighborhood is loaded or in progress.
     started: bool,
     idle_since: u64,
 }
@@ -67,41 +67,41 @@ impl Slot {
 
 struct Encoded {
     bytes: Bytes,
-    /// Seit der Kodierung geaenderte Felder
+    /// Cells changed since the encoding
     stale: Vec<u32>,
     used: u64,
 }
 
 pub struct Live {
     pub chunk: Arc<Chunk>,
-    /// Steigt mit jeder Aenderung.
+    /// Increases with every change.
     version: u64,
     saved: u64,
     saving: bool,
     last_save: u64,
-    /// Der letzte Speicherstand enthielt anstehende Ticks.
+    /// The last saved state contained pending ticks.
     saved_ticks: bool,
     encoding: Option<Vec<u32>>,
     encoded: Option<Encoded>,
-    /// Spieler, die diesen Chunk erhalten haben
+    /// Players who have received this chunk
     pub viewers: Vec<Pid>,
-    /// In diesem Tick geaenderte Felder
+    /// Cells changed in this tick
     changes: Vec<u32>,
-    /// Geaenderte Zusatzdaten, die Clients sehen (Schilder)
+    /// Changed block entities that clients see (signs)
     entity_changes: Vec<u32>,
 }
 
-/// Folgen von Blockaenderungen, um die sich der Spieltakt kuemmert.
+/// Consequences of block changes that the game loop takes care of.
 #[derive(Debug)]
 pub enum Effect {
     Drop(BlockPos, ItemStack),
-    /// Abbaueffekt: Partikel und Klang des Blocks
+    /// Mining effect: particles and sound of the block
     Broken(BlockPos, u16),
     Fall(BlockPos, u16),
     Sound(BlockPos, &'static str, f32, f32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TickKind {
     Fluid,
     Block,
@@ -115,11 +115,11 @@ pub struct WorldStats {
     pub cached: usize,
 }
 
-/// Faelligkeit, laufende Nummer, Art und Ort
+/// Due time, sequence number, kind and position
 type Scheduled = (u64, u64, TickKind, [i32; 3]);
 type Waiting = FxHashMap<ChunkPos, Vec<Scheduled>>;
 
-/// So heissen anstehende Ticks in gespeicherten Chunks.
+/// The name of pending ticks in saved chunks.
 const TICKS: [(&str, TickKind); 2] = [("fluid_ticks", TickKind::Fluid), ("block_ticks", TickKind::Block)];
 
 fn by_chunk(scheduled: &BinaryHeap<Reverse<Scheduled>>) -> Waiting {
@@ -147,21 +147,20 @@ pub struct World {
     changed: Vec<ChunkPos>,
     relight: FxHashMap<ChunkPos, Vec<BlockPos>>,
     scheduled: BinaryHeap<Reverse<Scheduled>>,
+    /// Cells for which a tick is already pending
+    pending: FxHashSet<(TickKind, [i32; 3])>,
     sequence: u64,
     pub neighbors: VecDeque<BlockPos>,
     pub effects: Vec<Effect>,
     pub generated: u64,
-    /// Seit dem letzten Abholen vollstaendig gewordene und entladene Chunks
+    /// Chunks that became complete or were unloaded since the last retrieval
     pub arrived: Vec<ChunkPos>,
-    /// Frisch erzeugte Chunks, denen noch ihre ersten Tiere fehlen
+    /// Freshly generated chunks still lacking their first animals
     pub newborn: FxHashSet<ChunkPos>,
     pub gone: Vec<ChunkPos>,
 }
 
-/// Schluessel, unter dem lose Gegenstaende eines Chunks gespeichert werden.
-pub const LOOSE: &str = "rustcraft_entities";
-
-/// Liefert die zu speichernden Entitaeten eines Chunks.
+/// Returns the entities of a chunk that are to be saved.
 pub type Loose<'a> = &'a dyn Fn(ChunkPos) -> Vec<Nbt>;
 
 pub struct Setup {
@@ -192,6 +191,7 @@ impl World {
             changed: Vec::new(),
             relight: FxHashMap::default(),
             scheduled: BinaryHeap::new(),
+            pending: FxHashSet::default(),
             sequence: 0,
             neighbors: VecDeque::new(),
             effects: Vec::new(),
@@ -202,7 +202,7 @@ impl World {
         }
     }
 
-    /// Leere Welt als Platzhalter, solange die echte anderswo gebraucht wird.
+    /// Empty world as a placeholder while the real one is needed elsewhere.
     pub fn detached(&self) -> Self {
         let setup = Setup {
             storage: self.storage.clone(),
@@ -216,7 +216,7 @@ impl World {
         Self { tick: self.tick, ..Self::new(self.data, setup) }
     }
 
-    // ---- Zugriff ----------------------------------------------------------------
+    // ---- Access -----------------------------------------------------------------
 
     pub fn live(&self, pos: ChunkPos) -> Option<&Live> {
         match &self.slots.get(&pos)?.stage {
@@ -236,13 +236,13 @@ impl World {
         self.live(pos).is_some()
     }
 
-    /// Blockzustand, `None` in nicht geladenen Chunks.
+    /// Block state, `None` in chunks that are not loaded.
     #[inline]
     pub fn get(&self, pos: BlockPos) -> Option<u16> {
         self.live(ChunkPos::of(pos)).map(|live| live.chunk.get(pos.x, pos.y, pos.z))
     }
 
-    /// Wie [`Self::get`], nicht Geladenes gilt als Luft.
+    /// Like [`Self::get`], anything not loaded counts as air.
     #[inline]
     pub fn block(&self, pos: BlockPos) -> u16 {
         self.get(pos).unwrap_or(0)
@@ -252,7 +252,7 @@ impl World {
         self.live(ChunkPos::of(pos))?.chunk.block_entities.get(&Chunk::entity_key(pos))
     }
 
-    /// Veraenderlicher Zugriff auf Zusatzdaten. Markiert den Chunk als geaendert.
+    /// Mutable access to block entities. Marks the chunk as changed.
     pub fn entity_mut(&mut self, pos: BlockPos) -> Option<&mut BlockEntity> {
         let live = self.live_mut(ChunkPos::of(pos))?;
         let key = Chunk::entity_key(pos);
@@ -272,7 +272,7 @@ impl World {
         self.touch_entity(pos);
     }
 
-    /// Laesst Clients die sichtbaren Zusatzdaten eines Blocks neu laden.
+    /// Makes clients reload the visible block entity of a block.
     pub fn touch_entity(&mut self, pos: BlockPos) {
         let chunk = ChunkPos::of(pos);
         if let Some(live) = self.live_mut(chunk) {
@@ -283,14 +283,14 @@ impl World {
         }
     }
 
-    /// Merkt vor, dass sich in diesem Chunk etwas zu Speicherndes getan hat.
+    /// Notes that something worth saving has happened in this chunk.
     pub fn touch(&mut self, pos: ChunkPos) {
         if let Some(live) = self.live_mut(pos) {
             live.version += 1;
         }
     }
 
-    /// Setzt einen Block ohne Nachbarfolgen. Liefert den vorherigen Zustand.
+    /// Sets a block without neighbor updates. Returns the previous state.
     pub fn set(&mut self, pos: BlockPos, state: u16) -> Option<u16> {
         if !(MIN_Y..MIN_Y + HEIGHT).contains(&pos.y) {
             return None;
@@ -310,7 +310,7 @@ impl World {
         if before.block_entity != after.block_entity || before.name != after.name && after.block_entity >= 0 {
             let old = chunk.block_entities.remove(&key);
             if after.block_entity >= 0 {
-                // Gealterte Kupfertruhen und aehnliche Wechsel behalten ihren Inhalt.
+                // Aged copper chests and similar changes keep their content.
                 let same_kind = before.block_entity == after.block_entity;
                 let entity = old.filter(|_| same_kind).unwrap_or_else(|| BlockEntity::fresh(after.short_name()));
                 chunk.block_entities.insert(key, entity);
@@ -328,7 +328,7 @@ impl World {
         Some(old)
     }
 
-    /// Nennt den Clients die wahren Bloecke rund um ein freigelegtes Feld.
+    /// Tells clients the true blocks around an exposed cell.
     fn reveal(&mut self, pos: BlockPos) {
         let Some(xray) = self.xray.clone() else { return };
         for side in around(pos) {
@@ -342,7 +342,7 @@ impl World {
         }
     }
 
-    /// Setzt einen Block und meldet das ihm selbst und seinen Nachbarn.
+    /// Sets a block and reports it to the block itself and its neighbors.
     pub fn place(&mut self, pos: BlockPos, state: u16) -> Option<u16> {
         let old = self.set(pos, state)?;
         if old != state {
@@ -352,17 +352,22 @@ impl World {
         Some(old)
     }
 
+    /// Schedules a block tick. If one is already pending for this cell, that one stays.
     pub fn schedule(&mut self, pos: BlockPos, delay: u64, kind: TickKind) {
+        if !self.pending.insert((kind, [pos.x, pos.y, pos.z])) {
+            return;
+        }
         self.sequence += 1;
         self.scheduled.push(Reverse((self.tick + delay, self.sequence, kind, [pos.x, pos.y, pos.z])));
     }
 
-    /// Naechster faelliger Blocktick.
+    /// Next due block tick.
     pub fn next_due(&mut self) -> Option<(BlockPos, TickKind)> {
         if self.scheduled.peek()?.0.0 > self.tick {
             return None;
         }
         let Reverse((_, _, kind, [x, y, z])) = self.scheduled.pop()?;
+        self.pending.remove(&(kind, [x, y, z]));
         Some((BlockPos::new(x, y, z), kind))
     }
 
@@ -370,7 +375,7 @@ impl World {
         self.scheduled.len()
     }
 
-    /// Nimmt die mit einem Chunk gespeicherten Ticks wieder auf.
+    /// Resumes the ticks saved with a chunk.
     pub fn resume_ticks(&mut self, pos: ChunkPos) {
         let Some(extra) = self.live(pos).and_then(|live| live.chunk.extra.clone()) else { return };
         for (key, kind) in TICKS {
@@ -384,7 +389,7 @@ impl World {
         }
     }
 
-    /// Anstehende Ticks eines Chunks im Format des Spiels.
+    /// Pending ticks of a chunk in the game's format.
     fn ticks_to_nbt(&self, chunk: &Chunk, wanted: TickKind, waiting: &Waiting) -> Vec<Nbt> {
         let mut ticks: Vec<_> = waiting.get(&chunk.pos).into_iter().flatten().filter(|t| t.2 == wanted).collect();
         ticks.sort_unstable();
@@ -405,14 +410,14 @@ impl World {
         ticks.into_iter().map(|tick| entry(tick).into()).collect()
     }
 
-    // ---- Laden und Entladen -------------------------------------------------------
+    // ---- Loading and unloading ----------------------------------------------------
 
     pub fn retain(&mut self, pos: ChunkPos) {
         let tick = self.tick;
         self.slots.entry(pos).or_insert_with(|| Slot::new(tick)).refs += 1;
     }
 
-    /// Meldet einen Spieler nahe diesem Chunk an (`1`) oder ab (`-1`).
+    /// Registers a player near this chunk (`1`) or unregisters them (`-1`).
     pub fn simulate(&mut self, pos: ChunkPos, change: i32) {
         let tick = self.tick;
         self.slots.entry(pos).or_insert_with(|| Slot::new(tick)).active += change;
@@ -432,7 +437,7 @@ impl World {
         self.pool.threads() * 12
     }
 
-    /// Fordert einen vollstaendigen Chunk an. `true`, sobald er bereitsteht.
+    /// Requests a complete chunk. `true` as soon as it is ready.
     pub fn request(&mut self, pos: ChunkPos) -> bool {
         let tick = self.tick;
         let slot = self.slots.entry(pos).or_insert_with(|| Slot::new(tick));
@@ -443,7 +448,7 @@ impl World {
             return false;
         }
         slot.wanted = true;
-        // Alle neun anstossen, auch wenn einer noch warten muss.
+        // Trigger all nine, even if one still has to wait.
         let mut started = true;
         for i in 0..9 {
             started &= self.start_loading(pos.offset(i % 3 - 1, i / 3 - 1));
@@ -455,7 +460,7 @@ impl World {
         false
     }
 
-    /// `true`, wenn der Chunk geladen ist oder gerade geladen wird.
+    /// `true` if the chunk is loaded or is currently being loaded.
     fn start_loading(&mut self, pos: ChunkPos) -> bool {
         let tick = self.tick;
         let free = self.in_flight < self.max_in_flight();
@@ -472,13 +477,13 @@ impl World {
         let (data, storage, generator, events) =
             (self.data, self.storage.clone(), self.generator.clone(), self.events.clone());
         self.pool.spawn(Priority::Normal, move || {
-            // Meldet auch dann ein Ergebnis, wenn die Erzeugung abstuerzt.
+            // Reports a result even if the generation crashes.
             let mut guard = Report { pos, events: Some(events) };
             let (chunk, stored) = match storage.load_chunk(data, pos) {
                 Loaded::Chunk(chunk) => (chunk, true),
                 Loaded::Missing => (Box::new(generator.generate(data, pos)), false),
                 Loaded::Damaged(message) => {
-                    error!("{message}. Der Chunk wird neu erzeugt.");
+                    error!("{message}. The chunk will be regenerated.");
                     (Box::new(generator.generate(data, pos)), false)
                 }
             };
@@ -487,7 +492,7 @@ impl World {
         true
     }
 
-    /// Nachbarn dieses Chunks muessen ihre Umgebung erneut pruefen.
+    /// Neighbors of this chunk have to check their surroundings again.
     fn unsettle(&mut self, pos: ChunkPos) {
         for i in 0..9 {
             if let Some(slot) = self.slots.get_mut(&pos.offset(i % 3 - 1, i / 3 - 1)) {
@@ -504,8 +509,8 @@ impl World {
         }
     }
 
-    /// Summe der Aenderungszaehler rund um einen Chunk. Aendert sie sich waehrend der
-    /// Lichtberechnung, war deren Schnappschuss veraltet.
+    /// Sum of the change counters around a chunk. If it changes during the light calculation, its
+    /// snapshot was outdated.
     fn stamp(&self, pos: ChunkPos) -> u64 {
         (0..9).filter_map(|i| self.live(pos.offset(i % 3 - 1, i / 3 - 1))).map(|live| live.version).sum()
     }
@@ -549,7 +554,7 @@ impl World {
             let mut out = bytes::BytesMut::with_capacity(16 * 1024);
             match FrameEncoder::new(threshold, level).encode(&payload, &mut out) {
                 Ok(()) => guard.send(Done::Encoded { pos, bytes: Bytes::copy_from_slice(&out) }),
-                Err(e) => error!("Chunk {},{} nicht kodierbar: {e:?}", pos.x, pos.z),
+                Err(e) => error!("Chunk {},{} cannot be encoded: {e:?}", pos.x, pos.z),
             }
         });
     }
@@ -563,7 +568,7 @@ impl World {
         live.last_save = tick;
         live.saved_ticks = waiting.contains_key(&pos);
         let (mut chunk, version) = (live.chunk.clone(), live.version);
-        // Was gerade in Bewegung ist, kommt frisch hinzu und ersetzt den Stand beim Laden.
+        // What is currently moving is added fresh and replaces the state from loading.
         let [fluids, blocks] = TICKS.map(|(key, kind)| (key, self.ticks_to_nbt(&chunk, kind, waiting)));
         let fresh = [(LOOSE, loose(pos)), fluids, blocks];
         let known = |key: &str| chunk.extra.as_ref().is_some_and(|extra| extra.get(key).is_some());
@@ -585,7 +590,7 @@ impl World {
         });
     }
 
-    /// Setzt das Ergebnis einer Hintergrundaufgabe ein.
+    /// Inserts the result of a background job.
     pub fn finish(&mut self, done: Done) {
         match done {
             Done::Loaded { pos, chunk, stored } => {
@@ -645,12 +650,12 @@ impl World {
                     live.saving = false;
                     match result {
                         Ok(()) => live.saved = version,
-                        Err(e) => error!("Chunk {},{} nicht gespeichert: {e}", pos.x, pos.z),
+                        Err(e) => error!("Chunk {},{} not saved: {e}", pos.x, pos.z),
                     }
                 }
             }
             Done::Failed { pos } => {
-                // Der Chunk wird beim naechsten Bedarf erneut angefordert.
+                // The chunk is requested again when it is next needed.
                 self.unsettle(pos);
                 if let Some(slot) = self.slots.get_mut(&pos) {
                     match &mut slot.stage {
@@ -667,7 +672,7 @@ impl World {
         }
     }
 
-    /// Fertiges Chunk-Paket samt Nachtraegen, oder `None`, solange daran gearbeitet wird.
+    /// Finished chunk packet including additions, or `None` while it is being worked on.
     pub fn packet(&mut self, pos: ChunkPos) -> Option<(Bytes, Vec<Vec<u8>>)> {
         let tick = self.tick;
         let live = self.live_mut(pos)?;
@@ -692,7 +697,7 @@ impl World {
         Some((bytes, updates))
     }
 
-    /// Zieht das Licht nach und liefert die Aenderungspakete dieses Ticks je Chunk.
+    /// Updates the light and returns the change packets of this tick per chunk.
     pub fn collect_changes(&mut self) -> Vec<(ChunkPos, Vec<Vec<u8>>)> {
         self.update_light();
         let mut changed = std::mem::take(&mut self.changed);
@@ -743,13 +748,13 @@ impl World {
         }
     }
 
-    /// Speichert faellige Chunks und entlaedt unbenutzte. Einmal je Sekunde.
+    /// Saves due chunks and unloads unused ones. Once per second.
     pub fn maintain(&mut self, autosave: u64, unload_after: u64, loose: Loose<'_>) {
         self.generator.rest();
         let tick = self.tick;
         let mut save = Vec::new();
         let mut remove = Vec::new();
-        // Nur geordnet, wenn es etwas zu speichern oder zu entladen gibt.
+        // Only sorted if there is something to save or unload.
         let mut waiting: Option<Waiting> = None;
         for (pos, slot) in &mut self.slots {
             let idle = slot.refs == 0 && slot.active <= 0 && tick.saturating_sub(slot.idle_since) >= unload_after;
@@ -760,7 +765,7 @@ impl World {
                     }
                     if idle && live.version == live.saved && !live.saved_ticks {
                         let waiting = waiting.get_or_insert_with(|| by_chunk(&self.scheduled));
-                        // Fliesst oder faellt hier noch etwas, soll es spaeter weitergehen.
+                        // If something is still flowing or falling here, it should continue later.
                         live.version += u64::from(waiting.contains_key(pos));
                     }
                     let clean = live.version == live.saved;
@@ -784,14 +789,14 @@ impl World {
             return;
         }
         let waiting = waiting.unwrap_or_else(|| by_chunk(&self.scheduled));
-        // Aelteste zuerst und nur so viel, dass die Worker frei fuer Spieler bleiben.
+        // Oldest first and only as much as leaves the workers free for players.
         save.sort_unstable_by_key(|(last, pos)| (*last, *pos));
         for (_, pos) in save.into_iter().take(self.pool.threads() * 40) {
             self.start_save(pos, loose, &waiting);
         }
     }
 
-    /// Beauftragt das Speichern aller geaenderten Chunks und nennt deren Anzahl.
+    /// Queues the saving of all changed chunks and states their number.
     pub fn save_all(&mut self, loose: Loose<'_>) -> usize {
         let open: Vec<ChunkPos> = self
             .slots
@@ -821,12 +826,12 @@ impl World {
         stats
     }
 
-    /// Alle vollstaendigen Chunks in der Naehe von Spielern.
+    /// All complete chunks near players.
     pub fn simulated(&self, out: &mut Vec<ChunkPos>) {
         out.clear();
         let live = |slot: &Slot| slot.active > 0 && matches!(slot.stage, Stage::Full(_));
         out.extend(self.slots.iter().filter(|(_, slot)| live(slot)).map(|(pos, _)| *pos));
-        // Feste Reihenfolge, damit sich die Arbeit gleichmaessig auf die Ticks verteilt.
+        // Fixed order, so that the work is spread evenly over the ticks.
         out.sort_unstable();
     }
 
@@ -838,19 +843,19 @@ impl World {
         self.generator.find_spawn()
     }
 
-    /// Standflaeche an dieser Stelle: der Platz ueber dem obersten festen Block.
+    /// Standing surface at this place: the space above the topmost solid block.
     pub fn surface(&self, x: i32, z: i32) -> Option<i32> {
         self.live(ChunkPos::new(x >> 4, z >> 4)).map(|live| live.chunk.top_y(x, z))
     }
 
     pub fn sync(&self) {
         if let Err(e) = self.storage.sync() {
-            warning!("Weltdateien nicht vollstaendig geschrieben: {e}");
+            warning!("World files not written completely: {e}");
         }
     }
 }
 
-/// Schickt beim Verwerfen ohne Ergebnis eine Fehlermeldung.
+/// Sends an error message when dropped without a result.
 struct Report {
     pos: ChunkPos,
     events: Option<Sender<Event>>,
@@ -876,7 +881,7 @@ impl Live {
         Self {
             chunk,
             version: 1,
-            // Frisch Erzeugtes gilt als ungespeichert.
+            // Anything freshly generated counts as unsaved.
             saved: u64::from(stored),
             saving: false,
             last_save: tick,
@@ -911,7 +916,7 @@ pub fn around(pos: BlockPos) -> [BlockPos; 6] {
     ]
 }
 
-/// Pakete fuer geaenderte Felder: einzeln oder je Sektion gebuendelt. `keys` sortiert.
+/// Packets for changed cells: individually or bundled per section. Sorts `keys`.
 fn block_updates(data: &GameData, chunk: &Chunk, keys: &[u32], out: &mut Vec<Vec<u8>>) {
     let ids = &data.packets.play_out;
     for group in keys.chunk_by(|a, b| a >> 12 == b >> 12) {

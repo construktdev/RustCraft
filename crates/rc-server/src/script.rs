@@ -1,8 +1,8 @@
-//! Erweiterungen als Rhai-Skripte.
+//! Extensions as Rhai scripts.
 //!
-//! Waehrend eines Aufrufs leiht sich das Skript Welt und Spieler vollstaendig aus. Es
-//! liest dadurch ohne Kopien, und alles, wofuer der ganze Server noetig ist, wird
-//! gesammelt und unmittelbar danach ausgefuehrt.
+//! During a call the script borrows the world and players completely. It therefore reads without
+//! copies, and everything that needs the whole server is collected and executed immediately
+//! afterwards.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -23,7 +23,7 @@ use crate::world::{Pid, World};
 
 type Action = Box<dyn FnOnce(&mut Server)>;
 
-/// Was ein laufendes Skript anfassen darf.
+/// What a running script may touch.
 struct Bridge {
     world: World,
     players: Players,
@@ -38,7 +38,7 @@ pub struct Script {
     name: String,
     engine: Engine,
     ast: AST,
-    /// Bleibt zwischen Aufrufen erhalten, im Skript als `this` erreichbar.
+    /// Is kept between calls, available as `this` in the script.
     state: Dynamic,
     functions: HashSet<String>,
     bridge: Shared<Option<Bridge>>,
@@ -46,7 +46,7 @@ pub struct Script {
     store: Shared<Store>,
 }
 
-/// Dauerhafte Werte eines Skripts in `plugins/<name>.json`.
+/// Persistent values of a script in `plugins/<name>.json`.
 struct Store {
     path: PathBuf,
     values: serde_json::Map<String, serde_json::Value>,
@@ -111,7 +111,7 @@ fn point(x: f64, y: f64, z: f64) -> Map {
     [("x", x), ("y", y), ("z", z)].into_iter().map(|(k, v)| (k.into(), v.into())).collect()
 }
 
-/// Ganze und gebrochene Zahlen gleichermassen.
+/// Integers and fractional numbers alike.
 fn float(value: &Dynamic) -> f64 {
     value.as_float().or_else(|_| value.as_int().map(|v| v as f64)).unwrap_or(0.0)
 }
@@ -128,7 +128,7 @@ impl Script {
         let commands: Shared<Vec<PluginCommand>> = Rc::default();
         let store = Rc::new(RefCell::new(Store::open(path.with_extension("json"))?));
         let mut engine = Engine::new();
-        // Ein fehlerhaftes Skript darf den Spieltakt weder anhalten noch den Speicher fuellen.
+        // A faulty script may neither stop the game loop nor fill the memory.
         engine
             .set_max_operations(3_000_000)
             .set_max_call_levels(48)
@@ -146,7 +146,7 @@ impl Script {
         Ok(Self { name, engine, ast, state: Map::new().into(), functions, bridge, commands, store })
     }
 
-    /// Leiht dem Skript Welt und Spieler und fuehrt danach seine Wuensche aus.
+    /// Lends the world and players to the script and then carries out its requests.
     fn lend<R>(&mut self, server: &mut Server, run: impl FnOnce(&mut Self) -> R) -> R {
         let empty = server.world.detached();
         let bridge = Bridge {
@@ -166,7 +166,7 @@ impl Script {
         result
     }
 
-    /// Ruft eine Funktion auf, falls das Skript sie hat.
+    /// Calls a function if the script has it.
     fn call(&mut self, server: &mut Server, function: &str, args: impl FuncArgs) -> Option<Dynamic> {
         if !self.functions.contains(function) {
             return None;
@@ -175,10 +175,10 @@ impl Script {
             let options = CallFnOptions::new().eval_ast(false).bind_this_ptr(&mut me.state);
             me.engine.call_fn_with_options::<Dynamic>(options, &mut Scope::new(), &me.ast, function, args)
         });
-        result.map_err(|e| error!("Skript {}, {function}: {e}", self.name)).ok()
+        result.map_err(|e| error!("Script {}, {function}: {e}", self.name)).ok()
     }
 
-    /// Wie [`Self::call`], nur ein ausdrueckliches `false` verbietet etwas.
+    /// Like [`Self::call`], only an explicit `false` forbids something.
     fn allows(&mut self, server: &mut Server, function: &str, args: impl FuncArgs) -> bool {
         self.call(server, function, args).is_none_or(|v| v.as_bool().unwrap_or(true))
     }
@@ -198,13 +198,13 @@ impl Plugin for Script {
     }
 
     fn on_enable(&mut self, server: &mut Server) {
-        // Anweisungen ausserhalb von Funktionen laufen einmal beim Einschalten.
+        // Statements outside of functions run once on enabling.
         let mut scope = Scope::new();
         let result = self.lend(server, |me| me.engine.run_ast_with_scope(&mut scope, &me.ast));
         if let Err(e) = result {
-            error!("Skript {}: {e}", self.name);
+            error!("Script {}: {e}", self.name);
         }
-        // Funktionen erreichen die Konstanten des Skripts danach weiter unter `global::NAME`.
+        // Afterwards functions can still reach the constants of the script under `global::NAME`.
         let mut constants = Module::new();
         for (name, _, value) in scope.iter().filter(|(_, constant, _)| *constant) {
             constants.set_var(name, value);
@@ -294,14 +294,14 @@ impl Plugin for Script {
     }
 }
 
-/// Macht dem Skript den Server zugaenglich.
+/// Makes the server accessible to the script.
 fn register(
     engine: &mut Engine,
     bridge: &Shared<Option<Bridge>>,
     commands: &Shared<Vec<PluginCommand>>,
     store: &Shared<Store>,
 ) {
-    /// Funktion mit Zugriff auf Welt und Spieler
+    /// Function with access to the world and players
     macro_rules! direct {
         ($name:literal, |$b:ident $(, $arg:ident: $ty:ty)*| -> $out:ty $body:block) => {
             let handle = bridge.clone();
@@ -313,7 +313,7 @@ fn register(
             });
         };
     }
-    /// Wunsch, der nach dem Aufruf mit dem ganzen Server ausgefuehrt wird
+    /// Request that is carried out with the whole server after the call
     macro_rules! later {
         ($name:literal, |$s:ident $(, $arg:ident: $ty:ty)*| $body:block) => {
             let handle = bridge.clone();
@@ -382,7 +382,7 @@ fn register(
     });
 
     later!("broadcast", |server, message: ImmutableString| {
-        // Nachrichten an alle stehen auch im Protokoll.
+        // Messages to everyone are also in the log.
         server.announce(&Text::legacy(&message));
     });
     later!("give", |server, player: ImmutableString, item: ImmutableString, count: INT| {

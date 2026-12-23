@@ -1,4 +1,4 @@
-//! Baumkronen.
+//! Tree crowns.
 
 use rc_protocol::BlockPos;
 use serde_json::Value;
@@ -26,13 +26,13 @@ enum Shape {
     DarkOak,
     MegaPine(Ints),
     Pine(Ints),
-    /// Hoehe des blanken Stamms
+    /// Height of the bare trunk
     Spruce(Ints),
-    /// Hoehe und Zahl der Versuche
+    /// Height and number of attempts
     Scattered(Ints, i32),
-    /// Hoehe, Luecken am unteren Rand und an den Ecken, haengende Blaetter und ihre Verlaengerung
+    /// Height, gaps at the lower edge and at the corners, hanging leaves and their extension
     Cherry(Ints, [f32; 4]),
-    /// Hoehe und Luecken an den Seiten
+    /// Height and gaps at the sides
     Poplar(Ints, f32),
 }
 
@@ -62,7 +62,7 @@ impl Crown {
                 Shape::Cherry(ints("height")?, chances)
             }
             "poplar_foliage_placer" => Shape::Poplar(ints("height")?, float(json, "side_hole_chance")?),
-            other => return Err(format!("Unbekannte Krone {other}")),
+            other => return Err(format!("Unknown foliage {other}")),
         };
         Ok(Self { radius: ints("radius")?, offset: ints("offset")?, shape })
     }
@@ -187,18 +187,18 @@ fn cornerless(r: i32) -> impl Fn(&mut Random, [i32; 2]) -> bool {
     move |_, [dx, dz]| dx == r && dz == r && r > 0
 }
 
-/// Alle Felder einer Schicht. Dicke Staemme verbreitern sie nach Osten und Sueden um eins.
+/// All cells of a layer. Thick trunks widen them by one to the east and south.
 fn layer(r: i32, double: bool) -> impl Iterator<Item = (i32, i32)> {
     let end = r + i32::from(double);
     (-r..=end).flat_map(move |dx| (-r..=end).map(move |dz| (dx, dz)))
 }
 
-/// Abstand vom Stamm, bei dicken Staemmen von der naeheren Haelfte.
+/// Distance from the trunk, for thick trunks from the nearer half.
 fn from_trunk(d: i32, double: bool) -> i32 {
     if double { d.abs().min((d - 1).abs()) } else { d.abs() }
 }
 
-/// Setzt eine Schicht Blaetter und laesst aus, was `skips` verlangt.
+/// Places a layer of leaves and leaves out what `skips` demands.
 fn row(
     site: &mut Site<'_, '_>,
     p: BlockPos,
@@ -237,7 +237,7 @@ fn dark_oak(site: &mut Site<'_, '_>, p: BlockPos, radius: i32, double: bool) {
 
 fn cherry(site: &mut Site<'_, '_>, p: BlockPos, r: i32, height: i32, double: bool, chances: [f32; 4]) {
     let [edge_holes, corner_holes, hanging, extension] = chances;
-    let mut cover = |site: &mut Site<'_, '_>, r: i32, y: i32| {
+    let cover = |site: &mut Site<'_, '_>, r: i32, y: i32| {
         row(site, p, r, y, double, |random, [dx, dz]| {
             if y == -1 && (dx == r || dz == r) && random.f32() < edge_holes {
                 return true;
@@ -256,7 +256,7 @@ fn cherry(site: &mut Site<'_, '_>, p: BlockPos, r: i32, height: i32, double: boo
         cover(site, r, y);
     }
     let trunk = p.offset(0, -1, 0);
-    let mut hang = |site: &mut Site<'_, '_>, at: BlockPos, chance: f32| {
+    let hang = |site: &mut Site<'_, '_>, at: BlockPos, chance: f32| {
         let distance = (at.x - trunk.x).abs() + (at.y - trunk.y).abs() + (at.z - trunk.z).abs();
         distance < 7 && site.random.f32() <= chance && site.leaf(at)
     };
@@ -277,11 +277,11 @@ fn cherry(site: &mut Site<'_, '_>, p: BlockPos, r: i32, height: i32, double: boo
     }
 }
 
-/// Schmale Krone mit rautenfoermigem Querschnitt.
+/// Narrow crown with a diamond-shaped cross-section.
 fn poplar(site: &mut Site<'_, '_>, p: BlockPos, r: i32, height: i32, holes: f32) {
     let flipped = site.random.coin();
     let tapers = |y: i32| y == height - 1 || y == height - 2;
-    // So viele Bloecke fehlen an der Ecke, in der ein Feld liegt.
+    // This many blocks are missing at the corner a cell lies in.
     let cut = |r: i32, y: i32, dx: i32, dz: i32| {
         if dx * dz != 0 && (dx.signum() == dz.signum()) == flipped { r - 1 } else { r + i32::from(tapers(y)) }
     };

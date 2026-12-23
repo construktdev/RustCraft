@@ -1,4 +1,4 @@
-//! Bewuchs ohne Baeume: einzelne Pflanzen, Saeulen, Moosflaechen, Wurzeln, Pilze und Korallen.
+//! Vegetation without trees: single plants, columns, moss patches, roots, mushrooms and corals.
 
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ const fn yes_no(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
-/// Ein Block, zweiteilige Pflanzen und Moosteppiche eingeschlossen.
+/// One block, including two-part plants and moss carpets.
 pub struct Single {
     states: Provider,
     wakes: bool,
@@ -73,7 +73,7 @@ impl Feature for Single {
 }
 
 impl Region<'_> {
-    /// Legt einen Moosteppich aus, der an den Waenden ringsum hochklettert.
+    /// Lays out a moss carpet that climbs up the walls around it.
     fn drape(&mut self, p: BlockPos) {
         let data = self.tables.data;
         let carpet = self.tables.blocks.pale_moss_carpet;
@@ -100,7 +100,7 @@ impl Region<'_> {
     }
 }
 
-/// Uebereinander gestapelte Bloecke wie Kakteen, Zuckerrohr und Seetang.
+/// Blocks stacked on top of each other such as cacti, sugar cane and kelp.
 pub struct Column {
     layers: Vec<(Ints, Provider)>,
     face: usize,
@@ -115,7 +115,7 @@ impl Column {
             .map(|layer| Ok((Ints::parse(field(layer, "height")?)?, library.provider(layer, "provider")?)));
         Ok(Self {
             layers: layers.collect::<Result<_>>()?,
-            face: face_of(text(json, "direction")?).ok_or("Unbekannte Richtung")?,
+            face: face_of(text(json, "direction")?).ok_or("Unknown direction")?,
             allowed: Test::parse(library.data, field(json, "allowed_placement")?)?,
             keep_tip: flag(json, "prioritize_tip"),
         })
@@ -153,7 +153,7 @@ impl Feature for Column {
     }
 }
 
-/// Haufen aus Heu, Eis oder Kuerbissen in Doerfern.
+/// Piles of hay, ice or pumpkins in villages.
 pub struct Pile {
     states: Provider,
 }
@@ -189,12 +189,12 @@ impl Feature for Pile {
     }
 }
 
-/// Moos- und Lehmflaechen in Hoehlen, mit Pflanzen darauf.
+/// Moss and clay patches in caves, with plants on them.
 pub struct Patch {
     replaceable: BlockSet,
     ground: Provider,
     plants: Arc<Placed>,
-    /// Richtung ins Gestein
+    /// Direction into the rock
     inwards: usize,
     depth: Ints,
     extra_depth: f32,
@@ -202,7 +202,7 @@ pub struct Patch {
     chance: f32,
     radius: Ints,
     edge: f32,
-    /// Fuellt die Flaeche mit Wasser.
+    /// Fills the patch with water.
     wet: bool,
 }
 
@@ -223,7 +223,7 @@ impl Patch {
         })
     }
 
-    /// Ersetzt den Boden und liefert die Orte seiner Oberflaeche.
+    /// Replaces the ground and returns the positions of its surface.
     fn cover(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos, [xr, zr]: [i32; 2]) -> Cells {
         let outwards = opposite(self.inwards);
         let mut cells = Cells::default();
@@ -308,7 +308,7 @@ impl Feature for Patch {
     }
 }
 
-/// Ein Baum an der Oberflaeche, dessen Wurzeln bis in die Hoehle darunter reichen.
+/// A tree on the surface whose roots reach down into the cave below.
 pub struct Roots {
     tree: Arc<Placed>,
     allowed: Test,
@@ -361,7 +361,7 @@ impl Roots {
         (1..=self.space).all(free) && (self.level_distance <= 0 || [SOUTH, WEST, NORTH, EAST].into_iter().all(even))
     }
 
-    /// Setzt den Baum und die Erdsaeule darunter.
+    /// Places the tree and the column of dirt below it.
     fn grow(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos) -> bool {
         for y in 0..self.height {
             let at = p.offset(0, y + 1, 0);
@@ -483,13 +483,13 @@ impl Feature for Bamboo {
     }
 }
 
-/// Riesenpilze.
+/// Huge mushrooms.
 pub struct Mushroom {
     cap: Provider,
     stem: Provider,
     radius: i32,
     ground: Test,
-    /// Flacher brauner statt gewoelbter roter Hut
+    /// Flat brown cap instead of a domed red one
     flat: bool,
     replaceable: BlockSet,
     leaves: BlockSet,
@@ -525,7 +525,7 @@ impl Mushroom {
         }
     }
 
-    /// Hutteil mit den Seiten, die nach aussen zeigen.
+    /// Cap piece with the sides that face outwards.
     fn cap(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos, by: [i32; 3], sides: &[(usize, bool)]) {
         let data = region.tables.data;
         let state = self.cap.state(region, random, p);

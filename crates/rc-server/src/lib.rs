@@ -1,7 +1,7 @@
-//! RustCraft: ein eigenstaendiger, Minecraft-kompatibler Server.
+//! RustCraft: an independent, Minecraft-compatible server.
 //!
-//! Als Programm startet er ueber `main.rs`. Wer eigene Erweiterungen in Rust schreibt,
-//! bindet diese Bibliothek ein und uebergibt sie an [`launch`].
+//! As a program it starts through `main.rs`. Anyone writing their own extensions in Rust uses this
+//! library and passes them to [`launch`].
 
 #[macro_use]
 pub mod log;
@@ -46,18 +46,18 @@ pub use start::launch;
 
 type Task = Box<dyn FnOnce(&mut Server) + Send>;
 
-/// Alles, was den Spieltakt von aussen erreicht.
+/// Everything that reaches the game loop from outside.
 pub enum Event {
     Join(Box<net::Join>),
     World(world::Done),
-    /// Eingabe an der Konsole
+    /// Input at the console
     Console(String),
-    /// Befehl ueber RCON. Der Kanal schliesst sich nach der letzten Antwortzeile.
+    /// Command over RCON. The channel closes after the last line of the answer.
     Remote {
         command: String,
         reply: tokio::sync::mpsc::UnboundedSender<String>,
     },
-    /// Im Hintergrund Vorbereitetes, das im Spieltakt abgeschlossen wird
+    /// Something prepared in the background that is completed in the game loop
     Task(Task),
     Stop,
 }

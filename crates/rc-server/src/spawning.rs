@@ -1,9 +1,9 @@
-//! Wo Tiere und Monster von selbst erscheinen.
+//! Where animals and monsters appear on their own.
 
 use rc_data::{GameData, state_flags};
-use rc_protocol::BlockPos;
+use rc_protocol::{BlockPos, Nbt};
 use rc_world::ChunkPos;
-use rc_world::chunk::{MAX_Y, MIN_Y};
+use rc_world::chunk::{Chunk, MAX_Y, MIN_Y, ZONES};
 use rc_world::worldgen::{Random, SEA_LEVEL, is_slime_chunk, population_seed};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -16,11 +16,11 @@ use crate::server::Server;
 use crate::species::{self, CREATURE, GROUPS, Gait, MONSTER, Species};
 use crate::world::Pid;
 
-/// Fuer so viele Chunks gelten die Obergrenzen, das Umfeld eines Spielers.
+/// The caps apply to this many chunks, the surroundings of one player.
 const AREA: usize = 289;
-/// Naeher erscheint nichts, weder an Spielern noch am Einstiegspunkt.
+/// Nothing appears closer than this, neither to players nor to the spawn point.
 const CLEAR: f64 = 24.0;
-/// Groesste Zahl gemeinsam erscheinender Wesen
+/// Largest number of creatures appearing together
 const CLUSTER: usize = 4;
 const MONSTER_LIGHT: u32 = 8;
 
@@ -30,23 +30,30 @@ struct Entry {
     weight: i32,
 }
 
-/// Was in einem Biom lebt.
+/// What lives in a biome.
 #[derive(Default)]
 pub struct Habitat {
     groups: [Vec<Entry>; GROUPS.len()],
-    /// Wie oft ein neuer Chunk schon Tiere mitbringt
+    /// How often a new chunk already comes with animals
     herds: f32,
 }
+
+/// What appears in the areas of a structure. Without an entry the biome applies.
+type Dwellers = [Option<Vec<Entry>>; GROUPS.len()];
+
+/// Structures with residents of their own
+#[derive(Default)]
+pub struct Lairs(FxHashMap<&'static str, Dwellers>);
 
 #[derive(Default)]
 pub struct Census {
     total: [usize; GROUPS.len()],
-    /// Wesen in der Umgebung einzelner Spieler
+    /// Creatures in the surroundings of individual players
     local: FxHashMap<Pid, [usize; GROUPS.len()]>,
 }
 
 impl Habitat {
-    /// Die Bewohner aller Biome, geordnet nach deren Kennung.
+    /// The residents of all biomes, ordered by their ID.
     pub fn load(data: &'static GameData) -> Vec<Self> {
         let known = data.worldgen.entries.get("biome");
         let load = |name: &String| {
@@ -62,24 +69,58 @@ impl Habitat {
             if value["argument"].is_null() { value } else { &value["argument"] }
         };
         let spawns = &value("natural_mob_spawns")["spawns_by_category"];
-        let entry = |entry: &Value| {
-            let count = &entry["count"];
-            let bound = |key: &str| count.as_i64().or(count[key].as_i64()).unwrap_or(1) as i32;
-            Some(Entry {
-                species: species::by_name(entry["type"].as_str()?)?,
-                count: (bound("min_inclusive"), bound("max_inclusive")),
-                weight: entry["weight"].as_i64()? as i32,
-            })
-        };
-        let group = |name: &str| spawns[name].as_array().into_iter().flatten().filter_map(entry).collect();
         Self {
-            groups: std::array::from_fn(|i| group(GROUPS[i].0)),
+            groups: std::array::from_fn(|i| entries(&spawns[GROUPS[i].0])),
             herds: value("creature_world_gen_spawn_probability").as_f64().unwrap_or(0.1) as f32,
         }
     }
 }
 
-/// Waehlt nach Gewicht. `dice` liegt zwischen 0 und der Summe aller Gewichte.
+fn entries(list: &Value) -> Vec<Entry> {
+    let entry = |entry: &Value| {
+        let count = &entry["count"];
+        let bound = |key: &str| count.as_i64().or(count[key].as_i64()).unwrap_or(1) as i32;
+        Some(Entry {
+            species: species::by_name(entry["type"].as_str()?)?,
+            count: (bound("min_inclusive"), bound("max_inclusive")),
+            weight: entry["weight"].as_i64()? as i32,
+        })
+    };
+    list.as_array().into_iter().flatten().filter_map(entry).collect()
+}
+
+impl Lairs {
+    pub fn load(data: &'static GameData) -> Self {
+        let mut lairs = FxHashMap::default();
+        for (name, json) in data.worldgen.entries.get("structure").into_iter().flatten() {
+            let rules = &json["spawn_overrides"];
+            let group = |i: usize| rules.get(GROUPS[i].0).map(|rule| entries(&rule["spawns"]));
+            if rules.as_object().is_some_and(|rules| !rules.is_empty()) {
+                lairs.insert(&**name, std::array::from_fn(group));
+            }
+        }
+        Self(lairs)
+    }
+
+    /// Special residents at this place, if a structure determines them there.
+    fn at(&self, chunk: &Chunk, p: BlockPos, group: usize) -> Option<&[Entry]> {
+        let zones = chunk.extra.as_ref()?.list(ZONES)?;
+        zones.iter().filter_map(Nbt::as_compound).find_map(|zone| {
+            let Some(Nbt::IntArray(corners)) = zone.get("box") else { return None };
+            let [x0, y0, z0, x1, y1, z1] = corners[..] else { return None };
+            let inside = (x0..=x1).contains(&p.x) && (y0..=y1).contains(&p.y) && (z0..=z1).contains(&p.z);
+            self.0.get(zone.string("id").filter(|_| inside)?)?[group].as_deref()
+        })
+    }
+}
+
+/// Who can appear at this place.
+fn dwellers<'a>(habitats: &'a [Habitat], lairs: &'a Lairs, chunk: &Chunk, p: BlockPos, group: usize) -> &'a [Entry] {
+    let biome = || habitats.get(usize::from(chunk.biome(p.x, p.y, p.z)));
+    lairs.at(chunk, p, group).or_else(|| Some(&*biome()?.groups[group])).unwrap_or_default()
+}
+
+/// Chooses by weight. `dice` lies between 0 and the sum of all weights.
 fn choose(entries: &[Entry], mut dice: i32) -> Option<&Entry> {
     entries.iter().find(|entry| {
         dice -= entry.weight;
@@ -92,7 +133,7 @@ fn total(entries: &[Entry]) -> i32 {
 }
 
 impl Server {
-    /// Laesst je Tick an zufaelligen Stellen Wesen erscheinen, solange Platz ist.
+    /// Lets creatures appear at random places every tick as long as there is room.
     pub fn populate(&mut self) {
         if !self.level.rules.spawn_mobs || self.players.is_empty() || self.simulated().is_empty() {
             return;
@@ -106,7 +147,7 @@ impl Server {
             if group == MONSTER && (self.level.difficulty == 0 || !self.level.rules.spawn_monsters) {
                 continue;
             }
-            // Bleibende Tiere kommen nur selten hinzu.
+            // Permanent animals are only added rarely.
             if *lasting && !tick.is_multiple_of(400) {
                 continue;
             }
@@ -142,7 +183,7 @@ impl Server {
         }
     }
 
-    /// Ein Versuch in einer Saeule dieses Chunks.
+    /// One attempt in a column of this chunk.
     fn try_spawning(&mut self, cell: ChunkPos, group: usize) {
         let Some(live) = self.world.live(cell) else { return };
         let (x, z) = (self.rng.below(16) as i32, self.rng.below(16) as i32);
@@ -151,11 +192,10 @@ impl Server {
         if y > MAX_Y || self.data.is_full_cube(live.chunk.get(x, y, z)) {
             return;
         }
-        let biome = usize::from(live.chunk.biome(x, y, z));
-        if self.habitats.get(biome).is_none_or(|h| h.groups[group].is_empty()) {
+        let start = BlockPos::new(cell.x * 16 + x, y, cell.z * 16 + z);
+        if dwellers(&self.habitats, &self.lairs, &live.chunk, start, group).is_empty() {
             return;
         }
-        let start = BlockPos::new(cell.x * 16 + x, y, cell.z * 16 + z);
         let mut born = 0;
         for _ in 0..3 {
             let mut at = start;
@@ -180,8 +220,8 @@ impl Server {
                 let species = match kind {
                     Some(species) => species,
                     None => {
-                        let biome = self.world.live(ChunkPos::of(at)).map_or(0, |l| l.chunk.biome(at.x, at.y, at.z));
-                        let entries = &self.habitats[usize::from(biome)].groups[group];
+                        let Some(live) = self.world.live(ChunkPos::of(at)) else { break };
+                        let entries = dwellers(&self.habitats, &self.lairs, &live.chunk, at, group);
                         let sum = total(entries);
                         if sum == 0 {
                             break;
@@ -232,7 +272,7 @@ impl Server {
         !self.world.collides(Aabb::standing(pos, species.width, species.height))
     }
 
-    /// Passt der Untergrund: fester Boden oder Wasser?
+    /// Is the ground suitable: solid ground or water?
     fn fits_place(&self, species: &Species, pos: BlockPos) -> bool {
         let data = self.data;
         let here = self.world.block(pos);
@@ -262,7 +302,7 @@ impl Server {
         self.data.tag("minecraft:block", &format!("minecraft:{tag}")).contains(&block)
     }
 
-    /// Eigene Ansprueche der Art an Licht, Hoehe und Boden. `fresh` gilt fuer neue Chunks.
+    /// The species' own demands on light, height and ground. `fresh` applies to new chunks.
     fn suits(&mut self, species: &Species, pos: BlockPos, fresh: bool) -> bool {
         let below = self.world.block(pos.offset(0, -1, 0));
         let above = self.world.block(pos.offset(0, 1, 0));
@@ -300,6 +340,14 @@ impl Server {
             "tropical_fish" if self.biome_tagged(pos, "allows_tropical_fish_spawns_at_any_height") => {
                 water(below) && water(above)
             }
+            // Always under a roof, only rarely in the open sea
+            "guardian" => {
+                let roofed = (pos.y..SEA_LEVEL).any(|y| {
+                    let state = self.world.block(BlockPos::new(pos.x, y, pos.z));
+                    !water(state) && !self.data.has(state, state_flags::AIR)
+                });
+                water(self.world.block(pos)) && water(below) && (roofed || self.rng.below(20) == 0)
+            }
             _ if species.gait == Gait::Swim => {
                 (SEA_LEVEL - 13..=SEA_LEVEL).contains(&pos.y) && water(below) && water(above)
             }
@@ -316,6 +364,7 @@ impl Server {
                 bright && on(&format!("{}s_spawnable_on", if species.name == "fox" { "foxe" } else { species.name }))
             }
             "wolf" => bright && on("wolves_spawnable_on"),
+            "pillager" => block <= 8,
             _ if species.group == MONSTER => {
                 let open = !matches!(species.name, "husk" | "stray" | "parched" | "camel_husk") || sky == 15;
                 open && self.dark(sky, block)
@@ -324,7 +373,7 @@ impl Server {
         }
     }
 
-    /// Dunkel genug fuer Monster?
+    /// Dark enough for monsters?
     fn dark(&mut self, sky: i32, block: i32) -> bool {
         if sky > self.rng.below(32) as i32 || block > 0 {
             return false;
@@ -333,13 +382,13 @@ impl Server {
         (sky - shade).max(block) <= self.rng.below(MONSTER_LIGHT) as i32
     }
 
-    /// Helligkeit des Mondes, 1 bei Vollmond und 0 bei Neumond
+    /// Brightness of the moon, 1 at full moon and 0 at new moon
     fn moonlight(&self) -> f32 {
         let phase = self.level.clock.div_euclid(crate::level::DAY).rem_euclid(8);
         [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75][phase as usize]
     }
 
-    /// Herden, die ein neuer Chunk von Anfang an mitbringt. Haengt nur vom Seed ab.
+    /// Herds a new chunk comes with from the start. Depends only on the seed.
     pub fn first_herds(&mut self, cell: ChunkPos) {
         if !self.level.rules.spawn_mobs {
             return;
@@ -362,7 +411,7 @@ impl Server {
             let (mut x, mut z) = start;
             for _ in 0..count {
                 for _ in 0..4 {
-                    // Steht etwas im Weg, bleibt der naechste Versuch an derselben Stelle.
+                    // If something is in the way, the next attempt stays at the same place.
                     let Some(placed) = self.place_herd(species, cell, x, z, &mut random) else { continue };
                     x += random.below(5) - random.below(5);
                     z += random.below(5) - random.below(5);
@@ -378,7 +427,7 @@ impl Server {
         }
     }
 
-    /// `None`, wenn dort zwar Boden ist, das Tier aber nicht hinpasst.
+    /// `None` if there is ground there but the animal does not fit.
     fn place_herd(
         &mut self,
         species: &'static Species,
@@ -403,7 +452,7 @@ impl Server {
         Some(self.settle(species, pos, Some(yaw)).is_some())
     }
 
-    /// Hoehe ueber dem Boden oder Wasser, Laub zaehlt nicht.
+    /// Height above the ground or water, leaves do not count.
     fn surface(&self, x: i32, z: i32) -> i32 {
         let Some(live) = self.world.live(ChunkPos::of(BlockPos::new(x, 0, z))) else { return MIN_Y };
         let mut y = live.chunk.top_y(x, z);

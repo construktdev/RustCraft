@@ -1,16 +1,17 @@
-//! Gelaende: wiederholbar, an Chunkgrenzen nahtlos, brauchbarer Einstiegspunkt.
+//! Terrain: repeatable, seamless at chunk borders, usable spawn point.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rc_data::{GameData, state_flags};
-use rc_world::chunk::{Chunk, ChunkPos, MAX_Y, MIN_Y};
+use rc_protocol::Nbt;
+use rc_world::chunk::{Chunk, ChunkPos, LOOSE, MAX_Y, MIN_Y, ZONES};
 use rc_world::generator::{Generator, SEA};
 
 fn game() -> Option<&'static GameData> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
     if !path.exists() {
-        eprintln!("uebersprungen: {} fehlt", path.display());
+        eprintln!("skipped: {} is missing", path.display());
         return None;
     }
     Some(rc_data::init(&path).unwrap())
@@ -19,8 +20,8 @@ fn game() -> Option<&'static GameData> {
 #[test]
 fn same_seed_gives_same_world() {
     let Some(data) = game() else { return };
-    let (a, b) = (Generator::terrain(data, 42).unwrap(), Generator::terrain(data, 42).unwrap());
-    let other = Generator::terrain(data, 43).unwrap();
+    let (a, b) = (Generator::terrain(data, 42, true).unwrap(), Generator::terrain(data, 42, true).unwrap());
+    let other = Generator::terrain(data, 43, true).unwrap();
     let mut differs = false;
     for i in 0..12 {
         let pos = ChunkPos::new(i * 37 - 200, i * -53);
@@ -35,15 +36,15 @@ fn same_seed_gives_same_world() {
     assert!(differs);
 }
 
-/// Fast jedes Laub muss ueber hoechstens sechs Schritte durch Laub einen Stamm erreichen,
-/// auch wenn der Stamm im Nachbarchunk steht. Sonst waeren Baeume an Grenzen zerschnitten.
-/// Einzelne Blaetter ohne Halt gibt es auch im Original, sie verwelken dann.
+/// Almost every leaf must reach a trunk through at most six steps of leaves, even if the trunk is
+/// in the neighboring chunk. Otherwise trees would be cut off at borders. Single leaves without
+/// support also exist in the original, they decay then.
 #[test]
 fn trees_are_whole_across_chunk_borders() {
     let Some(data) = game() else { return };
     let (mut leaves, mut crossing, mut lost) = (0, 0, 0);
     for seed in [1, 7, 99] {
-        let generator = Generator::terrain(data, seed).unwrap();
+        let generator = Generator::terrain(data, seed, true).unwrap();
         let spawn = ChunkPos::of(generator.find_spawn());
         let chunks: HashMap<ChunkPos, Chunk> = (-6..=6)
             .flat_map(|x| (-6..=6).map(move |z| spawn.offset(x, z)))
@@ -95,20 +96,20 @@ fn trees_are_whole_across_chunk_borders() {
             }
         }
     }
-    assert!(lost * 50 < leaves, "{lost} von {leaves} Laub ohne Stamm");
-    assert!(leaves > 500 && crossing > 20, "zu wenig geprueft: {leaves} Laub, {crossing} ueber Grenzen");
+    assert!(lost * 50 < leaves, "{lost} of {leaves} leaves without a trunk");
+    assert!(leaves > 500 && crossing > 20, "too little checked: {leaves} leaves, {crossing} across borders");
 }
 
 #[test]
 fn spawn_is_dry_and_free() {
     let Some(data) = game() else { return };
     for seed in 0..25 {
-        let generator = Generator::terrain(data, seed * 7919).unwrap();
+        let generator = Generator::terrain(data, seed * 7919, true).unwrap();
         let spawn = generator.find_spawn();
         let chunk = generator.generate(data, ChunkPos::of(spawn));
         let (x, z) = (spawn.x & 15, spawn.z & 15);
         let ground = chunk.get(x, spawn.y - 1, z);
-        assert!(data.has(ground, state_flags::MOTION_BLOCKING), "Startwert {seed}: Boden {}", data.block(ground).name);
+        assert!(data.has(ground, state_flags::MOTION_BLOCKING), "Seed {seed}: ground {}", data.block(ground).name);
         assert!(data.fluid[usize::from(ground)] == 0);
         assert!(spawn.y > SEA && spawn.y < 200);
     }
@@ -117,7 +118,7 @@ fn spawn_is_dry_and_free() {
 #[test]
 fn world_has_bedrock_floor_and_open_sky() {
     let Some(data) = game() else { return };
-    let generator = Generator::terrain(data, 5).unwrap();
+    let generator = Generator::terrain(data, 5, true).unwrap();
     for i in 0..40 {
         let chunk = generator.generate(data, ChunkPos::new(i * 61, i * -29));
         for j in 0..256 {
@@ -136,6 +137,34 @@ fn flat_layers_are_parsed() {
     let k = &data.known;
     assert_eq!(column, [k.bedrock, k.dirt, k.dirt, k.grass_block, 0]);
     assert_eq!(flat.find_spawn().y, MIN_Y + 4);
-    assert!(Generator::flat(data, "gibtsnicht").is_err());
+    assert!(Generator::flat(data, "missing").is_err());
     assert!(Generator::flat(data, "500*stone").is_err());
+}
+
+/// IDs of all entries under a key, in the chunks around this one
+fn listed(generator: &Generator, data: &GameData, center: ChunkPos, key: &str) -> Vec<String> {
+    let around = (-4..=4).flat_map(|x| (-4..=4).map(move |z| center.offset(x, z)));
+    let extras = around.filter_map(|pos| generator.generate(data, pos).extra);
+    let read = |extra: &rc_protocol::Compound| -> Vec<String> {
+        let list = extra.list(key).unwrap_or_default().iter().filter_map(Nbt::as_compound);
+        list.filter_map(|entry| entry.string("id").map(str::to_owned)).collect()
+    };
+    extras.flat_map(|extra| read(&extra)).collect()
+}
+
+/// Seed 42 has a village and an ocean monument there in the game.
+#[test]
+fn structures_bring_their_residents() {
+    let Some(data) = game() else { return };
+    let (village, monument) = (ChunkPos::new(-185, 5), ChunkPos::new(49, -11));
+    let generator = Generator::terrain(data, 42, true).unwrap();
+    let residents = listed(&generator, data, village, LOOSE);
+    assert!(residents.iter().filter(|id| *id == "minecraft:villager").count() > 2, "{residents:?}");
+    let elders = listed(&generator, data, monument, LOOSE);
+    assert_eq!(elders.iter().filter(|id| *id == "minecraft:elder_guardian").count(), 3, "{elders:?}");
+    assert!(listed(&generator, data, monument, ZONES).iter().any(|id| id.ends_with("monument")));
+
+    let bare = Generator::terrain(data, 42, false).unwrap();
+    assert!(listed(&bare, data, village, LOOSE).is_empty());
+    assert!(listed(&bare, data, monument, ZONES).is_empty());
 }

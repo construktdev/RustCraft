@@ -1,9 +1,8 @@
-//! Himmels- und Blocklicht.
+//! Sky and block light.
 //!
-//! [`light_chunk`] berechnet das Licht eines Chunks als reine Funktion seiner
-//! 3x3-Nachbarschaft und laeuft deshalb ohne Sperren auf Hintergrundfaeden.
-//! [`update`] zieht danach einzelne Blockaenderungen nach. Licht reicht hoechstens
-//! 15 Felder weit, beide Verfahren kommen also mit den direkten Nachbarn aus.
+//! [`light_chunk`] computes the light of a chunk as a pure function of its 3x3 neighborhood and
+//! therefore runs without locks on background threads. [`update`] then applies individual block
+//! changes. Light reaches at most 15 cells, so both methods get by with the direct neighbors.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -19,11 +18,11 @@ const LAYER: usize = WIDTH * WIDTH;
 const CELLS: usize = LAYER * HEIGHT as usize;
 const MAX: u8 = 15;
 
-/// Neun Chunks, zeilenweise von Nordwest nach Suedost. Die Mitte hat Index 4.
+/// Nine chunks, row by row from northwest to southeast. The center has index 4.
 pub type Area<'a> = [&'a Chunk; 9];
 
-/// Waagerechter Abstand jeder Spalte zum mittleren Chunk. Licht, das ihn nicht mehr
-/// erreichen kann, wird gar nicht erst verfolgt.
+/// Horizontal distance of every column to the middle chunk. Light that can no longer reach it is
+/// not followed in the first place.
 static DISTANCE: [u8; LAYER] = {
     let mut table = [0u8; LAYER];
     let mut i = 0;
@@ -39,8 +38,8 @@ static DISTANCE: [u8; LAYER] = {
 
 struct Scratch {
     levels: Box<[u8]>,
-    /// Offene Felder je Lichtstufe. Hell vor dunkel bedeutet, dass fast jedes Feld
-    /// sofort seinen Endwert bekommt.
+    /// Open cells per light level. Bright before dark means that almost every cell receives its
+    /// final value immediately.
     buckets: [Vec<u32>; 16],
 }
 
@@ -67,7 +66,7 @@ struct Spread<'a> {
 }
 
 impl Spread<'_> {
-    /// Beleuchtet ein Feld von einem Nachbarn der Stufe `from` aus.
+    /// Lights a cell from a neighbor of level `from`.
     #[inline]
     fn offer(&mut self, cell: usize, from: u8) {
         let limit = self.levels[cell].max(DISTANCE[cell % LAYER]);
@@ -90,7 +89,7 @@ impl Spread<'_> {
                 if self.levels[cell] != level {
                     continue;
                 }
-                // Der Rand des 48er-Feldes ist 16 entfernt und wird nie erreicht.
+                // The edge of the 48-wide grid is 16 away and is never reached.
                 self.offer(cell - 1, level);
                 self.offer(cell + 1, level);
                 self.offer(cell - WIDTH, level);
@@ -109,13 +108,13 @@ impl Spread<'_> {
     }
 }
 
-/// Berechnet das Licht des mittleren Chunks. Hoehenkarten muessen aktuell sein.
+/// Computes the light of the middle chunk. Height maps must be current.
 pub fn light_chunk(data: &GameData, area: Area<'_>) -> Light {
     SCRATCH.with_borrow_mut(|scratch| Light { sky: sky(data, area, scratch), block: block(data, area, scratch) })
 }
 
 fn sky(data: &GameData, area: Area<'_>, scratch: &mut Scratch) -> [LightSection; LIGHT_SECTIONS] {
-    // Ab dieser Hoehe aufwaerts herrscht in einer Spalte ungehindert Tageslicht.
+    // From this height upwards there is unobstructed daylight in a column.
     let mut open = [0u16; LAYER];
     for (column, height) in open.iter_mut().enumerate() {
         let (x, z) = (column % WIDTH, column / WIDTH);
@@ -127,7 +126,7 @@ fn sky(data: &GameData, area: Area<'_>, scratch: &mut Scratch) -> [LightSection;
     }
 
     scratch.levels.fill(0);
-    // Felder mit Tageslicht gelten als erledigt, sonst wuerden sie erneut besucht.
+    // Cells with daylight count as done, otherwise they would be visited again.
     for (column, height) in open.iter().enumerate() {
         if DISTANCE[column] <= MAX {
             for neighbor in [column - 1, column + 1, column - WIDTH, column + WIDTH] {
@@ -210,12 +209,12 @@ fn extract(levels: &[u8], section: usize, daylight: impl Fn(usize, usize) -> boo
     LightSection::from_array(out)
 }
 
-/// Veraenderbare 3x3-Nachbarschaft um einen Chunk der laufenden Welt.
+/// Mutable 3x3 neighborhood around a chunk of the running world.
 pub struct Region<'a> {
     pub center: ChunkPos,
-    /// Wie [`Area`], fehlende Chunks bleiben unberuehrt.
+    /// Like [`Area`], missing chunks stay untouched.
     pub chunks: [Option<&'a mut Arc<Chunk>>; 9],
-    /// Bit je Chunk, dessen Licht sich geaendert hat
+    /// Bit per chunk whose light has changed
     pub touched: u16,
 }
 
@@ -273,7 +272,7 @@ impl Region<'_> {
     }
 }
 
-/// Nachbarn eines Feldes mit Kennzeichnung der Richtung nach unten.
+/// Neighbors of a cell with a marker for the downward direction.
 #[inline]
 fn neighbors(cell: usize) -> impl Iterator<Item = (usize, bool)> {
     let column = cell % LAYER;
@@ -290,8 +289,8 @@ fn neighbors(cell: usize) -> impl Iterator<Item = (usize, bool)> {
     .filter_map(|(inside, cell, down)| inside.then_some((cell, down)))
 }
 
-/// Zieht das Licht nach Blockaenderungen im mittleren Chunk nach. Alle Aenderungen
-/// eines Chunks sollten in einem Aufruf stecken, dann wird jedes Feld nur einmal bewegt.
+/// Updates the light after block changes in the middle chunk. All changes of a chunk should be in
+/// one call, then every cell is only touched once.
 pub fn update(data: &GameData, region: &mut Region<'_>, changes: &[BlockPos]) {
     for kind in [Kind::Sky, Kind::Block] {
         update_kind(data, region, changes, kind);
@@ -317,7 +316,7 @@ fn update_kind(data: &GameData, region: &mut Region<'_>, changes: &[BlockPos], k
         if own > 0 {
             bright[usize::from(own)].push(cell as u32);
         }
-        // Auch bei Stufe 0 noetig: so melden sich helle Nachbarn als Quellen.
+        // Necessary even at level 0: that is how bright neighbors report as sources.
         dim.push((cell as u32, old));
     }
 
@@ -342,7 +341,7 @@ fn update_kind(data: &GameData, region: &mut Region<'_>, changes: &[BlockPos], k
             }
             dim.push((neighbor as u32, current));
         }
-        // Ueber der obersten Schicht liegt offener Himmel.
+        // Above the topmost layer lies the open sky.
         if kind == Kind::Sky && cell + LAYER >= CELLS && data.dampening[usize::from(region.state(cell))] == 0 {
             region.set_level(kind, cell, MAX);
             bright[usize::from(MAX)].push(cell as u32);

@@ -1,7 +1,7 @@
-//! Hoehlen und Schluchten, die sich durch fertiges Gestein fressen.
+//! Caves and canyons that eat their way through finished rock.
 //!
-//! Jeder Gang beginnt in einem Chunk und reicht hoechstens acht weiter. Ein Chunk geht
-//! deshalb alle Anfaenge ringsum durch und merkt sich, was davon bei ihm ankommt.
+//! Every tunnel begins in a chunk and reaches at most eight further. A chunk therefore goes through
+//! all starting points around it and remembers what of them arrives in it.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::LazyLock;
@@ -16,11 +16,11 @@ type Result<T> = std::result::Result<T, String>;
 
 const RANGE: i32 = 8;
 const REACH: i32 = 112;
-/// Unterster und oberster Block, der ausgehoehlt werden darf
+/// Lowest and highest block that may be carved out
 const LOWEST: i32 = MIN_Y + 1;
 const HIGHEST: i32 = MIN_Y + HEIGHT - 1 - 7;
 
-/// Das Spiel rechnet Winkelfunktionen ueber eine Tabelle, und Gaenge folgen ihr.
+/// The game computes trigonometric functions through a table, and tunnels follow it.
 static SINE: LazyLock<Box<[f32]>> = LazyLock::new(|| (0..65_536).map(|i| (f64::from(i) / TURN).sin() as f32).collect());
 const TURN: f64 = 10_430.378_350_470_453;
 
@@ -32,7 +32,7 @@ pub fn cos(angle: f64) -> f32 {
     SINE[((angle * TURN + 16_384.0) as i64 & 0xFFFF) as usize]
 }
 
-/// Ausgehoehlte Felder eines Chunks, ein Bit je Block, Spalten nach x, dann z.
+/// Carved cells of a chunk, one bit per block, columns by x, then z.
 pub struct Mask([[u64; 6]; 256]);
 
 impl Mask {
@@ -45,7 +45,7 @@ impl Mask {
         self.0[(x << 4 | z) as usize][bit / 64] |= 1 << (bit % 64);
     }
 
-    /// Zusammenhaengende Stuecke als x, z, unterster und oberster Block.
+    /// Contiguous pieces as x, z, lowest and highest block.
     pub fn runs(&self) -> impl Iterator<Item = (i32, i32, i32, i32)> {
         self.0.iter().zip(0..).flat_map(|(bits, column)| {
             let mut y = 0;
@@ -103,7 +103,7 @@ enum Shape {
     },
 }
 
-/// Ein Gang auf seinem Weg.
+/// A tunnel on its way.
 #[derive(Clone, Copy)]
 struct Path {
     at: [f64; 3],
@@ -127,14 +127,14 @@ impl Path {
     }
 }
 
-/// Zufaelliges Schlingern, schwingt langsam aus.
+/// Random wobbling, dies down slowly.
 fn sway(random: &mut Random, strength: f32) -> f32 {
     let a = random.f32();
     let b = random.f32();
     (a - b) * random.f32() * strength
 }
 
-/// Was von den Gaengen in diesem Chunk ankommt.
+/// What of the tunnels arrives in this chunk.
 struct Target {
     x: i32,
     z: i32,
@@ -150,7 +150,7 @@ impl Target {
         dx * dx + dz * dz - left * left <= margin * margin
     }
 
-    /// Hoehlt ein Ellipsoid aus. `spared` nimmt Stellen anhand der Lage darin aus.
+    /// Carves out an ellipsoid. `spared` exempts places based on their position inside it.
     fn hollow(&mut self, at: [f64; 3], wide: f64, tall: f64, spared: impl Fn([f64; 3], i32) -> bool) {
         let [x, y, z] = at;
         let far = 16.0 + wide * 2.0;
@@ -180,8 +180,8 @@ impl Target {
     }
 }
 
-/// Sammelt alles, was Gaenge aus der Umgebung im Chunk aushoehlen. `carvers` nennt je
-/// Ursprungschunk die dort moeglichen Arten.
+/// Collects everything that tunnels from the surroundings carve out in the chunk. `carvers` names
+/// the kinds possible in each origin chunk.
 pub fn carve<'c>(seed: i64, x: i32, z: i32, mut carvers: impl FnMut(i32, i32) -> &'c [Carver]) -> Mask {
     let mut target = Target { x: x * 16, z: z * 16, mask: Mask::new() };
     for sx in x - RANGE..=x + RANGE {
@@ -227,7 +227,7 @@ impl Carver {
                     tall: floats(shape, "y_scale")?,
                 }
             }
-            other => return Err(format!("Unbekannte Hoehlenart {other}")),
+            other => return Err(format!("Unknown cave type {other}")),
         };
         Ok(Self { probability: float(json, "probability")?, y: Heights::parse(field(json, "y")?)?, shape })
     }

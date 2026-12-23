@@ -1,7 +1,7 @@
-//! Gegenstandsstapel samt Datenkomponenten.
+//! Item stacks including data components.
 //!
-//! Komponenten bleiben in ihrer Netzwerkform gespeichert. Der Server muss dadurch
-//! nicht jede Komponentenart kennen und gibt unbekannte unveraendert weiter.
+//! Components stay stored in their network form. The server therefore does not need to know every
+//! kind of component and passes on unknown ones unchanged.
 
 use std::sync::OnceLock;
 
@@ -11,13 +11,13 @@ use rc_data::{GameData, Rng, data};
 use rc_protocol::buf::{DecodeError, Result};
 use rc_protocol::{Compound, Nbt, Reader, Text, Write};
 
-/// Mehr Komponenten akzeptiert der Server je Stapel nicht.
+/// The server does not accept more components per stack.
 const MAX_COMPONENTS: usize = 128;
 const MAX_COMPONENT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Components {
-    /// Nach Kennung sortiert
+    /// Sorted by ID
     pub add: Vec<(i32, Box<[u8]>)>,
     pub remove: Vec<i32>,
 }
@@ -29,15 +29,15 @@ pub struct ItemStack {
     pub components: Option<Box<Components>>,
 }
 
-/// Inhalt eines Tranks oder eines getraenkten Pfeils.
+/// Content of a potion or a tipped arrow.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Potion {
-    /// Eigene Farbe, sonst ergibt sie sich aus den Wirkungen
+    /// A color of its own, otherwise it results from the effects
     pub color: Option<i32>,
     pub doses: Vec<Dose>,
 }
 
-/// Kennungen der Komponenten, die der Server selbst auswertet.
+/// IDs of the components the server evaluates itself.
 struct Ids {
     damage: i32,
     potion: i32,
@@ -62,8 +62,8 @@ fn ids() -> &'static Ids {
     })
 }
 
-/// Komponenten, die der Server auch in der allgemein ueblichen Schreibweise speichert.
-/// Andere Programme zeigen damit wenigstens Namen, Verzauberungen und Abnutzung an.
+/// Components the server also saves in the commonly used notation. Other programs can then at least
+/// display names, enchantments and wear.
 #[derive(Clone, Copy)]
 enum Form {
     Number,
@@ -95,7 +95,7 @@ fn readable() -> &'static [(i32, &'static str, Form)] {
 }
 
 impl Form {
-    /// Netzwerkform in Dateiform
+    /// Network form to file form
     fn decode(self, raw: &[u8]) -> Option<Nbt> {
         let mut r = Reader::new(raw);
         Some(match self {
@@ -119,7 +119,7 @@ impl Form {
                 if r.bool().ok()? {
                     out.put("custom_color", r.i32().ok()?);
                 }
-                // Selbst gemischte Traenke stehen nur in den Rohdaten.
+                // Self-mixed potions are only in the raw data.
                 if r.varint().ok()? != 0 {
                     return None;
                 }
@@ -132,7 +132,7 @@ impl Form {
         })
     }
 
-    /// Dateiform in Netzwerkform
+    /// File form to network form
     fn encode(self, tag: &Nbt) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         match self {
@@ -179,7 +179,7 @@ impl ItemStack {
         if id <= 0 || count <= 0 { Self::EMPTY } else { Self { id, count, components: None } }
     }
 
-    /// Macht aus ausgewuerfelter Beute einen Stapel.
+    /// Turns rolled loot into a stack.
     pub fn from_drop(drop: &Drop) -> Self {
         let mut stack = Self::new(drop.item, drop.count);
         if stack.is_empty() {
@@ -207,7 +207,7 @@ impl ItemStack {
         i32::from(data().item(self.id).max_stack)
     }
 
-    /// Gleiche Art und gleiche Komponenten, also stapelbar.
+    /// Same kind and same components, in other words stackable.
     pub fn matches(&self, other: &Self) -> bool {
         self.id == other.id && self.components == other.components
     }
@@ -216,7 +216,7 @@ impl ItemStack {
         if count <= 0 { Self::EMPTY } else { Self { count, ..self.clone() } }
     }
 
-    /// Entnimmt bis zu `amount` Stueck.
+    /// Takes up to `amount` pieces.
     pub fn split(&mut self, amount: i32) -> Self {
         let taken = amount.clamp(0, self.count);
         let out = self.with_count(taken);
@@ -227,7 +227,7 @@ impl ItemStack {
         out
     }
 
-    /// Fuellt diesen Stapel aus `other` auf und liefert, ob sich etwas bewegt hat.
+    /// Fills this stack up from `other` and returns whether anything moved.
     pub fn absorb(&mut self, other: &mut Self, limit: i32) -> bool {
         if other.is_empty() || !self.is_empty() && !self.matches(other) {
             return false;
@@ -276,7 +276,7 @@ impl ItemStack {
         self.component(ids().unbreakable).is_some()
     }
 
-    /// Verzauberungen als Name und Stufe.
+    /// Enchantments as name and level.
     pub fn enchantments(&self) -> Vec<(&'static str, i32)> {
         let Some(raw) = self.component(ids().enchantments) else { return Vec::new() };
         let names = data().synced.iter().find(|(n, _)| n == "minecraft:enchantment").map(|(_, e)| e);
@@ -289,7 +289,7 @@ impl ItemStack {
     }
 
     pub fn enchant(&mut self, enchantment: i32, level: i32) {
-        // Buecher bewahren Verzauberungen auf, ohne selbst verzaubert zu sein.
+        // Books store enchantments without being enchanted themselves.
         let book = data().item(self.id).short_name() == "enchanted_book";
         let slot = if book { ids().stored } else { ids().enchantments };
         let mut all: Vec<(i32, i32)> = Vec::new();
@@ -314,7 +314,7 @@ impl ItemStack {
         self.set_component(slot, (!all.is_empty()).then_some(out));
     }
 
-    /// Wirkungen eines Tranks, `None` bei allem anderen.
+    /// Effects of a potion, `None` for everything else.
     pub fn potion(&self) -> Option<Potion> {
         let mut r = Reader::new(self.component(ids().potion)?);
         let mut out = Potion::default();
@@ -327,7 +327,7 @@ impl ItemStack {
         for _ in 0..r.len(MAX_COMPONENTS).ok()? {
             let (id, level, ticks) = (r.varint().ok()?, r.varint().ok()?, r.varint().ok()?);
             out.doses.push((id, ticks, level.clamp(0, 255) as u8));
-            // Drei Schalter, danach eine etwaige schwaechere Wirkung dahinter
+            // Three switches, followed by a possible weaker effect behind it
             while {
                 r.bool().ok()?;
                 r.bool().ok()?;
@@ -354,7 +354,7 @@ impl ItemStack {
         self.set_component(ids().custom_name, Some(out));
     }
 
-    /// Schreibt die Slot-Form der ausgehenden Pakete.
+    /// Writes the slot form of outgoing packets.
     pub fn write(&self, out: &mut Vec<u8>) {
         if self.is_empty() {
             out.varint(0);
@@ -379,8 +379,8 @@ impl ItemStack {
         }
     }
 
-    /// Liest die Form, in der Clients Kreativ-Gegenstaende senden: jede Komponente
-    /// traegt dort ihre Laenge, unbekannte lassen sich also sicher uebernehmen.
+    /// Reads the form in which clients send creative items: every component carries its length
+    /// there, so unknown ones can be taken over safely.
     pub fn read_delimited(r: &mut Reader<'_>) -> Result<Self> {
         let count = r.varint()?;
         if count <= 0 {
@@ -410,7 +410,7 @@ impl ItemStack {
         Ok(stack)
     }
 
-    /// Liest die Slot-Form mit Pruefsummen und liefert nur Art und Anzahl.
+    /// Reads the slot form with checksums and returns only kind and count.
     pub fn read_hashed(r: &mut Reader<'_>) -> Result<(i32, i32)> {
         if !r.bool()? {
             return Ok((0, 0));
@@ -427,8 +427,8 @@ impl ItemStack {
         Ok((id, count))
     }
 
-    /// Dateiform. Haeufige Komponenten stehen in der allgemein ueblichen Schreibweise,
-    /// alle zusammen zusaetzlich als Rohdaten fuer diese Datenversion.
+    /// File form. Common components are in the commonly used notation, and all of them together
+    /// additionally as raw data for this data version.
     pub fn to_nbt(&self) -> Compound {
         let game = data();
         let mut out = Compound::new().with("id", &*game.item(self.id).name).with("count", self.count);
@@ -478,7 +478,7 @@ impl ItemStack {
         stack
     }
 
-    /// Abnutzung durch Benutzung. Liefert `true`, wenn der Gegenstand zerbricht.
+    /// Wear through use. Returns `true` if the item breaks.
     pub fn wear(&mut self, game: &GameData, amount: i32) -> bool {
         let max = game.item(self.id).max_damage;
         if max <= 0 || amount <= 0 || self.is_unbreakable() {
@@ -508,9 +508,7 @@ fn read_raw(raw: &[u8]) -> Result<Components> {
     Ok(out)
 }
 
-/// Liste von Stapeln mit Platznummern, wie sie Behaelter speichern.
-/// Fuellt einen Behaelter mit `size` Plaetzen nach einer Beutetabelle. Gleicher Startwert,
-/// gleicher Inhalt.
+/// Fills a container with `size` slots according to a loot table. Same seed, same content.
 pub fn fill_container(game: &GameData, table: &str, seed: i64, size: usize, biome: &str) -> Vec<ItemStack> {
     let mut out = vec![ItemStack::EMPTY; size];
     let Some(table) = game.named_loot(table) else { return out };
@@ -524,7 +522,8 @@ pub fn fill_container(game: &GameData, table: &str, seed: i64, size: usize, biom
             stacks.push(part);
         }
     }
-    // Groessere Stapel zerfallen, solange Platz ist: so wirkt die Truhe durchwuehlt.
+    // Larger stacks fall apart as long as there is room: that makes the chest look rummaged
+    // through.
     while stacks.len() < size {
         let large: Vec<usize> = (0..stacks.len()).filter(|i| stacks[*i].count > 1).collect();
         if large.is_empty() || rng.below(3) == 0 {
@@ -545,6 +544,7 @@ pub fn fill_container(game: &GameData, table: &str, seed: i64, size: usize, biom
     out
 }
 
+/// List of stacks with slot numbers, as saved by containers.
 pub fn items_to_nbt(items: &[ItemStack]) -> Vec<Nbt> {
     items
         .iter()
