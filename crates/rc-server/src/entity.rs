@@ -1,0 +1,671 @@
+//! Bewegliche Dinge ausser Spielern: Gegenstaende, fallende Bloecke, TNT und Geschosse.
+
+use rc_data::state_flags;
+use rc_protocol::{BlockPos, Compound, Nbt, Uuid};
+use rc_world::chunk::MIN_Y;
+use rc_world::{ChunkPos, ItemStack};
+use rustc_hash::FxHashMap;
+
+use crate::missiles::{Missile, heading};
+use crate::mobs::Mob;
+use crate::motion::Aabb;
+use crate::packets::{self, Buf, Meta, Spawn};
+use crate::player::Relay;
+use crate::server::Server;
+use crate::species;
+use crate::tracker::{Body, Tracker};
+use crate::world::Pid;
+
+#[derive(Clone, Debug)]
+pub enum Kind {
+    Item {
+        stack: ItemStack,
+        /// Ticks bis zum Aufheben
+        delay: i32,
+    },
+    Falling {
+        state: u16,
+        start: BlockPos,
+    },
+    Tnt {
+        fuse: i32,
+        owner: Option<String>,
+    },
+    Missile(Box<Missile>),
+    Mob(Box<Mob>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Entity {
+    pub id: i32,
+    pub uuid: Uuid,
+    pub kind: Kind,
+    pub pos: [f64; 3],
+    pub velocity: [f64; 3],
+    pub age: u32,
+    /// Blickrichtung, nur bei Geschossen von Bedeutung
+    pub yaw: f32,
+    pub pitch: f32,
+    pub ground: bool,
+    pub cell: ChunkPos,
+    pub relay: Relay,
+    /// Liegt still und muss nur gelegentlich geprueft werden.
+    resting: bool,
+}
+
+#[derive(Default)]
+pub struct Entities {
+    slots: Vec<Option<Entity>>,
+    free: Vec<usize>,
+    /// Platz zu jeder Netzwerkkennung
+    ids: FxHashMap<i32, usize>,
+}
+
+impl Entities {
+    fn insert(&mut self, entity: Entity) -> usize {
+        let index = self.free.pop().unwrap_or(self.slots.len());
+        if index == self.slots.len() {
+            self.slots.push(None);
+        }
+        self.ids.insert(entity.id, index);
+        self.slots[index] = Some(entity);
+        index
+    }
+
+    pub fn by_id(&self, id: i32) -> Option<usize> {
+        self.ids.get(&id).copied()
+    }
+
+    /// Nimmt eine Entitaet kurz heraus, um sie neben der Welt zu bearbeiten. [`Self::put`]
+    /// setzt sie zurueck.
+    pub fn take(&mut self, index: usize) -> Option<Entity> {
+        self.slots.get_mut(index)?.take()
+    }
+
+    pub fn put(&mut self, index: usize, entity: Entity) {
+        self.slots[index] = Some(entity);
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Entity> {
+        self.slots.get(index)?.as_ref()
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Entity> {
+        self.slots.get_mut(index)?.as_mut()
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len() - self.free.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &Entity)> {
+        self.slots.iter().enumerate().filter_map(|(i, e)| Some((i, e.as_ref()?)))
+    }
+}
+
+impl Entity {
+    pub fn size(&self) -> (f64, f64) {
+        match self.kind {
+            Kind::Missile(ref missile) if missile.arrow.is_some() => (0.5, 0.5),
+            Kind::Item { .. } | Kind::Missile(_) => (0.25, 0.25),
+            Kind::Falling { .. } | Kind::Tnt { .. } => (0.98, 0.98),
+            Kind::Mob(ref mob) => mob.dimensions(),
+        }
+    }
+
+    pub fn body(&self) -> Aabb {
+        let (width, height) = self.size();
+        Aabb::standing(self.pos, width, height)
+    }
+
+    pub fn set_resting(&mut self, resting: bool) {
+        self.resting = resting;
+    }
+
+    pub fn metadata(&self) -> Buf {
+        let meta = Meta::new(self.id);
+        match &self.kind {
+            Kind::Mob(mob) => return mob.metadata(self.id),
+            Kind::Item { stack, .. } => meta.item(8, stack),
+            Kind::Falling { start, .. } => meta.position(8, *start),
+            Kind::Tnt { fuse, .. } => meta.varint(8, *fuse),
+            Kind::Missile(missile) => match &missile.arrow {
+                None => meta.item(8, &missile.item),
+                Some(arrow) => {
+                    let fire = u8::from(arrow.fire && arrow.stuck.is_none());
+                    meta.byte(0, fire).byte(8, u8::from(arrow.critical)).boolean(10, arrow.stuck.is_some())
+                }
+            },
+        }
+        .finish()
+    }
+
+    /// Dateiform. Geschosse ueberdauern das Entladen nicht.
+    fn to_nbt(&self) -> Option<Nbt> {
+        let doubles = |v: [f64; 3]| v.into_iter().map(Nbt::Double).collect::<Vec<_>>();
+        let tag = Compound::new()
+            .with("Pos", doubles(self.pos))
+            .with("Motion", doubles(self.velocity))
+            .with("Age", self.age as i32);
+        let data = rc_data::data();
+        let tag = match &self.kind {
+            Kind::Item { stack, delay } => {
+                tag.with("id", "minecraft:item").with("Item", stack.to_nbt()).with("PickupDelay", *delay)
+            }
+            Kind::Falling { state, .. } => {
+                tag.with("id", "minecraft:falling_block").with("State", data.describe(*state).as_str())
+            }
+            Kind::Tnt { fuse, .. } => tag.with("id", "minecraft:tnt").with("fuse", *fuse),
+            Kind::Mob(mob) if !mob.alive() => return None,
+            Kind::Mob(mob) => mob.store(tag.with("id", format!("minecraft:{}", mob.species.name).as_str())),
+            Kind::Missile(_) => return None,
+        };
+        Some(Nbt::Compound(tag))
+    }
+}
+
+/// Entitaeten eines Chunks in Dateiform.
+pub fn loose(tracker: &Tracker, entities: &Entities, pos: ChunkPos) -> Vec<Nbt> {
+    tracker.entities(pos).iter().filter_map(|i| entities.get(*i)?.to_nbt()).collect()
+}
+
+impl Server {
+    /// Setzt eine Entitaet in die Welt. In nicht geladenen Chunks entsteht nichts.
+    pub fn spawn(&mut self, kind: Kind, pos: [f64; 3], velocity: [f64; 3]) -> Option<usize> {
+        let yaw = if matches!(kind, Kind::Missile(_)) { heading(velocity).0 } else { 0.0 };
+        self.spawn_turned(kind, pos, velocity, yaw)
+    }
+
+    pub fn spawn_turned(&mut self, kind: Kind, pos: [f64; 3], velocity: [f64; 3], yaw: f32) -> Option<usize> {
+        let cell = ChunkPos::at(pos[0], pos[2]);
+        if !self.world.is_loaded(cell) || pos.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        if matches!(kind, Kind::Item { .. }) {
+            self.enforce_item_limit(cell);
+        }
+        let pitch = if matches!(kind, Kind::Missile(_)) { heading(velocity).1 } else { 0.0 };
+        let entity = Entity {
+            id: self.next_entity_id(),
+            uuid: Uuid(u128::from(self.rng.next_u64()) << 64 | u128::from(self.rng.next_u64())),
+            kind,
+            pos,
+            velocity,
+            age: 0,
+            yaw,
+            pitch,
+            ground: false,
+            cell,
+            relay: Relay::new(pos, yaw, pitch, false),
+            resting: false,
+        };
+        let index = self.entities.insert(entity);
+        self.tracker.add(cell, Body::Entity(index));
+        for packet in self.appearance(Body::Entity(index)) {
+            self.tracker.emit(cell, &packet);
+        }
+        self.world.touch(cell);
+        Some(index)
+    }
+
+    pub fn remove_entity(&mut self, index: usize) {
+        let Some(entity) = self.entities.slots.get_mut(index).and_then(Option::take) else { return };
+        self.entities.free.push(index);
+        self.entities.ids.remove(&entity.id);
+        self.tracker.emit(entity.cell, &packets::remove_entities(&[entity.id]));
+        self.tracker.remove(entity.cell, Body::Entity(index));
+        self.world.touch(entity.cell);
+    }
+
+    /// Zu viele lose Gegenstaende in einem Chunk: die aeltesten verschwinden.
+    fn enforce_item_limit(&mut self, cell: ChunkPos) {
+        let limit = self.config.settings.game.max_entity_items_per_chunk.max(1);
+        if self.tracker.entities(cell).len() < limit {
+            return;
+        }
+        let items = self.tracker.entities(cell).iter().filter_map(|i| Some((*i, self.entities.get(*i)?)));
+        let oldest = items.filter(|(_, e)| matches!(e.kind, Kind::Item { .. })).max_by_key(|(_, e)| e.age);
+        if let Some((index, _)) = oldest {
+            self.remove_entity(index);
+        }
+    }
+
+    /// Alles, was ein neuer Beobachter ueber eine Entitaet wissen muss.
+    pub fn appearance(&self, body: Body) -> Vec<Buf> {
+        match body {
+            Body::Entity(index) => {
+                let Some(entity) = self.entities.get(index) else { return Vec::new() };
+                let (kind, data) = match entity.kind {
+                    Kind::Item { .. } => (self.ids.item, 0),
+                    Kind::Falling { state, .. } => (self.ids.falling_block, i32::from(state)),
+                    Kind::Tnt { .. } => (self.ids.tnt, 0),
+                    Kind::Missile(ref missile) => (missile.kind, missile.owner),
+                    Kind::Mob(ref mob) => (mob.species.kind, 0),
+                };
+                let spawn = Spawn {
+                    id: entity.id,
+                    uuid: entity.uuid,
+                    kind,
+                    pos: entity.relay.position(),
+                    velocity: entity.velocity,
+                    yaw: entity.yaw,
+                    pitch: entity.pitch,
+                    head: if let Kind::Mob(mob) = &entity.kind { mob.head } else { entity.yaw },
+                    data,
+                };
+                let mut out = vec![packets::add_entity(&spawn), entity.metadata()];
+                if let Kind::Mob(mob) = &entity.kind
+                    && !mob.held.is_empty()
+                {
+                    out.push(packets::equipment(entity.id, &[(0, &mob.held)]));
+                }
+                out
+            }
+            Body::Player(pid) => {
+                let Some(player) = self.players.get(pid) else { return Vec::new() };
+                let angle = |byte: u8| f32::from(byte) * 360.0 / 256.0;
+                let spawn = Spawn {
+                    id: player.entity,
+                    uuid: player.profile.id,
+                    kind: self.ids.player,
+                    pos: player.relay.position(),
+                    velocity: [0.0; 3],
+                    yaw: angle(player.relay.yaw),
+                    pitch: angle(player.relay.pitch),
+                    head: angle(player.relay.head),
+                    data: 0,
+                };
+                let mut out = vec![packets::add_entity(&spawn), player.metadata()];
+                let worn: Vec<_> = (0u8..).zip(player.equipment()).filter(|(_, item)| !item.is_empty()).collect();
+                if !worn.is_empty() {
+                    out.push(packets::equipment(player.entity, &worn));
+                }
+                out
+            }
+        }
+    }
+
+    /// Laesst einen Stapel mit kleinem Schwung aus einem Block fallen.
+    pub fn drop_at(&mut self, pos: BlockPos, stack: ItemStack) {
+        if stack.is_empty() {
+            return;
+        }
+        let spread = |rng: &mut rc_data::Rng, base: i32| f64::from(base) + 0.25 + rng.f64() * 0.5;
+        let at = [
+            spread(&mut self.rng, pos.x),
+            f64::from(pos.y) + 0.25 + self.rng.f64() * 0.5,
+            spread(&mut self.rng, pos.z),
+        ];
+        let velocity = [self.rng.f64() * 0.2 - 0.1, 0.2, self.rng.f64() * 0.2 - 0.1];
+        self.spawn(Kind::Item { stack, delay: 10 }, at, velocity);
+    }
+
+    /// Ein Spieler wirft etwas in Blickrichtung.
+    pub fn throw(&mut self, pid: Pid, stack: ItemStack) {
+        if stack.is_empty() {
+            return;
+        }
+        let player = &self.players[pid];
+        let [x, y, z] = player.eyes();
+        let look = player.direction();
+        let angle = self.rng.f64() * std::f64::consts::TAU;
+        let sway = self.rng.f64() * 0.02;
+        let velocity = [
+            look[0] * 0.3 + angle.cos() * sway,
+            look[1] * 0.3 + 0.1 + (self.rng.f64() - self.rng.f64()) * 0.1,
+            look[2] * 0.3 + angle.sin() * sway,
+        ];
+        self.spawn(Kind::Item { stack, delay: 40 }, [x, y - 0.3, z], velocity);
+    }
+
+    pub fn tick_entities(&mut self) {
+        for index in 0..self.entities.slots.len() {
+            let Some(entity) = &mut self.entities.slots[index] else { continue };
+            entity.age += 1;
+            // Liegende Gegenstaende brauchen fast nie Rechenzeit.
+            if entity.resting && !(entity.age + entity.id as u32).is_multiple_of(20) {
+                if let Kind::Item { delay, .. } = &mut entity.kind {
+                    *delay = (*delay - 1).max(0);
+                }
+                continue;
+            }
+            let cell = entity.cell;
+            if !self.world.is_simulated(cell) {
+                entity.age -= 1;
+                continue;
+            }
+            let Some(mut entity) = self.entities.slots[index].take() else { continue };
+            let keep = match entity.kind {
+                Kind::Item { .. } => self.tick_item(index, &mut entity),
+                Kind::Falling { state, .. } => self.tick_falling(&mut entity, state),
+                Kind::Tnt { .. } => self.tick_tnt(&mut entity),
+                Kind::Missile(_) => self.tick_missile(index, &mut entity),
+                Kind::Mob(_) => self.tick_mob(index, &mut entity),
+            };
+            let alive = matches!(entity.kind, Kind::Mob(_));
+            let (id, age, cell) = (entity.id as u32, entity.age, entity.cell);
+            self.entities.slots[index] = Some(entity);
+            if keep {
+                // Lebewesen teilen ihre Schritte selbst mit.
+                if !alive && (age == 1 || (age + id) % 20 == 0) {
+                    self.relay_entity(index);
+                }
+            } else {
+                self.remove_entity(index);
+            }
+            debug_assert!(keep || !self.tracker.entities(cell).contains(&index));
+        }
+    }
+
+    /// Bewegt eine Entitaet mit Schwerkraft und Reibung.
+    fn drift(&self, entity: &mut Entity, gravity: f64) {
+        entity.velocity[1] -= gravity;
+        let wanted = entity.velocity;
+        let moved = self.world.sweep(entity.body(), wanted);
+        entity.pos = std::array::from_fn(|i| entity.pos[i] + moved[i]);
+        entity.ground = wanted[1] < 0.0 && moved[1] > wanted[1] + 1e-9;
+        for axis in 0..3 {
+            if (moved[axis] - wanted[axis]).abs() > 1e-9 {
+                entity.velocity[axis] = 0.0;
+            }
+        }
+    }
+
+    fn block_under(&self, pos: [f64; 3]) -> BlockPos {
+        BlockPos::new(pos[0].floor() as i32, (pos[1] - 0.01).floor() as i32, pos[2].floor() as i32)
+    }
+
+    fn tick_item(&mut self, index: usize, entity: &mut Entity) -> bool {
+        if let Kind::Item { delay, .. } = &mut entity.kind {
+            *delay = (*delay - 1).max(0);
+        }
+        if entity.age > self.config.settings.game.item_despawn_seconds * 20 || entity.pos[1] < f64::from(MIN_Y - 64) {
+            return false;
+        }
+        let before = entity.pos;
+        let inside =
+            BlockPos::new(before[0].floor() as i32, (before[1] + 0.1).floor() as i32, before[2].floor() as i32);
+        let fluid = self.data.fluid[usize::from(self.world.block(inside))];
+        if fluid == 2 && !self.fireproof(entity) {
+            self.sound("entity.generic.burn", packets::sound::BLOCKS, entity.pos, 0.4, 2.0);
+            return false;
+        }
+        let gravity = if fluid == 0 {
+            0.04
+        } else {
+            let drag = if fluid == 1 { 0.99 } else { 0.95 };
+            entity.velocity[0] *= drag;
+            entity.velocity[2] *= drag;
+            let flow = self.world.flow(inside);
+            entity.velocity[0] += flow[0] * 0.014;
+            entity.velocity[2] += flow[1] * 0.014;
+            if entity.velocity[1] < 0.06 { -5e-4 } else { 0.0 }
+        };
+        self.drift(entity, gravity);
+        let slip = if entity.ground {
+            f64::from(self.data.block(self.world.block(self.block_under(entity.pos))).friction) * 0.98
+        } else {
+            0.98
+        };
+        entity.velocity[0] *= slip;
+        entity.velocity[1] *= 0.98;
+        entity.velocity[2] *= slip;
+        let still = (0..3).all(|i| (entity.pos[i] - before[i]).abs() < 1e-4);
+        let settled = entity.ground && still && fluid == 0;
+        if settled && !entity.resting {
+            // Den genauen Endpunkt mitteilen, bevor es still wird.
+            entity.velocity = [0.0; 3];
+            self.announce_rest(entity);
+        }
+        entity.resting = settled;
+        if self.data.block(self.world.block(self.block_under(entity.pos))).short_name() == "cactus" {
+            return false;
+        }
+        self.rehome(index, entity);
+        !entity.age.is_multiple_of(10) || self.merge_items(index, entity)
+    }
+
+    fn fireproof(&self, entity: &Entity) -> bool {
+        matches!(&entity.kind, Kind::Item { stack, .. } if {
+            let name = self.data.item(stack.id).short_name();
+            name.starts_with("netherite") || name == "ancient_debris"
+        })
+    }
+
+    fn announce_rest(&mut self, entity: &mut Entity) {
+        entity.relay = Relay::new(entity.pos, 0.0, 0.0, true);
+        let packet = self.sync_packet(entity.id, entity.pos, 0.0, 0.0, true);
+        self.tracker.emit(entity.cell, &packet);
+        self.tracker.emit(entity.cell, &packets::motion(entity.id, [0.0; 3]));
+    }
+
+    /// Legt gleiche Gegenstaende zusammen. `false`, wenn dieser im anderen aufging.
+    fn merge_items(&mut self, index: usize, entity: &mut Entity) -> bool {
+        let Kind::Item { stack, delay } = &mut entity.kind else { return true };
+        let max = stack.max_stack();
+        if stack.count >= max {
+            return true;
+        }
+        let mut absorbed = None;
+        for other in self.tracker.entities(entity.cell) {
+            if *other == index {
+                continue;
+            }
+            let Some(found) = self.entities.slots[*other].as_mut() else { continue };
+            let near = (0..3).all(|i| (found.pos[i] - entity.pos[i]).abs() < [1.0, 0.5, 1.0][i]);
+            if let Kind::Item { stack: theirs, delay: wait } = &mut found.kind
+                && near
+                && theirs.matches(stack)
+                && theirs.count + stack.count <= max
+            {
+                stack.count += theirs.count;
+                *delay = (*delay).max(*wait);
+                entity.age = entity.age.min(found.age);
+                absorbed = Some(*other);
+                break;
+            }
+        }
+        if let Some(other) = absorbed {
+            self.remove_entity(other);
+            let meta = entity.metadata();
+            self.tracker.emit(entity.cell, &meta);
+        }
+        true
+    }
+
+    fn tick_falling(&mut self, entity: &mut Entity, state: u16) -> bool {
+        self.drift(entity, 0.04);
+        entity.velocity = entity.velocity.map(|v| v * 0.98);
+        let at = BlockPos::new(
+            entity.pos[0].floor() as i32,
+            (entity.pos[1] + 0.01).floor() as i32,
+            entity.pos[2].floor() as i32,
+        );
+        let powder = self.data.block(state).short_name().ends_with("concrete_powder");
+        let wet = powder && self.data.fluid[usize::from(self.world.block(at))] == 1;
+        if entity.pos[1] < f64::from(MIN_Y - 64) {
+            return false;
+        }
+        if !entity.ground && !wet {
+            if entity.age > 600 {
+                let item = self.data.block(state).item;
+                self.drop_at(at, ItemStack::new(item, 1));
+                return false;
+            }
+            return true;
+        }
+        let there = self.world.block(at);
+        let free = self.data.has(there, state_flags::AIR | state_flags::REPLACEABLE);
+        let landed = if wet || powder && self.touches_water(at) { self.harden_powder(state) } else { state };
+        if free && self.world.place(at, landed).is_some() {
+            let volume = self.data.block(landed);
+            self.block_sound(at, volume.sound_place, volume.sound_volume, volume.sound_pitch);
+        } else {
+            self.drop_at(at, ItemStack::new(self.data.block(state).item, 1));
+        }
+        false
+    }
+
+    fn touches_water(&self, pos: BlockPos) -> bool {
+        crate::world::around(pos).iter().any(|p| self.data.fluid[usize::from(self.world.block(*p))] == 1)
+    }
+
+    /// Betonpulver wird im Wasser zu Beton.
+    pub fn harden_powder(&self, state: u16) -> u16 {
+        let name = self.data.block(state).short_name().replace("_powder", "");
+        self.data.parse_state(&name).unwrap_or(state)
+    }
+
+    fn tick_tnt(&mut self, entity: &mut Entity) -> bool {
+        self.drift(entity, 0.04);
+        let slip = if entity.ground { 0.7 } else { 0.98 };
+        entity.velocity = [entity.velocity[0] * slip, entity.velocity[1] * 0.98, entity.velocity[2] * slip];
+        let Kind::Tnt { fuse, owner } = &mut entity.kind else { return false };
+        *fuse -= 1;
+        if *fuse > 0 {
+            return true;
+        }
+        let owner = owner.take();
+        let [x, y, z] = entity.pos;
+        self.explode([x, y + 0.061, z], 4.0, owner);
+        false
+    }
+
+    /// Ordnet eine Entitaet nach einer Bewegung ihrem neuen Chunk zu.
+    pub fn rehome(&mut self, index: usize, entity: &mut Entity) {
+        let cell = ChunkPos::at(entity.pos[0], entity.pos[2]);
+        if cell == entity.cell {
+            return;
+        }
+        if !self.world.is_loaded(cell) {
+            // Am Rand der geladenen Welt bleiben, sonst ginge der Gegenstand verloren.
+            let old = entity.relay.position();
+            entity.pos = [old[0], entity.pos[1], old[2]];
+            entity.velocity = [0.0, entity.velocity[1], 0.0];
+            return;
+        }
+        self.tracker.remove(entity.cell, Body::Entity(index));
+        self.tracker.add(cell, Body::Entity(index));
+        self.moved(Body::Entity(index), entity.id, entity.cell, cell);
+        self.world.touch(entity.cell);
+        self.world.touch(cell);
+        entity.cell = cell;
+    }
+
+    /// Gleicht Ort und Schwung mit den Clients ab. Dazwischen rechnen sie selbst.
+    fn relay_entity(&mut self, index: usize) {
+        let Some(entity) = self.entities.get_mut(index) else { return };
+        if matches!(entity.kind, Kind::Missile(_)) && !entity.resting {
+            (entity.yaw, entity.pitch) = heading(entity.velocity);
+        }
+        let relay = Relay::new(entity.pos, entity.yaw, entity.pitch, entity.ground);
+        if relay == entity.relay {
+            return;
+        }
+        let Some(entity) = self.entities.get(index) else { return };
+        let packet = self.sync_packet(entity.id, entity.pos, entity.yaw, entity.pitch, entity.ground);
+        let motion = packets::motion(entity.id, entity.velocity);
+        let cell = entity.cell;
+        self.tracker.emit(cell, &packet);
+        self.tracker.emit(cell, &motion);
+        if let Some(entity) = self.entities.get_mut(index) {
+            entity.relay = relay;
+        }
+    }
+
+    /// Sammelt, was in Reichweite dieses Spielers liegt.
+    pub fn pick_up(&mut self, pid: Pid) {
+        let player = &self.players[pid];
+        if !player.present() {
+            return;
+        }
+        let reach = player.body().grown([1.0, 0.5, 1.0]);
+        let (low, high) = (ChunkPos::at(reach.min[0], reach.min[2]), ChunkPos::at(reach.max[0], reach.max[2]));
+        let mut found = Vec::new();
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                for index in self.tracker.entities(ChunkPos::new(x, z)) {
+                    let Some(entity) = self.entities.get(*index) else { continue };
+                    if matches!(entity.kind, Kind::Item { delay: 0, .. } | Kind::Missile(_))
+                        && entity.body().touches(&reach)
+                    {
+                        found.push(*index);
+                    }
+                }
+            }
+        }
+        for index in found {
+            if self.take_arrow(pid, index) {
+                self.remove_entity(index);
+                continue;
+            }
+            let Some(entity) = self.entities.get_mut(index) else { continue };
+            let Kind::Item { stack, .. } = &mut entity.kind else { continue };
+            let before = stack.count;
+            if !self.players[pid].collect(stack) {
+                continue;
+            }
+            let (id, left, cell) = (entity.id, stack.count, entity.cell);
+            let meta = entity.metadata();
+            let collector = self.players[pid].entity;
+            self.tracker.emit(cell, &packets::take_item(id, collector, before - left));
+            if left > 0 {
+                self.tracker.emit(cell, &meta);
+                self.world.touch(cell);
+            } else {
+                self.remove_entity(index);
+            }
+        }
+    }
+
+    /// Setzt gespeicherte Entitaeten eines geladenen Chunks wieder ein.
+    pub fn restore_entities(&mut self, pos: ChunkPos) {
+        let extra = self.world.live(pos).and_then(|live| live.chunk.extra.clone());
+        let Some(list) = extra.as_ref().and_then(|e| e.list(crate::world::LOOSE)) else { return };
+        eprintln!("x"); info!("restore {pos:?} {}", list.len());
+        for tag in list.iter().filter_map(Nbt::as_compound) {
+            let vector = |key: &str| -> Option<[f64; 3]> {
+                let values: Vec<f64> = tag.list(key)?.iter().filter_map(Nbt::as_f64).collect();
+                values.try_into().ok()
+            };
+            let Some(at) = vector("Pos").filter(|p| ChunkPos::at(p[0], p[2]) == pos) else { continue };
+            let kind = match tag.string("id") {
+                Some("minecraft:item") => {
+                    let stack = tag.compound("Item").map_or(ItemStack::EMPTY, ItemStack::from_nbt);
+                    if stack.is_empty() {
+                        continue;
+                    }
+                    Kind::Item { stack, delay: tag.int("PickupDelay").unwrap_or(0) as i32 }
+                }
+                Some("minecraft:falling_block") => {
+                    let Some(state) = tag.string("State").and_then(|s| self.data.parse_state(s)) else { continue };
+                    let start = BlockPos::new(at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32);
+                    Kind::Falling { state, start }
+                }
+                Some("minecraft:tnt") => Kind::Tnt { fuse: tag.int("fuse").unwrap_or(80).max(1) as i32, owner: None },
+                Some(name) => {
+                    let Some(species) = species::by_name(name) else { continue };
+                    Kind::Mob(Box::new(Mob::restore(species, tag, &mut self.rng)))
+                }
+                None => continue,
+            };
+info!("spawn {at:?} {}", self.world.is_loaded(pos));
+            if let Some(index) = self.spawn(kind, at, vector("Motion").unwrap_or_default())
+                && let Some(entity) = self.entities.get_mut(index)
+            {
+                entity.age = tag.int("Age").unwrap_or(0).clamp(0, i64::from(i32::MAX)) as u32;
+            }
+        }
+    }
+
+    /// Raeumt Entitaeten entladener Chunks ab. Sie sind mit dem Chunk gespeichert.
+    pub fn forget_entities(&mut self, pos: ChunkPos) {
+        for index in self.tracker.entities(pos).to_vec() {
+            self.remove_entity(index);
+        }
+    }
+}

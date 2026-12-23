@@ -1,0 +1,287 @@
+//! Drehen und Spiegeln von Orten und Blockzustaenden.
+
+use rc_data::{GameData, Property};
+use rc_protocol::BlockPos;
+
+use super::shape::{FACES, HORIZONTAL, axis, clockwise, face_of, opposite};
+
+/// Drehung im Uhrzeigersinn um Vielfache von 90 Grad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turn(u8);
+
+impl Turn {
+    pub const NONE: Self = Self(0);
+    pub const RIGHT: Self = Self(1);
+    pub const HALF: Self = Self(2);
+    pub const LEFT: Self = Self(3);
+    pub const ALL: [Self; 4] = [Self::NONE, Self::RIGHT, Self::HALF, Self::LEFT];
+
+    pub const fn quarters(self) -> usize {
+        self.0 as usize
+    }
+
+    pub const fn then(self, other: Self) -> Self {
+        Self((self.0 + other.0) % 4)
+    }
+
+    pub fn face(self, face: usize) -> usize {
+        if axis(face) == 0 { face } else { (0..self.0).fold(face, |face, _| clockwise(face)) }
+    }
+
+    /// Ausdehnung nach der Drehung.
+    pub const fn size(self, [x, y, z]: [i32; 3]) -> [i32; 3] {
+        if self.0 % 2 == 0 { [x, y, z] } else { [z, y, x] }
+    }
+
+    /// Eckpunkt, von dem aus ein gedrehter Quader wieder bei `p` beginnt.
+    pub const fn anchor(self, p: BlockPos, [x, _, z]: [i32; 3]) -> BlockPos {
+        let (dx, dz) = match self.0 {
+            0 => (0, 0),
+            1 => (z - 1, 0),
+            2 => (x - 1, z - 1),
+            _ => (0, x - 1),
+        };
+        BlockPos::new(p.x + dx, p.y, p.z + dz)
+    }
+}
+
+/// Spiegelung an einer senkrechten Ebene.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flip {
+    #[default]
+    None,
+    /// Vertauscht Norden und Sueden.
+    Sides,
+    /// Vertauscht Osten und Westen.
+    Front,
+}
+
+impl Flip {
+    pub fn face(self, face: usize) -> usize {
+        match (self, axis(face)) {
+            (Self::Sides, 1) | (Self::Front, 2) => opposite(face),
+            _ => face,
+        }
+    }
+}
+
+/// Lage eines Bauteils: erst gespiegelt, dann um eine Achse gedreht.
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub flip: Flip,
+    pub turn: Turn,
+    pub pivot: [i32; 2],
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Self::from(Turn::NONE)
+    }
+}
+
+impl From<Turn> for Pose {
+    fn from(turn: Turn) -> Self {
+        Self { flip: Flip::None, turn, pivot: [0, 0] }
+    }
+}
+
+impl Pose {
+    pub const fn apply(&self, p: BlockPos) -> BlockPos {
+        let (x, z) = match self.flip {
+            Flip::None => (p.x, p.z),
+            Flip::Sides => (p.x, -p.z),
+            Flip::Front => (-p.x, p.z),
+        };
+        let [px, pz] = self.pivot;
+        match self.turn.0 {
+            0 => BlockPos::new(x, p.y, z),
+            1 => BlockPos::new(px + pz - z, p.y, pz - px + x),
+            2 => BlockPos::new(2 * px - x, p.y, 2 * pz - z),
+            _ => BlockPos::new(px - pz + z, p.y, px + pz - x),
+        }
+    }
+
+    /// Wie [`Self::apply`] fuer Punkte innerhalb eines Blocks.
+    pub fn apply_point(&self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        let (x, z) = match self.flip {
+            Flip::None => (x, z),
+            Flip::Sides => (x, 1.0 - z),
+            Flip::Front => (1.0 - x, z),
+        };
+        let [px, pz] = self.pivot.map(f64::from);
+        match self.turn.0 {
+            0 => [x, y, z],
+            1 => [px + pz + 1.0 - z, y, pz - px + x],
+            2 => [2.0 * px + 1.0 - x, y, 2.0 * pz + 1.0 - z],
+            _ => [px - pz + z, y, px + pz + 1.0 - x],
+        }
+    }
+}
+
+/// Gedrehte und gespiegelte Fassungen aller Blockzustaende.
+pub struct Turns {
+    /// Je Zustand und Vierteldrehung
+    turned: Vec<[u16; 4]>,
+    /// Je Zustand fuer `Sides` und `Front`
+    flipped: Vec<[u16; 2]>,
+}
+
+impl Turns {
+    pub fn new(data: &GameData) -> Self {
+        let states = 0..data.block_of.len() as u16;
+        Self {
+            turned: states.clone().map(|state| Turn::ALL.map(|turn| turned(data, state, turn))).collect(),
+            flipped: states.map(|state| [Flip::Sides, Flip::Front].map(|flip| flipped(data, state, flip))).collect(),
+        }
+    }
+
+    #[inline]
+    pub fn turned(&self, state: u16, turn: Turn) -> u16 {
+        self.turned[usize::from(state)][turn.quarters()]
+    }
+
+    #[inline]
+    pub fn flipped(&self, state: u16, flip: Flip) -> u16 {
+        match flip {
+            Flip::None => state,
+            Flip::Sides => self.flipped[usize::from(state)][0],
+            Flip::Front => self.flipped[usize::from(state)][1],
+        }
+    }
+}
+
+/// Haben alle Seitenangaben des Blocks andere Seiten bekommen, was wird aus dem Zustand?
+fn mapped(data: &GameData, state: u16, face: impl Fn(usize) -> usize) -> u16 {
+    let block = data.block(state);
+    let mut out = state;
+    // Diese beiden laesst das Spiel stehen, obwohl sie Seiten kennen.
+    if matches!(&*block.kind, "FireBlock" | "ChorusPlantBlock") {
+        return out;
+    }
+    for prop in &block.props {
+        let Some(value) = data.prop(state, &prop.name) else { continue };
+        match &*prop.name {
+            "facing" => {
+                if let Some(old) = face_of(value) {
+                    out = data.with(out, "facing", FACES[face(old)]);
+                }
+            }
+            "north" | "east" | "south" | "west" => {
+                if let Some(old) = face_of(&prop.name) {
+                    out = data.with(out, FACES[face(old)], value);
+                }
+            }
+            "axis" | "shape" | "orientation" => {
+                if let Some(new) = renamed(prop, value, &face) {
+                    out = data.with(out, &prop.name, new);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Uebersetzt zusammengesetzte Namen wie `ascending_north`, `south_east` oder `down_west`.
+fn renamed<'a>(prop: &'a Property, value: &str, face: &impl Fn(usize) -> usize) -> Option<&'a str> {
+    let parts: Vec<&str> = match value {
+        // Eine Achse zeigt in beide Richtungen.
+        "x" | "z" => {
+            let turned = face(if value == "x" { HORIZONTAL[1] } else { HORIZONTAL[0] });
+            return Some(if axis(turned) == 2 { "x" } else { "z" });
+        }
+        _ => value.split('_').map(|part| face_of(part).map_or(part, |old| FACES[face(old)])).collect(),
+    };
+    let matches = |name: &&Box<str>| {
+        let other: Vec<&str> = name.split('_').collect();
+        // Schienen nennen ihre beiden Enden in fester Reihenfolge.
+        other == parts || &*prop.name == "shape" && other.iter().rev().eq(parts.iter())
+    };
+    prop.values.iter().find(matches).map(|name| &**name)
+}
+
+fn turned(data: &GameData, state: u16, turn: Turn) -> u16 {
+    let out = mapped(data, state, |face| turn.face(face));
+    match data.prop(state, "rotation").and_then(|r| r.parse::<usize>().ok()) {
+        Some(rotation) => data.with(out, "rotation", &((rotation + turn.quarters() * 4) % 16).to_string()),
+        None => out,
+    }
+}
+
+fn flipped(data: &GameData, state: u16, flip: Flip) -> u16 {
+    let shape = data.prop(state, "shape").unwrap_or_default();
+    let facing = data.prop(state, "facing").and_then(face_of);
+    let turns = facing.is_some_and(|face| flip.face(face) != face);
+    let out = mapped(data, state, |face| flip.face(face));
+    match &*data.block(state).kind {
+        // Beim Spiegeln tauschen auch die Ecken einer Treppe die Seite, im Spiel allerdings nicht alle.
+        "StairBlock" | "WeatheringCopperStairBlock" if turns => {
+            let swapped = match (shape, flip) {
+                ("inner_left", Flip::Sides) => "inner_right",
+                ("inner_right", Flip::Sides) => "inner_left",
+                ("outer_left", _) => "outer_right",
+                ("outer_right", _) => "outer_left",
+                _ => shape,
+            };
+            data.with(out, "shape", swapped)
+        }
+        "AnvilBlock" => state,
+        "DoorBlock" | "WeatheringCopperDoorBlock" => {
+            data.with(out, "hinge", if data.prop(state, "hinge") == Some("left") { "right" } else { "left" })
+        }
+        _ => match data.prop(state, "rotation").and_then(|r| r.parse::<usize>().ok()) {
+            Some(rotation) => {
+                let from = if flip == Flip::Sides { 24 } else { 16 };
+                data.with(out, "rotation", &((from - rotation) % 16).to_string())
+            }
+            None => out,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::reference::{Reference, game_data};
+    use super::*;
+
+    #[test]
+    fn four_quarters_lead_back() {
+        let pose = |turn| Pose { flip: Flip::None, turn, pivot: [3, -2] };
+        let p = BlockPos::new(7, 5, 11);
+        assert_eq!((0..4).fold(p, |p, _| pose(Turn::RIGHT).apply(p)), p);
+        assert_eq!(pose(Turn::LEFT).apply(pose(Turn::RIGHT).apply(p)), p);
+        assert_eq!(pose(Turn::HALF).apply(p), pose(Turn::RIGHT).apply(pose(Turn::RIGHT).apply(p)));
+    }
+
+    /// Vergleicht alle Zustaende mit dem Spiel.
+    #[test]
+    #[ignore = "braucht Vergleichswerte aus dem Spiel"]
+    fn reference_turns() {
+        let reference = Reference::load("RUSTCRAFT_REFERENCE");
+        let data = game_data();
+        let turns = Turns::new(data);
+        let (mut wrong, mut seen) = (0, Vec::new());
+        let names = ["turn/NONE", "turn/CLOCKWISE_90", "turn/CLOCKWISE_180", "turn/COUNTERCLOCKWISE_90"];
+        let flips = [(Flip::None, "flip/NONE"), (Flip::Sides, "flip/LEFT_RIGHT"), (Flip::Front, "flip/FRONT_BACK")];
+        let mut check = |name: &str, own: &dyn Fn(u16) -> u16| {
+            for (state, expected) in reference.ints(name).iter().enumerate() {
+                let (state, expected) = (state as u16, *expected as u16);
+                if own(state) != expected {
+                    wrong += 1;
+                    if !seen.contains(&(name.to_owned(), data.block(state).kind.clone())) {
+                        seen.push((name.to_owned(), data.block(state).kind.clone()));
+                        let [from, own, expected] = [state, own(state), expected].map(|s| data.describe(s));
+                        println!("{name}: {from} -> {own} statt {expected}");
+                    }
+                }
+            }
+        };
+        for (turn, name) in Turn::ALL.into_iter().zip(names) {
+            check(name, &|state| turns.turned(state, turn));
+        }
+        for (flip, name) in flips {
+            check(name, &|state| turns.flipped(state, flip));
+        }
+        assert_eq!(wrong, 0);
+    }
+}

@@ -1,0 +1,273 @@
+//! Fertige Chunks aus unfertigen Nachbarn.
+//!
+//! Baeume und Adern reichen in Nachbarchunks hinein. Ein Chunk ist deshalb erst fertig,
+//! wenn alle neun Chunks um ihn herum bewachsen sind, und dafuer brauchen diese wiederum
+//! das Gelaende ihrer Nachbarn. Was mehrere Chunks brauchen, liegt hier, bis es niemand
+//! mehr braucht.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use parking_lot::{Mutex, MutexGuard};
+use rc_protocol::{BlockPos, Compound, Nbt};
+use rustc_hash::FxHashMap;
+
+use super::climate::{Area, Biomes};
+use super::proto::{FLOOR, MOTION, Proto, SURFACE};
+use super::shape::UP;
+use super::{HEIGHT, MIN_Y, Overworld};
+use crate::chunk::{BlockEntity, Chunk, ChunkPos, SECTIONS, Section, container_size};
+use crate::item::fill_container;
+use crate::palette::{BiomeStorage, VOLUME};
+
+/// Mehr unfertige Chunks bleiben nicht liegen.
+const MAX_SLOTS: usize = 640;
+/// Alle neun Nachbarn haben ihren Bewuchs beigetragen.
+const COMPLETE: u16 = 0x1FF;
+/// Ein Chunk und alles, was zu ihm beitraegt: so viele Chunks in jede Richtung
+const REACH: i32 = 3;
+const WIDTH: i32 = 2 * REACH + 1;
+
+#[derive(Default)]
+struct Land {
+    proto: Option<Box<Proto>>,
+    /// Nachbarn, deren Bewuchs schon enthalten ist, ein Bit je Chunk
+    grown: u16,
+    delivered: bool,
+}
+
+#[derive(Default)]
+struct Slot {
+    biomes: OnceLock<Arc<Biomes>>,
+    land: Mutex<Land>,
+    /// Hat dieser Chunk seinen Bewuchs verteilt?
+    done: Mutex<bool>,
+    used: AtomicU64,
+}
+
+pub struct Field {
+    pub world: Overworld,
+    slots: Mutex<FxHashMap<(i32, i32), Arc<Slot>>>,
+    clock: AtomicU64,
+    last: Mutex<Instant>,
+}
+
+/// Ausschnitt um einen Chunk, den ein Faden gerade bearbeitet.
+struct Window<'a> {
+    world: &'a Overworld,
+    x: i32,
+    z: i32,
+    slots: Vec<Arc<Slot>>,
+}
+
+impl Window<'_> {
+    fn slot(&self, x: i32, z: i32) -> &Slot {
+        &self.slots[((z - self.z + REACH) * WIDTH + x - self.x + REACH) as usize]
+    }
+
+    fn around(x: i32, z: i32) -> [(i32, i32); 9] {
+        std::array::from_fn(|i| (x - 1 + i as i32 % 3, z - 1 + i as i32 / 3))
+    }
+
+    fn build(&self, x: i32, z: i32) {
+        let mut land = self.slot(x, z).land.lock();
+        if land.proto.is_some() {
+            return;
+        }
+        let biomes = Self::around(x, z)
+            .map(|(x, z)| self.slot(x, z).biomes.get_or_init(|| Arc::new(self.world.biomes(x, z))).clone());
+        let area = Area::new(biomes.each_ref().map(|b| &**b), x, z, self.world.zoom);
+        land.proto = Some(Box::new(self.world.terrain(x, z, biomes[4].clone(), &area, None)));
+    }
+
+    /// Sperrt einen Chunk samt Nachbarn, immer in derselben Reihenfolge.
+    fn lock(&self, x: i32, z: i32) -> [MutexGuard<'_, Land>; 9] {
+        let places = Self::around(x, z);
+        places.iter().for_each(|(x, z)| self.build(*x, *z));
+        places.map(|(x, z)| self.slot(x, z).land.lock())
+    }
+
+    fn protos<'g>(guards: &'g mut [MutexGuard<'_, Land>; 9]) -> [&'g mut Proto; 9] {
+        guards.each_mut().map(|land| &mut **land.proto.as_mut().expect("eben gebaut"))
+    }
+
+    fn grow(&self, x: i32, z: i32) {
+        let mut done = self.slot(x, z).done.lock();
+        if !*done {
+            let mut guards = self.lock(x, z);
+            self.world.decorate(Self::protos(&mut guards), |_, _, _, _| ());
+            // Vom Nachbarn aus gesehen liegt dieser Chunk auf der anderen Seite.
+            guards.iter_mut().enumerate().for_each(|(i, land)| land.grown |= 1 << (8 - i));
+            *done = true;
+        }
+    }
+
+    /// Bringt den mittleren Chunk zu Ende. `None`, wenn ihm Bewuchs entgangen ist, weil
+    /// er zwischendurch verworfen und neu gebaut wurde.
+    fn finish<T>(&self, read: impl FnOnce(&Proto) -> T) -> Option<T> {
+        let (x, z) = (self.x, self.z);
+        Self::around(x, z).iter().for_each(|(x, z)| self.grow(*x, *z));
+        let mut guards = self.lock(x, z);
+        if guards[4].grown != COMPLETE {
+            return None;
+        }
+        if !guards[4].delivered {
+            guards[4].delivered = true;
+            self.world.settle(Self::protos(&mut guards));
+        }
+        Some(read(guards[4].proto.as_ref()?))
+    }
+}
+
+impl Field {
+    pub fn new(world: Overworld) -> Self {
+        Self { world, slots: Mutex::default(), clock: AtomicU64::new(0), last: Mutex::new(Instant::now()) }
+    }
+
+    fn window(&self, x: i32, z: i32, own: bool) -> Window<'_> {
+        let places = (-REACH..=REACH).flat_map(|dz| (-REACH..=REACH).map(move |dx| (x + dx, z + dz)));
+        let slots = if own {
+            places.map(|_| Arc::default()).collect()
+        } else {
+            let now = self.clock.fetch_add(1, Ordering::Relaxed);
+            let mut slots = self.slots.lock();
+            let take = |place| {
+                let slot = slots.entry(place).or_default().clone();
+                slot.used.store(now, Ordering::Relaxed);
+                slot
+            };
+            let taken = places.map(take).collect();
+            if slots.len() > MAX_SLOTS {
+                let mut ages: Vec<u64> = slots.values().map(|slot| slot.used.load(Ordering::Relaxed)).collect();
+                let (_, limit, _) = ages.select_nth_unstable(MAX_SLOTS / 4);
+                let limit = *limit;
+                slots.retain(|_, slot| slot.used.load(Ordering::Relaxed) > limit);
+            }
+            taken
+        };
+        Window { world: &self.world, x, z, slots }
+    }
+
+    /// Liest einen fertigen Chunk.
+    fn finished<T>(&self, x: i32, z: i32, mut read: impl FnMut(&Proto) -> T) -> T {
+        *self.last.lock() = Instant::now();
+        let window = self.window(x, z, false);
+        let result = window.finish(&mut read).or_else(|| self.window(x, z, true).finish(&mut read));
+        self.forget_around(x, z);
+        result.expect("ein eigener Ausschnitt ist immer vollstaendig")
+    }
+
+    /// Verwirft Chunks, deren Nachbarn alle fertig sind.
+    fn forget_around(&self, x: i32, z: i32) {
+        let mut slots = self.slots.lock();
+        let delivered = |slots: &FxHashMap<(i32, i32), Arc<Slot>>, place: &(i32, i32)| {
+            slots.get(place).is_none_or(|slot| slot.land.try_lock().is_some_and(|land| land.delivered))
+        };
+        for (x, z) in Window::around(x, z) {
+            if slots.contains_key(&(x, z)) && Window::around(x, z).iter().all(|place| delivered(&slots, place)) {
+                slots.remove(&(x, z));
+            }
+        }
+    }
+
+    /// Gibt den Zwischenspeicher frei, wenn laenger nichts zu erzeugen war.
+    pub fn rest(&self) {
+        if self.last.lock().elapsed() > Duration::from_secs(10) {
+            let slots = std::mem::take(&mut *self.slots.lock());
+            drop(slots);
+            self.world.forget_contexts();
+        }
+    }
+
+    pub fn chunk(&self, pos: ChunkPos) -> Chunk {
+        self.finished(pos.x, pos.z, |proto| self.convert(pos, proto))
+    }
+
+    fn convert(&self, pos: ChunkPos, proto: &Proto) -> Chunk {
+        let data = self.world.tables.data;
+        let sections: [Arc<Section>; SECTIONS] = std::array::from_fn(|section| {
+            let mut states = [0; VOLUME];
+            for (column, blocks) in proto.blocks.chunks_exact(HEIGHT as usize).enumerate() {
+                for (y, state) in blocks[section * 16..][..16].iter().enumerate() {
+                    states[y << 8 | column] = *state;
+                }
+            }
+            let biome = |i: usize| {
+                let [x, y, z] = [i & 3, section * 4 + (i >> 4), i >> 2 & 3].map(|v| v as i32);
+                proto.biomes[super::climate::cell(x, y, z)]
+            };
+            Arc::new(Section::from_states(data, &states, BiomeStorage::from_array(std::array::from_fn(biome))))
+        });
+        let mut chunk = Chunk::new(pos, sections);
+        chunk.rebuild_heights(data);
+        let place = |index: u32| {
+            let (column, y) = (index as i32 / HEIGHT, index as i32 % HEIGHT + MIN_Y);
+            BlockPos::new(pos.x * 16 + (column & 15), y, pos.z * 16 + (column >> 4))
+        };
+        for (index, content) in &proto.entities {
+            let p = place(*index);
+            let name = data.block(proto.blocks[*index as usize]).short_name();
+            let entity = match (content.string("LootTable"), container_size(name)) {
+                (Some(table), Some(size)) => {
+                    let seed = content.int("LootTableSeed").unwrap_or(0);
+                    let biome = proto.biomes[super::climate::cell(p.x >> 2 & 3, p.y - MIN_Y >> 2, p.z >> 2 & 3)];
+                    let biome = data.registry_name("minecraft:worldgen/biome", i32::from(biome)).unwrap_or_default();
+                    BlockEntity::Container(fill_container(data, table, seed, size, biome))
+                }
+                _ => BlockEntity::from_nbt(name, content.clone()),
+            };
+            chunk.block_entities.insert(Chunk::entity_key(p), entity);
+        }
+        let ticks = |places: &[u32]| -> Vec<Nbt> {
+            let tick = |p: BlockPos| Compound::new().with("t", 1).with("x", p.x).with("y", p.y).with("z", p.z);
+            places.iter().map(|index| tick(place(*index)).into()).collect()
+        };
+        let mut extra = Compound::new();
+        for (key, places) in [("fluid_ticks", &proto.flows), ("block_ticks", &proto.wakes)] {
+            if !places.is_empty() {
+                extra.put(key, ticks(places));
+            }
+        }
+        chunk.extra = (!extra.0.is_empty()).then(|| Arc::new(extra));
+        chunk
+    }
+
+    /// Einstiegspunkt: der erste trockene Platz in den Chunks um den Ursprung der Welt.
+    pub fn find_spawn(&self) -> BlockPos {
+        let (cx, cz) = self.world.origin();
+        let (mut x, mut z, mut dx, mut dz) = (0i32, 0i32, 0, -1);
+        for _ in 0..121 {
+            if let Some(p) = self.finished(cx + x, cz + z, |proto| self.dry_place(proto)) {
+                return p;
+            }
+            if x == z || x < 0 && x == -z || x > 0 && x == 1 - z {
+                (dx, dz) = (-dz, dx);
+            }
+            (x, z) = (x + dx, z + dz);
+        }
+        let y = self.finished(cx, cz, |proto| proto.height(SURFACE, 8, 8));
+        BlockPos::new(cx * 16 + 8, y, cz * 16 + 8)
+    }
+
+    fn dry_place(&self, proto: &Proto) -> Option<BlockPos> {
+        let tables = &self.world.tables;
+        let columns = (0..16).flat_map(|x| (0..16).map(move |z| (x, z)));
+        columns.into_iter().find_map(|(x, z)| {
+            let [top, surface, floor] = [MOTION, SURFACE, FLOOR].map(|map| proto.height(map, x, z));
+            if top <= MIN_Y || surface <= top && surface > floor {
+                return None;
+            }
+            for y in (MIN_Y..=top.min(MIN_Y + HEIGHT - 1)).rev() {
+                let state = proto.get(x, y, z);
+                if tables.data.fluid[usize::from(state)] != 0 {
+                    return None;
+                }
+                if tables.full_face(state, UP) {
+                    return Some(BlockPos::new(proto.x * 16 + x, y + 1, proto.z * 16 + z));
+                }
+            }
+            None
+        })
+    }
+}

@@ -1,0 +1,8 @@
+/target
+# Aus der eigenen Spielinstallation abgeleitet, nicht weitergeben
+/data
+# Rechnerspezifische Toolchain-Einstellungen
+/.cargo
+# Laufzeitdaten des Servers
+/run
+/.idea

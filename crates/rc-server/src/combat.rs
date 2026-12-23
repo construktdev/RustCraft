@@ -1,0 +1,665 @@
+//! Kampf, Schaden, Tod und Explosionen.
+
+use rc_protocol::{BlockPos, Text};
+use rc_world::{ChunkPos, ItemStack};
+use rustc_hash::FxHashSet;
+
+use crate::effects::Effects;
+use crate::entity::Kind;
+use crate::inventory::{ARMOR, OFFHAND};
+use crate::mobs::Foe;
+use crate::motion::Aabb;
+use crate::packets::{self, sound};
+use crate::play::Aim;
+use crate::player::{GameMode, MAX_HEALTH, Player};
+use crate::server::Server;
+use crate::world::Pid;
+
+/// Zuschlag auf die Reichweite von Angriffen, da beide Spieler sich weiterbewegen
+const REACH_TOLERANCE: f64 = 1.5;
+/// So lange schuetzt ein Treffer vor weiteren, Ticks
+const PROTECTED: u64 = 10;
+/// So lange gilt ein Angreifer noch als Mitverursacher, Ticks
+const BLAME: u64 = 100;
+
+/// Wer getroffen wird: ein Spieler oder ein anderes Wesen
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Player(Pid),
+    Mob(usize),
+}
+
+impl Server {
+    pub fn is_alive(&self, pid: Pid) -> bool {
+        self.players.get(pid).is_some_and(Player::alive)
+    }
+
+    // ---- Angriff ---------------------------------------------------------------------
+
+    /// Fuehrt einen Treffer gegen Spieler oder Wesen aus.
+    pub fn strike(&mut self, target: Mark, kind: &str, amount: f32, by: Pid) -> bool {
+        match target {
+            Mark::Player(victim) => self.hurt(victim, kind, amount, Some(by)),
+            Mark::Mob(index) => {
+                let source = self.players.get(by).map(|p| p.entity);
+                self.hurt_mob(index, kind, amount, source)
+            }
+        }
+    }
+
+    pub fn attack(&mut self, pid: Pid, target: i32) {
+        let victim = match self.entities.by_id(target) {
+            Some(index) => Mark::Mob(index),
+            None => match self.players.by_entity(target).filter(|v| *v != pid) {
+                Some(victim) => Mark::Player(victim),
+                None => return,
+            },
+        };
+        let me = &self.players[pid];
+        let (body, cell, foul) = match victim {
+            Mark::Player(victim) => {
+                let them = &self.players[victim];
+                if !them.alive() || !(self.config.pvp && self.level.rules.pvp) {
+                    return;
+                }
+                (them.body(), them.cell, 0.0)
+            }
+            Mark::Mob(index) => {
+                let Some(entity) = self.entities.get(index) else { return };
+                let Kind::Mob(mob) = &entity.kind else { return };
+                if !mob.alive() {
+                    return;
+                }
+                // Bann und Nemesis der Gliederfuesser
+                let weapon = me.hand(false);
+                let smite = if mob.species.undead { me.enchantment(weapon, "smite") } else { 0 };
+                let bane = if mob.species.arthropod { me.enchantment(weapon, "bane_of_arthropods") } else { 0 };
+                (entity.body(), Some(entity.cell), 2.5 * (smite + bane) as f32)
+            }
+        };
+        let reach = if me.mode == GameMode::Creative { 5.0 } else { 3.0 } + REACH_TOLERANCE;
+        if !me.present() || body.distance(me.eyes()) > reach {
+            return;
+        }
+        if let Mark::Player(victim) = victim {
+            let mut allowed = true;
+            self.with_plugins(|plugin, server| allowed &= plugin.on_attack(server, pid, victim));
+            if !allowed || !self.is_alive(pid) || !self.is_alive(victim) {
+                return;
+            }
+        }
+
+        let tick = self.world.tick;
+        let me = &self.players[pid];
+        let weapon = me.hand(false).clone();
+        let info = self.data.item(weapon.id);
+        let name = info.short_name();
+        let armed = !weapon.is_empty();
+        let (extra, speed) = if armed { (info.attack_damage, info.attack_speed) } else { (0.0, 0.0) };
+        let force = me.affected("attack_damage", f64::from(1.0 + extra)).max(0.0) as f32;
+        let delay = 20.0 / (me.affected("attack_speed", f64::from(4.0 + speed)) as f32).max(0.1);
+        let charge = (((tick - me.last_attack.min(tick)) as f32 + 0.5) / delay).clamp(0.0, 1.0);
+        let sharpness = me.enchantment(&weapon, "sharpness");
+        let bonus = if sharpness > 0 { 0.5 * sharpness as f32 + 0.5 } else { 0.0 };
+        let bonus = (bonus + foul) * charge;
+        let mut damage = force * (0.2 + charge * charge * 0.8);
+        let strong = charge > 0.9;
+        let feet = self.world.block(me.block());
+        let floating = self.data.fluid[usize::from(feet)] != 0 || self.tables.of(self.data, feet).climbable;
+        let charged = strong && me.sprinting;
+        let blind = me.effects.level("blindness") > 0;
+        let critical = strong && !me.sprinting && !me.ground && me.fall > 0.0 && !floating && !blind;
+        let sweeping = strong && !charged && !critical && me.ground && name.ends_with("_sword");
+        if critical {
+            damage *= 1.5;
+        }
+        damage += bonus;
+        let knock = me.enchantment(&weapon, "knockback") + i32::from(charged);
+        let flame = me.enchantment(&weapon, "fire_aspect");
+        let edge = me.enchantment(&weapon, "sweeping_edge");
+        let (pos, yaw) = (me.pos, f64::from(me.yaw).to_radians());
+        let forward = [-yaw.sin(), yaw.cos()];
+
+        self.players[pid].last_attack = tick;
+        self.players[pid].exhaust(0.1);
+        if !self.strike(victim, "player_attack", damage, pid) {
+            self.sound("entity.player.attack.nodamage", sound::PLAYERS, pos, 1.0, 1.0);
+            return;
+        }
+        let shove = f64::from(knock) * 0.5;
+        match victim {
+            Mark::Player(victim) => {
+                if knock > 0 {
+                    self.push(victim, forward, shove);
+                }
+                if flame > 0
+                    && self.level.rules.fire_damage
+                    && let Some(them) = self.players.get_mut(victim)
+                {
+                    them.fire = them.fire.max(flame * 80);
+                }
+            }
+            Mark::Mob(index) => {
+                if knock > 0 {
+                    self.push_mob(index, forward, shove);
+                }
+                if flame > 0 {
+                    self.ignite_mob(index, flame * 80);
+                }
+            }
+        }
+        let effect = match () {
+            () if charged => "knockback",
+            () if critical => "crit",
+            () if sweeping => "sweep",
+            () if strong => "strong",
+            () => "weak",
+        };
+        self.sound(&format!("entity.player.attack.{effect}"), sound::PLAYERS, pos, 1.0, 1.0);
+        if let Some(cell) = cell {
+            for kind in [critical.then_some(1), (bonus > 0.0).then_some(2)].into_iter().flatten() {
+                self.tracker.emit(cell, &packets::animate(target, kind));
+            }
+        }
+        if sweeping {
+            let area = body.grown([1.0, 0.25, 1.0]);
+            let splash = 1.0 + damage * edge as f32 / (edge + 1) as f32;
+            for other in self.players_near(area) {
+                let near = |p: &Player| (0..3).map(|i| (p.pos[i] - pos[i]).powi(2)).sum::<f64>() < 9.0;
+                let duel = self.config.pvp && self.level.rules.pvp;
+                if duel && other != pid && victim != Mark::Player(other) && near(&self.players[other]) {
+                    self.hurt(other, "player_attack", splash, Some(pid));
+                }
+            }
+            for other in self.mobs_near(area) {
+                if victim != Mark::Mob(other) {
+                    self.strike(Mark::Mob(other), "player_attack", splash, pid);
+                }
+            }
+        }
+        if self.players.get(pid).is_some() {
+            // Waffen nutzen sich um 1 ab, zweckentfremdete Werkzeuge um 2.
+            let made_for_it = name.ends_with("_sword") || name.ends_with("_spear") || info.tool.is_none();
+            self.wear_hand(pid, false, if made_for_it { 1 } else { 2 });
+        }
+    }
+
+    /// Lebende Spieler, deren Koerper diesen Bereich beruehrt.
+    pub fn players_near(&self, area: Aabb) -> Vec<Pid> {
+        let (low, high) =
+            (ChunkPos::at(area.min[0] - 1.0, area.min[2] - 1.0), ChunkPos::at(area.max[0] + 1.0, area.max[2] + 1.0));
+        let mut out = Vec::new();
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let here = self.tracker.players(ChunkPos::new(x, z)).iter().copied();
+                out.extend(
+                    here.filter(|pid| self.players.get(*pid).is_some_and(|p| p.present() && p.body().touches(&area))),
+                );
+            }
+        }
+        out
+    }
+
+    /// Stoesst einen Spieler in eine waagerechte Richtung. Verschickt wird am Tickende.
+    pub fn push(&mut self, pid: Pid, direction: [f64; 2], strength: f64) {
+        let Some(player) = self.players.get_mut(pid) else { return };
+        let armor = player.items[ARMOR..ARMOR + 4].iter();
+        let heavy =
+            armor.filter(|i| !i.is_empty() && self.data.item(i.id).short_name().starts_with("netherite")).count();
+        let strength = strength * (1.0 - heavy as f64 * 0.1);
+        let length = direction[0].hypot(direction[1]);
+        if strength <= 0.0 || length < 1e-6 {
+            return;
+        }
+        let old = player.impulse.unwrap_or([0.0; 3]);
+        let rise = if player.ground { (old[1] / 2.0 + strength).min(0.4) } else { old[1] };
+        player.impulse = Some([
+            old[0] / 2.0 + direction[0] / length * strength,
+            rise,
+            old[2] / 2.0 + direction[1] / length * strength,
+        ]);
+    }
+
+    // ---- Schaden ---------------------------------------------------------------------
+
+    pub fn damage_type(&self, kind: &str) -> i32 {
+        self.data.registry_id("minecraft:damage_type", &format!("minecraft:{kind}")).unwrap_or(0)
+    }
+
+    /// Faengt der Schild einen Angriff aus dieser Richtung ab?
+    fn shielded(&self, pid: Pid, from: [f64; 3]) -> bool {
+        let player = &self.players[pid];
+        let Some((since, _)) = player.blocking else { return false };
+        if self.world.tick < since + 5 {
+            return false;
+        }
+        let yaw = f64::from(player.yaw).to_radians();
+        let (dx, dz) = (from[0] - player.pos[0], from[2] - player.pos[2]);
+        dx * -yaw.sin() + dz * yaw.cos() > 0.0
+    }
+
+    /// Fuegt Schaden zu. `false`, wenn er wirkungslos blieb.
+    pub fn hurt(&mut self, pid: Pid, kind: &str, amount: f32, attacker: Option<Pid>) -> bool {
+        self.hurt_by(pid, kind, amount, attacker, None)
+    }
+
+    /// Wie [`Self::hurt`], `foe` ist ein Angreifer, der kein Spieler ist.
+    pub fn hurt_by(&mut self, pid: Pid, kind: &str, amount: f32, attacker: Option<Pid>, foe: Option<Foe>) -> bool {
+        let tick = self.world.tick;
+        let Some(player) = self.players.get(pid) else { return false };
+        // Der Leere und dem Befehl /kill entkommt auch der Kreativmodus nicht.
+        let absolute = kind == "generic_kill" || kind == "out_of_world" && player.mode != GameMode::Spectator;
+        if !player.alive() || !(absolute || player.mode.mortal()) || amount.is_nan() || amount <= 0.0 {
+            return false;
+        }
+        let id = self.damage_type(kind);
+        let is = |tag: &str| self.data.tag("minecraft:damage_type", &format!("minecraft:{tag}")).contains(&id);
+        let (piercing, fire) = (is("bypasses_armor"), is("is_fire"));
+        let (blast, fall, shot) = (is("is_explosion"), is("is_fall"), is("is_projectile"));
+        if fire && player.effects.level("fire_resistance") > 0 {
+            return false;
+        }
+        let recent = tick < player.last_hurt + PROTECTED;
+        if recent && amount <= player.last_damage && !absolute {
+            return false;
+        }
+        let source = attacker.and_then(|a| self.players.get(a)).map(|a| (a.pos, a.entity, Some(a.name().to_owned())));
+        let source = source.or(foe.map(|foe| (foe.pos, foe.id, None)));
+        if let Some((from, ..)) = source
+            && !is("bypasses_shield")
+            && self.shielded(pid, from)
+        {
+            let (at, pitch) = (self.players[pid].pos, 0.8 + self.rng.f32() * 0.4);
+            self.sound("item.shield.block", sound::PLAYERS, at, 1.0, pitch);
+            let offhand = self.players[pid].blocking.is_some_and(|(_, offhand)| offhand);
+            if amount >= 3.0 {
+                self.wear_hand(pid, offhand, 1 + amount as i32);
+            }
+            return false;
+        }
+
+        let resistible = !absolute && !is("bypasses_effects") && !is("bypasses_resistance");
+        let enchanted = !absolute && !is("bypasses_effects") && !is("bypasses_enchantments");
+        let player = &mut self.players[pid];
+        let mut damage = if recent { amount - player.last_damage } else { amount };
+        if !piercing {
+            let (armor, toughness) = player.armor_points(self.data);
+            let effective = (armor - damage / (2.0 + toughness / 4.0)).clamp(armor * 0.2, 20.0);
+            let wear = (damage / 4.0).max(1.0) as i32;
+            damage *= 1.0 - effective / 25.0;
+            for slot in ARMOR..ARMOR + 4 {
+                let unbreaking = player.enchantment(&player.items[slot], "unbreaking").max(0) as f32;
+                // Ruestung profitiert schwaecher von Haltbarkeit als Werkzeug.
+                let chance = 0.6 + 0.4 / (unbreaking + 1.0);
+                let wear = (0..wear).filter(|_| self.rng.f32() < chance).count() as i32;
+                if player.items[slot].wear(self.data, wear)
+                    && let Some(cell) = player.cell
+                {
+                    // 49 Kopf, 50 Brust, 51 Beine, 52 Fuesse
+                    let event = 49 + (slot - ARMOR) as u8;
+                    self.tracker.emit(cell, &packets::entity_event(player.entity, event));
+                }
+            }
+        }
+        if resistible {
+            damage *= (5 - player.effects.level("resistance").min(5)) as f32 / 5.0;
+        }
+        if enchanted {
+            let guard: i32 = player.items[ARMOR..ARMOR + 4]
+                .iter()
+                .map(|item| {
+                    player.enchantment(item, "protection")
+                        + if fall { 3 * player.enchantment(item, "feather_falling") } else { 0 }
+                        + if fire { 2 * player.enchantment(item, "fire_protection") } else { 0 }
+                        + if blast { 2 * player.enchantment(item, "blast_protection") } else { 0 }
+                        + if shot { 2 * player.enchantment(item, "projectile_protection") } else { 0 }
+                })
+                .sum();
+            damage *= 1.0 - guard.clamp(0, 20) as f32 / 25.0;
+        }
+
+        player.last_damage = amount;
+        player.exhaust(self.data.damage.get(id as usize).map_or(0.0, |(_, exhaustion)| *exhaustion));
+        if let Some((_, _, Some(name))) = &source {
+            player.last_attacker = Some((name.clone(), tick));
+        }
+        // Zusaetzliche Herzen fangen den Schaden zuerst ab.
+        let soaked = damage.min(player.absorption);
+        player.absorption -= soaked;
+        player.health = (player.health - (damage - soaked)).max(0.0);
+        let (entity, pos, yaw, dying) = (player.entity, player.pos, player.yaw, player.health <= 0.0);
+        if !recent {
+            player.last_hurt = tick;
+            let direction = source.as_ref().map(|(from, ..)| [pos[0] - from[0], pos[2] - from[2]]);
+            let angle = direction.map_or(0.0, |[x, z]| (-z).atan2(-x).to_degrees() as f32 - yaw);
+            player.out.send(packets::hurt_animation(entity, angle));
+            if let Some(cell) = player.cell {
+                let cause = source.as_ref().map(|(_, entity, _)| *entity);
+                self.tracker.emit(cell, &packets::damage(entity, id, cause));
+            }
+            if let Some(direction) = direction {
+                self.push(pid, direction, 0.4);
+            }
+        }
+        if dying {
+            self.die(pid, kind, attacker, foe);
+        } else if self.players[pid].sleeping.is_some() {
+            self.wake(pid);
+        }
+        true
+    }
+
+    fn death_message(&self, pid: Pid, kind: &str, attacker: Option<Pid>, foe: Option<Foe>) -> Text {
+        let player = &self.players[pid];
+        let name = |name: &str| Text::new(name);
+        let id = self.data.damage.get(self.damage_type(kind) as usize).map_or("generic", |(message, _)| message);
+        if let Some(killer) = attacker.and_then(|a| self.players.get(a)) {
+            return Text::translate(&format!("death.attack.{id}"), vec![name(player.name()), name(killer.name())]);
+        }
+        if let Some(foe) = foe {
+            let foe = Text::translate(&format!("entity.minecraft.{}", foe.name), Vec::new());
+            return Text::translate(&format!("death.attack.{id}"), vec![name(player.name()), foe]);
+        }
+        // Ohne direkten Verursacher zaehlt, wer kurz zuvor angegriffen hat.
+        let blamed = player.last_attacker.as_ref().filter(|(_, at)| self.world.tick < at + BLAME);
+        match blamed.filter(|(other, _)| other != player.name()) {
+            Some((other, _)) => {
+                Text::translate(&format!("death.attack.{id}.player"), vec![name(player.name()), name(other)])
+            }
+            None => {
+                let id = id.strip_suffix(".player").unwrap_or(id);
+                Text::translate(&format!("death.attack.{id}"), vec![name(player.name())])
+            }
+        }
+    }
+
+    fn die(&mut self, pid: Pid, kind: &str, attacker: Option<Pid>, foe: Option<Foe>) {
+        let message = self.death_message(pid, kind, attacker, foe);
+        let player = &mut self.players[pid];
+        player.dead = Some(self.world.tick);
+        player.health = 0.0;
+        (player.fire, player.fall, player.impulse) = (0, 0.0, None);
+        (player.effects, player.absorption) = (Effects::default(), 0.0);
+        self.wake(pid);
+        self.stop_digging(pid);
+        self.stop_consuming(pid);
+        self.close_window(pid, true);
+        self.with_plugins(|plugin, server| plugin.on_death(server, pid, attacker));
+        if self.players.get(pid).is_none() {
+            return;
+        }
+        if !self.level.rules.keep_inventory {
+            self.drop_belongings(pid, attacker);
+        }
+        let player = &mut self.players[pid];
+        let entity = player.entity;
+        let shown = if self.level.rules.show_death_messages { message.clone() } else { Text::default() };
+        player.out.send(packets::combat_kill(entity, &shown));
+        let metadata = player.metadata();
+        if let Some(cell) = player.cell {
+            self.tracker.emit(cell, &packets::entity_event(entity, 3));
+        }
+        self.tracker.emit_from(&mut self.players, pid, &metadata);
+        let killer = attacker.and_then(|a| self.players.get(a)).map(|a| a.name().to_owned());
+        let blamed = killer.or(foe.map(|foe| foe.name.to_owned())).map(|name| format!(", Gegner: {name}"));
+        info!("{} ist gestorben ({kind}{})", self.players[pid].name(), blamed.unwrap_or_default());
+        if self.level.rules.show_death_messages {
+            // Den fertigen Satz bildet jeder Client in seiner Sprache.
+            self.broadcast(&packets::system_chat(&message, false));
+        }
+    }
+
+    /// Verstreut das Inventar. Die Erfahrung geht zum Teil an den Gegner.
+    fn drop_belongings(&mut self, pid: Pid, attacker: Option<Pid>) {
+        let player = &mut self.players[pid];
+        let [x, y, z] = player.pos;
+        let items: Vec<ItemStack> = player.items[ARMOR..=OFFHAND].iter_mut().map(std::mem::take).collect();
+        let bounty = (player.xp_level * 7).min(100);
+        (player.xp_level, player.xp_progress, player.xp_total) = (0, 0.0, 0);
+        player.out.send(packets::experience(0.0, 0, 0));
+        for item in items.into_iter().filter(|i| !i.is_empty()) {
+            if item.enchantments().iter().any(|(name, _)| *name == "minecraft:vanishing_curse") {
+                continue;
+            }
+            let (speed, angle) = (self.rng.f64() * 0.5, self.rng.f64() * std::f64::consts::TAU);
+            let velocity = [-angle.sin() * speed, 0.2, angle.cos() * speed];
+            self.spawn(Kind::Item { stack: item, delay: 40 }, [x, y + 1.32, z], velocity);
+        }
+        if let Some(killer) = attacker.filter(|a| self.players.get(*a).is_some()) {
+            self.give_experience(killer, bounty);
+        }
+    }
+
+    pub fn respawn(&mut self, pid: Pid) {
+        let player = &self.players[pid];
+        if player.alive() {
+            return;
+        }
+        let bed = player.respawn;
+        let pos = self.spawn_position(bed);
+        let yaw = self.level.spawn_yaw;
+        let lost = bed.is_some_and(|bed| self.beside_bed(bed).is_none() && self.world.is_loaded(ChunkPos::of(bed)));
+        let hardcore = self.level.hardcore;
+        let player = &mut self.players[pid];
+        player.dead = None;
+        (player.health, player.food, player.saturation, player.exhaustion) = (MAX_HEALTH, 20, 5.0, 0.0);
+        (player.air, player.fire, player.fall, player.food_timer) = (crate::player::MAX_AIR, 0, 0.0, 0);
+        (player.last_hurt, player.last_attacker, player.sprinting) = (0, None, false);
+        if hardcore {
+            player.mode = GameMode::Spectator;
+            player.flying = true;
+        }
+        if lost {
+            player.respawn = None;
+            player.message(Text::translate("block.minecraft.spawn.not_valid", Vec::new()));
+        }
+        self.send_respawn(pid);
+        self.teleport(pid, pos, yaw, 0.0);
+        let abilities = self.players[pid].abilities();
+        self.players[pid].out.send(abilities);
+        self.refresh_player(pid);
+        if hardcore {
+            let mut packet = packets::info_update(4, 1);
+            rc_protocol::Write::uuid(&mut packet, self.players[pid].profile.id);
+            rc_protocol::Write::varint(&mut packet, GameMode::Spectator as i32);
+            self.broadcast(&packet);
+        }
+    }
+
+    // ---- Erfahrung -------------------------------------------------------------------
+
+    pub fn give_experience(&mut self, pid: Pid, amount: i32) {
+        let Some(player) = self.players.get_mut(pid) else { return };
+        if amount <= 0 {
+            return;
+        }
+        player.xp_total = player.xp_total.saturating_add(amount);
+        let mut points = player.xp_progress * level_cost(player.xp_level) as f32 + amount as f32;
+        while points >= level_cost(player.xp_level) as f32 {
+            points -= level_cost(player.xp_level) as f32;
+            player.xp_level += 1;
+        }
+        player.xp_progress = points / level_cost(player.xp_level) as f32;
+        let packet = packets::experience(player.xp_progress, player.xp_level, player.xp_total);
+        player.out.send(packet);
+        let (pos, pitch) = (player.pos, 0.55 + self.rng.f32() * 0.7);
+        self.sound("entity.experience_orb.pickup", sound::PLAYERS, pos, 0.1, pitch);
+    }
+
+    // ---- Explosionen -----------------------------------------------------------------
+
+    /// Sprengt Bloecke weg und verletzt alles in der Naehe.
+    pub fn explode(&mut self, center: [f64; 3], power: f32, owner: Option<String>) {
+        self.blast(center, power, owner, true, None);
+    }
+
+    /// Wie [`Self::explode`]. Ohne `breaks` bleiben alle Bloecke heil.
+    pub fn blast(&mut self, center: [f64; 3], power: f32, owner: Option<String>, breaks: bool, foe: Option<Foe>) {
+        let mut blocks = if breaks { self.blast_area(center, power) } else { Vec::new() };
+        // Zufaellige Reihenfolge, damit sich die Beute gleichmaessig verteilt.
+        for i in (1..blocks.len()).rev() {
+            blocks.swap(i, self.rng.below(i as u32 + 1) as usize);
+        }
+        self.hit_by_blast(center, power, owner.as_deref(), foe);
+        for pos in blocks {
+            let state = self.world.block(pos);
+            if self.data.block(state).short_name() == "tnt" {
+                self.world.place(pos, 0);
+                let fuse = 10 + self.rng.below(20) as i32;
+                self.ignite_tnt(pos, fuse, owner.clone());
+                continue;
+            }
+            self.world.drop_loot(pos, state, &ItemStack::EMPTY, &mut self.rng);
+            self.world.spill(pos);
+            self.world.place(pos, 0);
+        }
+    }
+
+    /// Verfolgt Strahlen vom Zentrum nach aussen, bis ihre Kraft verbraucht ist.
+    fn blast_area(&mut self, center: [f64; 3], power: f32) -> Vec<BlockPos> {
+        const EDGE: i32 = 16;
+        let mut found = FxHashSet::default();
+        for i in 0..EDGE * EDGE * EDGE {
+            let (x, y, z) = (i % EDGE, i / EDGE % EDGE, i / EDGE / EDGE);
+            if ![x, y, z].iter().any(|v| *v == 0 || *v == EDGE - 1) {
+                continue;
+            }
+            let ray = [x, y, z].map(|v| f64::from(v) / f64::from(EDGE - 1) * 2.0 - 1.0);
+            let length = ray.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let ray = ray.map(|v| v / length * 0.3);
+            let mut force = power * (0.7 + self.rng.f32() * 0.6);
+            let mut at = center;
+            while force > 0.0 {
+                let pos = BlockPos::new(at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32);
+                let Some(state) = self.world.get(pos) else { break };
+                if !self.data.is_air(state) {
+                    let resistance = if self.data.fluid[usize::from(state)] != 0 {
+                        100.0
+                    } else {
+                        self.data.block(state).resistance
+                    };
+                    force -= (resistance + 0.3) * 0.3;
+                    if force > 0.0 {
+                        found.insert(pos);
+                    }
+                }
+                at = std::array::from_fn(|i| at[i] + ray[i]);
+                force -= 0.225;
+            }
+        }
+        let mut blocks: Vec<BlockPos> = found.into_iter().collect();
+        blocks.sort_unstable_by_key(|p| (p.y, p.z, p.x));
+        blocks
+    }
+
+    /// Anteil des Koerpers, der vom Zentrum aus frei zu sehen ist.
+    fn exposure(&self, center: [f64; 3], body: Aabb) -> f64 {
+        let steps = [2.0, 3.0, 2.0];
+        let (mut open, mut total) = (0, 0);
+        for i in 0..18 {
+            let share = [i % 3, i / 9 * 2, i / 3 % 3].map(f64::from);
+            let point: [f64; 3] =
+                std::array::from_fn(|a| body.min[a] + (body.max[a] - body.min[a]) * (share[a] / steps[a]).min(1.0));
+            let delta: [f64; 3] = std::array::from_fn(|a| point[a] - center[a]);
+            let distance = delta.iter().map(|d| d * d).sum::<f64>().sqrt();
+            total += 1;
+            let blocked = distance > 1e-6
+                && self.world.raycast(center, delta.map(|d| d / distance), distance, Aim::Solid).is_some();
+            open += i32::from(!blocked);
+        }
+        f64::from(open) / f64::from(total)
+    }
+
+    fn hit_by_blast(&mut self, center: [f64; 3], power: f32, owner: Option<&str>, foe: Option<Foe>) {
+        let reach = f64::from(power) * 2.0;
+        let impact = |body: Aabb, pos: [f64; 3], server: &Self| -> f64 {
+            let distance = (0..3).map(|i| (pos[i] - center[i]).powi(2)).sum::<f64>().sqrt() / reach;
+            if distance > 1.0 { 0.0 } else { (1.0 - distance) * server.exposure(center, body) }
+        };
+        let damage = |impact: f64| ((impact * impact + impact) / 2.0 * 7.0 * reach + 1.0).floor() as f32;
+        let area = Aabb { min: center.map(|v| v - reach - 1.0), max: center.map(|v| v + reach + 1.0) };
+        let blame = owner.and_then(|name| self.players.by_name(name));
+        let cells: Vec<ChunkPos> = {
+            let (low, high) = (ChunkPos::at(area.min[0], area.min[2]), ChunkPos::at(area.max[0], area.max[2]));
+            (low.z..=high.z).flat_map(|z| (low.x..=high.x).map(move |x| ChunkPos::new(x, z))).collect()
+        };
+        for index in cells.iter().flat_map(|c| self.tracker.entities(*c).to_vec()).collect::<Vec<_>>() {
+            let Some(entity) = self.entities.get(index).filter(|e| e.body().touches(&area)) else { continue };
+            let strength = impact(entity.body(), entity.pos, self);
+            if strength <= 0.0 {
+                continue;
+            }
+            if matches!(entity.kind, Kind::Item { .. }) {
+                if damage(strength) >= 5.0 {
+                    self.remove_entity(index);
+                }
+                continue;
+            }
+            if matches!(entity.kind, Kind::Mob(_)) {
+                let source = blame.map(|pid| self.players[pid].entity).or(foe.map(|foe| foe.id));
+                self.hurt_mob(index, "explosion", damage(strength), source);
+            }
+            if let Some(entity) = self.entities.get_mut(index) {
+                let away: [f64; 3] = std::array::from_fn(|i| entity.pos[i] - center[i]);
+                let length = away.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
+                (0..3).for_each(|i| entity.velocity[i] += away[i] / length * strength);
+            }
+        }
+        let mut pushed: Vec<(Pid, [f64; 3])> = Vec::new();
+        for pid in self.players_near(area) {
+            let player = &self.players[pid];
+            let strength = impact(player.body(), player.pos, self);
+            if strength <= 0.0 {
+                continue;
+            }
+            let eyes = player.eyes();
+            let away: [f64; 3] = std::array::from_fn(|i| eyes[i] - center[i]);
+            let length = away.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
+            let flying = player.flying;
+            let kind = if owner.is_some() || foe.is_some() { "player_explosion" } else { "explosion" };
+            // Wer sich selbst sprengt, war es nicht "durch" einen Angreifer.
+            let other = blame.filter(|b| *b != pid);
+            let harm = damage(strength);
+            let harm = if foe.is_some() { self.scaled(harm) } else { harm };
+            self.hurt_by(pid, kind, harm, None, foe);
+            if let Some(name) = other.and_then(|o| self.players.get(o)).map(|p| p.name().to_owned())
+                && let Some(player) = self.players.get_mut(pid)
+            {
+                player.last_attacker = Some((name, self.world.tick));
+            }
+            if !flying {
+                pushed.push((pid, away.map(|v| v / length * strength)));
+            }
+        }
+        let far = 64.0 * 64.0;
+        let near = |p: &Player| (0..3).map(|i| (p.pos[i] - center[i]).powi(2)).sum::<f64>() < far;
+        for (pid, player) in self.players.iter_mut().filter(|(_, p)| near(p)) {
+            let knock = pushed.iter().find(|(p, _)| *p == pid).map(|(_, v)| *v);
+            if let Some(knock) = knock {
+                player.budget += 20.0 * knock.iter().map(|v| v.abs()).sum::<f64>();
+            }
+            player.out.send(packets::explosion(center, power, knock));
+        }
+    }
+}
+
+/// Punkte, die eine Stufe zur naechsten braucht.
+fn level_cost(level: i32) -> i32 {
+    match level {
+        30.. => 112 + (level - 30) * 9,
+        15.. => 37 + (level - 15) * 5,
+        _ => 7 + level * 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn experience_costs_match_the_known_totals() {
+        // Bekannte Summen: Stufe 16 braucht 352 Punkte, Stufe 30 braucht 1395.
+        assert_eq!((0..16).map(level_cost).sum::<i32>(), 352);
+        assert_eq!((0..30).map(level_cost).sum::<i32>(), 1395);
+    }
+}

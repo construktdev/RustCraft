@@ -1,0 +1,36 @@
+[package]
+name = "rc-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustcraft"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+crossbeam-channel = "0.5.17"
+memory-stats = "1.2.0"
+parking_lot = "0.12.5"
+rand = "0.10.5"
+rc-data.workspace = true
+rc-protocol.workspace = true
+rc-world.workspace = true
+rhai = { version = "1.27.0", default-features = false, features = ["std"] }
+rustc-hash = "2.1.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+socket2 = "0.6.7"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+toml = "1.2.3"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+
+[dev-dependencies]
+rc-bot = { path = "../rc-bot" }
+
+[lints]
+workspace = true

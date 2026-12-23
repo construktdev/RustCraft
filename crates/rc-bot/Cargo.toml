@@ -1,0 +1,17 @@
+[package]
+name = "rc-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Testclient und Lasttest"
+
+[dependencies]
+bytes = "1.12.2"
+rand = "0.10.5"
+rc-data.workspace = true
+rc-protocol.workspace = true
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+
+[lints]
+workspace = true

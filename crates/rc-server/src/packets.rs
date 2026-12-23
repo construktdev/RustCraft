@@ -1,0 +1,638 @@
+//! Bausteine fuer ausgehende Spielpakete. Jede Funktion liefert ID und Inhalt,
+//! gerahmt wird erst im Ausgangskorb.
+
+use bytes::BufMut;
+use rc_data::data;
+use rc_data::ids::PlayOut;
+use rc_protocol::{BlockPos, Text, Uuid, Write};
+use rc_world::{ChunkPos, ItemStack};
+
+use crate::effects::{Effect, Modifier};
+
+pub type Buf = Vec<u8>;
+
+fn ids() -> &'static PlayOut {
+    &data().packets.play_out
+}
+
+fn begin(id: i32) -> Buf {
+    let mut out = Vec::with_capacity(48);
+    out.varint(id);
+    out
+}
+
+/// Ereignisse des `game_event`-Pakets
+pub mod game {
+    pub const RAIN_START: u8 = 1;
+    pub const RAIN_STOP: u8 = 2;
+    pub const MODE: u8 = 3;
+    /// Klang beim Schuetzen nach einem Treffer
+    pub const ARROW_HIT: u8 = 6;
+    pub const RAIN_LEVEL: u8 = 7;
+    pub const THUNDER_LEVEL: u8 = 8;
+    pub const INSTANT_RESPAWN: u8 = 11;
+    /// Ohne dieses Signal bleibt der Client im Ladebildschirm.
+    pub const AWAIT_CHUNKS: u8 = 13;
+}
+
+pub mod sound {
+    pub const BLOCKS: i32 = 4;
+    pub const PLAYERS: i32 = 7;
+}
+
+pub fn game_event(kind: u8, value: f32) -> Buf {
+    let mut out = begin(ids().game_event);
+    out.put_u8(kind);
+    out.put_f32(value);
+    out
+}
+
+pub fn system_chat(text: &Text, overlay: bool) -> Buf {
+    let mut out = begin(ids().system_chat);
+    text.write(&mut out);
+    out.boolean(overlay);
+    out
+}
+
+pub fn disconnect(reason: &Text) -> Buf {
+    let mut out = begin(ids().disconnect);
+    reason.write(&mut out);
+    out
+}
+
+pub fn keep_alive(id: i64) -> Buf {
+    let mut out = begin(ids().keep_alive);
+    out.put_i64(id);
+    out
+}
+
+pub fn pong(id: i64) -> Buf {
+    let mut out = begin(ids().pong_response);
+    out.put_i64(id);
+    out
+}
+
+pub fn difficulty(level: i32) -> Buf {
+    let mut out = begin(ids().change_difficulty);
+    out.varint(level);
+    out.boolean(false);
+    out
+}
+
+pub fn abilities(flags: u8, fly_speed: f32, walk_speed: f32) -> Buf {
+    let mut out = begin(ids().player_abilities);
+    out.put_u8(flags);
+    out.put_f32(fly_speed);
+    out.put_f32(walk_speed);
+    out
+}
+
+pub fn held_slot(slot: usize) -> Buf {
+    let mut out = begin(ids().set_held_slot);
+    out.varint(slot as i32);
+    out
+}
+
+pub fn position(teleport: i32, pos: [f64; 3], yaw: f32, pitch: f32) -> Buf {
+    let mut out = begin(ids().player_position);
+    out.varint(teleport);
+    pos.iter().for_each(|v| out.put_f64(*v));
+    (0..3).for_each(|_| out.put_f64(0.0));
+    out.put_f32(yaw);
+    out.put_f32(pitch);
+    out.put_i32(0);
+    out
+}
+
+pub fn health(health: f32, food: i32, saturation: f32) -> Buf {
+    let mut out = begin(ids().set_health);
+    out.put_f32(health);
+    out.varint(food);
+    out.put_f32(saturation);
+    out
+}
+
+pub fn experience(progress: f32, level: i32, total: i32) -> Buf {
+    let mut out = begin(ids().set_experience);
+    out.put_f32(progress);
+    out.varint(level);
+    out.varint(total);
+    out
+}
+
+pub fn spawn_point(dimension: &str, pos: BlockPos, yaw: f32) -> Buf {
+    let mut out = begin(ids().set_default_spawn_position);
+    out.string(dimension);
+    out.position(pos);
+    out.put_f32(yaw);
+    out.put_f32(0.0);
+    out
+}
+
+pub fn chunk_center(pos: ChunkPos) -> Buf {
+    let mut out = begin(ids().set_chunk_cache_center);
+    out.varint(pos.x);
+    out.varint(pos.z);
+    out
+}
+
+pub fn chunk_radius(radius: i32) -> Buf {
+    let mut out = begin(ids().set_chunk_cache_radius);
+    out.varint(radius);
+    out
+}
+
+pub fn simulation_distance(distance: i32) -> Buf {
+    let mut out = begin(ids().set_simulation_distance);
+    out.varint(distance);
+    out
+}
+
+pub fn forget_chunk(pos: ChunkPos) -> Buf {
+    let mut out = begin(ids().forget_level_chunk);
+    // Der Client liest beide Werte als eine Zahl, daher zuerst z.
+    out.put_i32(pos.z);
+    out.put_i32(pos.x);
+    out
+}
+
+pub fn batch_start() -> Buf {
+    begin(ids().chunk_batch_start)
+}
+
+pub fn batch_finished(count: i32) -> Buf {
+    let mut out = begin(ids().chunk_batch_finished);
+    out.varint(count);
+    out
+}
+
+pub fn block_update(pos: BlockPos, state: u16) -> Buf {
+    let mut out = begin(ids().block_update);
+    out.position(pos);
+    out.varint(i32::from(state));
+    out
+}
+
+pub fn block_ack(sequence: i32) -> Buf {
+    let mut out = begin(ids().block_changed_ack);
+    out.varint(sequence);
+    out
+}
+
+/// Fortschritt beim Abbauen, `None` entfernt die Risse.
+pub fn block_destruction(entity: i32, pos: BlockPos, stage: Option<u8>) -> Buf {
+    let mut out = begin(ids().block_destruction);
+    out.varint(entity);
+    out.position(pos);
+    out.put_u8(stage.unwrap_or(255));
+    out
+}
+
+pub fn block_event(pos: BlockPos, action: u8, param: u8, block: u16) -> Buf {
+    let mut out = begin(ids().block_event);
+    out.position(pos);
+    out.put_u8(action);
+    out.put_u8(param);
+    out.varint(i32::from(block));
+    out
+}
+
+pub fn level_event(kind: i32, pos: BlockPos, value: i32) -> Buf {
+    let mut out = begin(ids().level_event);
+    out.put_i32(kind);
+    out.position(pos);
+    out.put_i32(value);
+    out.boolean(false);
+    out
+}
+
+pub fn sound(id: i32, category: i32, pos: [f64; 3], volume: f32, pitch: f32, seed: i64) -> Buf {
+    let mut out = begin(ids().sound);
+    out.varint(id + 1);
+    out.varint(category);
+    pos.iter().for_each(|v| out.put_i32((v * 8.0) as i32));
+    out.put_f32(volume);
+    out.put_f32(pitch);
+    out.put_i64(seed);
+    out
+}
+
+pub struct Spawn {
+    pub id: i32,
+    pub uuid: Uuid,
+    pub kind: i32,
+    pub pos: [f64; 3],
+    pub velocity: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub head: f32,
+    pub data: i32,
+}
+
+pub fn add_entity(spawn: &Spawn) -> Buf {
+    let mut out = begin(ids().add_entity);
+    out.varint(spawn.id);
+    out.uuid(spawn.uuid);
+    out.varint(spawn.kind);
+    spawn.pos.iter().for_each(|v| out.put_f64(*v));
+    let [x, y, z] = spawn.velocity;
+    out.low_precision_vec(x, y, z);
+    out.angle(spawn.pitch);
+    out.angle(spawn.yaw);
+    out.angle(spawn.head);
+    out.varint(spawn.data);
+    out
+}
+
+pub fn remove_entities(entities: &[i32]) -> Buf {
+    let mut out = begin(ids().remove_entities);
+    out.varint(entities.len() as i32);
+    entities.iter().for_each(|id| out.varint(*id));
+    out
+}
+
+pub fn entity_event(entity: i32, event: u8) -> Buf {
+    let mut out = begin(ids().entity_event);
+    out.put_i32(entity);
+    out.put_u8(event);
+    out
+}
+
+pub fn motion(entity: i32, velocity: [f64; 3]) -> Buf {
+    let mut out = begin(ids().set_entity_motion);
+    out.varint(entity);
+    out.low_precision_vec(velocity[0], velocity[1], velocity[2]);
+    out
+}
+
+pub fn swing(entity: i32, offhand: bool) -> Buf {
+    let mut out = begin(ids().swing_animation);
+    out.varint(entity);
+    out.varint(i32::from(offhand));
+    out.varint(1);
+    out.varint(6);
+    out
+}
+
+/// Druckwelle samt Klang und Partikeln, `knock` stoesst den Empfaenger weg.
+pub fn explosion(center: [f64; 3], power: f32, knock: Option<[f64; 3]>) -> Buf {
+    let mut out = begin(ids().explode);
+    center.iter().for_each(|v| out.put_f64(*v));
+    out.put_f32(power);
+    out.put_i32(0);
+    out.boolean(knock.is_some());
+    knock.iter().flatten().for_each(|v| out.put_f64(*v));
+    let id = |registry: &str, name: &str| data().registry_id(registry, name).unwrap_or(0);
+    out.varint(id("minecraft:particle_type", "minecraft:explosion_emitter"));
+    out.varint(id("minecraft:sound_event", "minecraft:entity.generic.explode") + 1);
+    // Keine Partikel fuer einzelne Bloecke, aber mit Knall
+    out.varint(0);
+    out.boolean(true);
+    out
+}
+
+/// 0 = Aufwachen, 1 = kritischer Treffer, 2 = magischer Treffer
+pub fn animate(entity: i32, kind: u8) -> Buf {
+    let mut out = begin(ids().animate);
+    out.varint(entity);
+    out.put_u8(kind);
+    out
+}
+
+pub fn damage(entity: i32, kind: i32, cause: Option<i32>) -> Buf {
+    let mut out = begin(ids().damage_event);
+    out.varint(entity);
+    out.varint(kind);
+    let cause = cause.map_or(0, |id| id + 1);
+    out.varint(cause);
+    out.varint(cause);
+    out.boolean(false);
+    out
+}
+
+pub fn hurt_animation(entity: i32, yaw: f32) -> Buf {
+    let mut out = begin(ids().hurt_animation);
+    out.varint(entity);
+    out.put_f32(yaw);
+    out
+}
+
+pub fn take_item(item: i32, collector: i32, count: i32) -> Buf {
+    let mut out = begin(ids().take_item_entity);
+    out.varint(item);
+    out.varint(collector);
+    out.varint(count);
+    out
+}
+
+pub fn combat_kill(entity: i32, message: &Text) -> Buf {
+    let mut out = begin(ids().player_combat_kill);
+    out.varint(entity);
+    message.write(&mut out);
+    out
+}
+
+/// Sichtbare Ausruestung: Haupthand, Nebenhand, Fuesse, Beine, Brust, Kopf
+pub fn equipment(entity: i32, items: &[(u8, &ItemStack)]) -> Buf {
+    let mut out = begin(ids().set_equipment);
+    out.varint(entity);
+    for (i, (slot, item)) in items.iter().enumerate() {
+        let more = if i + 1 < items.len() { 0x80 } else { 0 };
+        out.put_u8(slot | more);
+        item.write(&mut out);
+    }
+    out
+}
+
+/// Eigenschaften als Kennung, Grundwert und Zuschlaege. Die Zuschlaege bleiben getrennt,
+/// weil der Client den Grundwert fuer die Beschreibung von Gegenstaenden heranzieht.
+pub fn attributes(entity: i32, values: &[(i32, f64, Vec<Modifier>)]) -> Buf {
+    let mut out = begin(ids().update_attributes);
+    out.varint(entity);
+    out.varint(values.len() as i32);
+    for (attribute, base, modifiers) in values {
+        out.varint(*attribute);
+        out.put_f64(*base);
+        out.varint(modifiers.len() as i32);
+        for (name, amount, operation) in modifiers {
+            out.string(name);
+            out.put_f64(*amount);
+            out.varint(i32::from(*operation));
+        }
+    }
+    out
+}
+
+pub fn effect(entity: i32, effect: &Effect) -> Buf {
+    let mut out = begin(ids().update_mob_effect);
+    out.varint(entity);
+    out.varint(effect.id);
+    out.varint(i32::from(effect.level));
+    out.varint(effect.ticks);
+    out.put_u8(effect.flags());
+    out
+}
+
+pub fn remove_effect(entity: i32, id: i32) -> Buf {
+    let mut out = begin(ids().remove_mob_effect);
+    out.varint(entity);
+    out.varint(id);
+    out
+}
+
+/// Sperrt einen Gegenstand beim Client fuer einige Ticks.
+pub fn cooldown(item: &str, ticks: u32) -> Buf {
+    let mut out = begin(ids().cooldown);
+    out.string(item);
+    out.varint(ticks as i32);
+    out
+}
+
+pub fn container_content(window: i32, state: i32, slots: &[ItemStack], cursor: &ItemStack) -> Buf {
+    let mut out = begin(ids().container_set_content);
+    out.varint(window);
+    out.varint(state);
+    out.varint(slots.len() as i32);
+    slots.iter().for_each(|slot| slot.write(&mut out));
+    cursor.write(&mut out);
+    out
+}
+
+pub fn container_slot(window: i32, state: i32, slot: usize, item: &ItemStack) -> Buf {
+    let mut out = begin(ids().container_set_slot);
+    out.varint(window);
+    out.varint(state);
+    out.put_i16(slot as i16);
+    item.write(&mut out);
+    out
+}
+
+pub fn cursor_item(item: &ItemStack) -> Buf {
+    let mut out = begin(ids().set_cursor_item);
+    item.write(&mut out);
+    out
+}
+
+pub fn container_data(window: i32, property: i16, value: i16) -> Buf {
+    let mut out = begin(ids().container_set_data);
+    out.varint(window);
+    out.put_i16(property);
+    out.put_i16(value);
+    out
+}
+
+pub fn container_close(window: i32) -> Buf {
+    let mut out = begin(ids().container_close);
+    out.varint(window);
+    out
+}
+
+pub fn open_screen(window: i32, menu: i32, title: &Text) -> Buf {
+    let mut out = begin(ids().open_screen);
+    out.varint(window);
+    out.varint(menu);
+    title.write(&mut out);
+    out
+}
+
+pub fn sign_editor(pos: BlockPos, back: bool) -> Buf {
+    let mut out = begin(ids().open_sign_editor);
+    out.position(pos);
+    out.varint(i32::from(!back));
+    out
+}
+
+/// `clock` ist die Kennung der Weltuhr, `rate` ihre Geschwindigkeit (0 = steht).
+pub fn time(age: i64, clock: i32, day_time: i64, rate: f32) -> Buf {
+    let mut out = begin(ids().set_time);
+    out.put_i64(age);
+    out.varint(1);
+    out.varint(clock);
+    out.varlong(day_time);
+    out.put_f32(0.0);
+    out.put_f32(rate);
+    out
+}
+
+pub mod boss_bar {
+    pub const GREEN: i32 = 3;
+    pub const YELLOW: i32 = 4;
+    pub const RED: i32 = 2;
+}
+
+fn boss_event(id: Uuid, action: i32) -> Buf {
+    let mut out = begin(ids().boss_event);
+    out.uuid(id);
+    out.varint(action);
+    out
+}
+
+/// Zeigt eine durchgehende Leiste am oberen Bildrand, `progress` von 0 bis 1.
+pub fn boss_bar_show(id: Uuid, title: &Text, progress: f32, color: i32) -> Buf {
+    let mut out = boss_event(id, 0);
+    title.write(&mut out);
+    out.put_f32(progress);
+    out.varint(color);
+    out.varint(0);
+    out.put_u8(0);
+    out
+}
+
+pub fn boss_bar_hide(id: Uuid) -> Buf {
+    boss_event(id, 1)
+}
+
+/// Aendert Fuellung, Text und Farbe einer Leiste, die der Client schon kennt.
+pub fn boss_bar_update(id: Uuid, title: &Text, progress: f32, color: i32) -> [Buf; 3] {
+    let mut fill = boss_event(id, 2);
+    fill.put_f32(progress);
+    let mut name = boss_event(id, 3);
+    title.write(&mut name);
+    let mut style = boss_event(id, 4);
+    style.varint(color);
+    style.varint(0);
+    [fill, name, style]
+}
+
+pub fn tab_list(header: &Text, footer: &Text) -> Buf {
+    let mut out = begin(ids().tab_list);
+    header.write(&mut out);
+    footer.write(&mut out);
+    out
+}
+
+pub fn title(title: &Text, subtitle: &Text, times: [i32; 3]) -> [Buf; 3] {
+    let mut animation = begin(ids().set_titles_animation);
+    times.iter().for_each(|t| animation.put_i32(*t));
+    let mut sub = begin(ids().set_subtitle_text);
+    subtitle.write(&mut sub);
+    let mut main = begin(ids().set_title_text);
+    title.write(&mut main);
+    [animation, sub, main]
+}
+
+pub fn info_remove(players: &[Uuid]) -> Buf {
+    let mut out = begin(ids().player_info_remove);
+    out.varint(players.len() as i32);
+    players.iter().for_each(|id| out.uuid(*id));
+    out
+}
+
+/// Kopf eines `player_info_update`. Danach folgen je Spieler UUID und Felder.
+pub fn info_update(mask: u8, count: usize) -> Buf {
+    let mut out = begin(ids().player_info_update);
+    out.put_u8(mask);
+    out.varint(count as i32);
+    out
+}
+
+pub fn suggestions(id: i32, start: usize, length: usize, entries: &[String]) -> Buf {
+    let mut out = begin(ids().command_suggestions);
+    out.varint(id);
+    out.varint(start as i32);
+    out.varint(length as i32);
+    out.varint(entries.len() as i32);
+    for entry in entries {
+        out.string(entry);
+        out.boolean(false);
+    }
+    out
+}
+
+/// Schreibt Metadaten einer Entitaet. Typnummern siehe `EntityDataSerializers`.
+pub struct Meta(Buf);
+
+impl Meta {
+    pub fn new(entity: i32) -> Self {
+        let mut out = begin(ids().set_entity_data);
+        out.varint(entity);
+        Self(out)
+    }
+
+    fn entry(mut self, index: u8, kind: i32) -> Self {
+        self.0.put_u8(index);
+        self.0.varint(kind);
+        self
+    }
+
+    pub fn byte(self, index: u8, value: u8) -> Self {
+        let mut out = self.entry(index, 0);
+        out.0.put_u8(value);
+        out
+    }
+
+    pub fn varint(self, index: u8, value: i32) -> Self {
+        let mut out = self.entry(index, 1);
+        out.0.varint(value);
+        out
+    }
+
+    /// Zahl mit eigener Uebertragungsart, etwa ein Eintrag einer Registry
+    pub fn raw(self, index: u8, form: i32, value: i32) -> Self {
+        let mut out = self.entry(index, form);
+        out.0.varint(value);
+        out
+    }
+
+    pub fn float(self, index: u8, value: f32) -> Self {
+        let mut out = self.entry(index, 3);
+        out.0.put_f32(value);
+        out
+    }
+
+    pub fn item(self, index: u8, value: &ItemStack) -> Self {
+        let mut out = self.entry(index, 7);
+        value.write(&mut out.0);
+        out
+    }
+
+    pub fn position(self, index: u8, value: BlockPos) -> Self {
+        let mut out = self.entry(index, 10);
+        out.0.position(value);
+        out
+    }
+
+    pub fn optional_position(self, index: u8, value: Option<BlockPos>) -> Self {
+        let mut out = self.entry(index, 11);
+        out.0.boolean(value.is_some());
+        if let Some(pos) = value {
+            out.0.position(pos);
+        }
+        out
+    }
+
+    pub fn boolean(self, index: u8, value: bool) -> Self {
+        let mut out = self.entry(index, 8);
+        out.0.boolean(value);
+        out
+    }
+
+    /// Farbige Teilchen um eine lebende Entitaet.
+    pub fn swirl(self, colors: &[i32]) -> Self {
+        let kind = data().registry_id("minecraft:particle_type", "minecraft:entity_effect").unwrap_or(0);
+        let mut out = self.entry(10, 17);
+        out.0.varint(colors.len() as i32);
+        for color in colors {
+            out.0.varint(kind);
+            out.0.put_i32(*color);
+        }
+        out
+    }
+
+    pub fn pose(self, value: i32) -> Self {
+        let mut out = self.entry(6, 20);
+        out.0.varint(value);
+        out
+    }
+
+    pub fn main_hand(self, left: bool) -> Self {
+        let mut out = self.entry(15, 42);
+        out.0.varint(i32::from(!left));
+        out
+    }
+
+    pub fn finish(mut self) -> Buf {
+        self.0.put_u8(0xFF);
+        self.0
+    }
+}

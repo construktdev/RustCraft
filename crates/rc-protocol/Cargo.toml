@@ -1,0 +1,21 @@
+[package]
+name = "rc-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes = "0.9.4"
+bytes = "1.12.2"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+hmac = "0.13.0"
+md-5 = "0.11.0"
+rand = "0.10.5"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+
+[lints]
+workspace = true

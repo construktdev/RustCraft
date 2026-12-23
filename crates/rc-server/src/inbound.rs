@@ -1,0 +1,245 @@
+//! Zerlegt eingehende Spielpakete. Laeuft im Netzwerkfaden der Verbindung, der
+//! Spieltakt bekommt nur fertig gepruefte Werte.
+
+use std::time::Instant;
+
+use rc_data::GameData;
+use rc_data::ids::PlayIn;
+use rc_protocol::buf::{DecodeError, Result};
+use rc_protocol::{BlockPos, Reader};
+use rc_world::ItemStack;
+
+#[derive(Clone, Debug, Default)]
+pub struct ClientSettings {
+    pub view_distance: i32,
+    pub skin_parts: u8,
+    pub left_handed: bool,
+    pub allow_listing: bool,
+}
+
+#[derive(Debug)]
+pub struct Click {
+    pub window: i32,
+    pub state: i32,
+    pub slot: i16,
+    pub button: i8,
+    pub mode: i32,
+    /// Plaetze, deren neuen Inhalt der Client selbst vorausberechnet hat
+    pub changed: Vec<i16>,
+}
+
+/// Was der Client mit Abbautaste, Wurftaste oder Gegenstand tut, in der Reihenfolge
+/// der Nummern auf der Leitung.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    StartDigging,
+    /// Derselbe Block, aber von einer anderen Seite
+    ChangeFace,
+    AbortDigging,
+    FinishDigging,
+    DropStack,
+    DropOne,
+    ReleaseItem,
+    SwapHands,
+    Stab,
+}
+
+impl Act {
+    const ALL: [Self; 9] = [
+        Self::StartDigging,
+        Self::ChangeFace,
+        Self::AbortDigging,
+        Self::FinishDigging,
+        Self::DropStack,
+        Self::DropOne,
+        Self::ReleaseItem,
+        Self::SwapHands,
+        Self::Stab,
+    ];
+}
+
+#[derive(Debug)]
+pub enum Inbound {
+    Teleported(i32),
+    Attack(i32),
+    Chat(String),
+    Command(String),
+    Complete {
+        id: i32,
+        text: String,
+    },
+    ChunkRate(f32),
+    Respawn,
+    Settings(ClientSettings),
+    Click(Click),
+    CloseWindow,
+    Interact {
+        target: i32,
+        offhand: bool,
+    },
+    /// `at` ist der Zeitpunkt des Eintreffens. Bis der Spieltakt nachsieht, vergeht bis zu ein Tick.
+    KeepAlive {
+        id: i64,
+        at: Instant,
+    },
+    Move {
+        pos: Option<[f64; 3]>,
+        look: Option<[f32; 2]>,
+        ground: bool,
+    },
+    PickBlock(BlockPos),
+    Ping(i64),
+    Flying(bool),
+    GameMode(i32),
+    Action {
+        act: Act,
+        pos: BlockPos,
+        sequence: i32,
+    },
+    Sprint(bool),
+    LeaveBed,
+    Input(u8),
+    Swing,
+    Hotbar(i16),
+    Creative {
+        slot: i16,
+        item: ItemStack,
+    },
+    Sign {
+        pos: BlockPos,
+        back: bool,
+        lines: [String; 4],
+    },
+    UseOn {
+        offhand: bool,
+        pos: BlockPos,
+        face: u8,
+        cursor: [f32; 3],
+        sequence: i32,
+    },
+    Use {
+        offhand: bool,
+        sequence: i32,
+    },
+}
+
+impl ClientSettings {
+    pub fn read(r: &mut Reader<'_>) -> Result<Self> {
+        r.string(16)?;
+        let view_distance = i32::from(r.i8()?);
+        r.varint()?;
+        r.bool()?;
+        let skin_parts = r.u8()?;
+        let left_handed = r.varint()? == 0;
+        r.bool()?;
+        let allow_listing = r.bool()?;
+        r.varint()?;
+        Ok(Self { view_distance, skin_parts, left_handed, allow_listing })
+    }
+}
+
+/// `Ok(None)` bei Paketen, die der Server nicht auswertet.
+pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
+    let mut reader = Reader::new(raw);
+    let r = &mut reader;
+    let id = r.varint()?;
+    if id < 0 || id as usize >= data.packets.play_in_count() + 64 {
+        return Err(DecodeError::Invalid("Paket-ID"));
+    }
+    let Some(kind) = data.packets.play_in(id) else { return Ok(None) };
+    let face = |value: i32| u8::try_from(value).ok().filter(|f| *f < 6).ok_or(DecodeError::Invalid("Blockseite"));
+    Ok(Some(match kind {
+        PlayIn::AcceptTeleportation => Inbound::Teleported(r.varint()?),
+        PlayIn::Attack => Inbound::Attack(r.varint()?),
+        PlayIn::ChangeGameMode => Inbound::GameMode(r.varint()?),
+        PlayIn::Chat => Inbound::Chat(r.string(256)?.to_owned()),
+        PlayIn::ChatCommand | PlayIn::ChatCommandSigned => Inbound::Command(r.string(32767)?.to_owned()),
+        PlayIn::ChunkBatchReceived => {
+            let rate = r.f32()?;
+            Inbound::ChunkRate(if rate.is_nan() { 1.0 } else { rate })
+        }
+        PlayIn::ClientCommand => match r.varint()? {
+            0 => Inbound::Respawn,
+            _ => return Ok(None),
+        },
+        PlayIn::ClientInformation => Inbound::Settings(ClientSettings::read(r)?),
+        PlayIn::CommandSuggestion => Inbound::Complete { id: r.varint()?, text: r.string(32500)?.to_owned() },
+        PlayIn::ContainerClick => {
+            let mut click = Click {
+                window: r.varint()?,
+                state: r.varint()?,
+                slot: r.i16()?,
+                button: r.i8()?,
+                mode: r.varint()?,
+                changed: Vec::new(),
+            };
+            // Den vermuteten Inhalt selbst braucht der Server nicht, er rechnet nach.
+            for _ in 0..r.len(128)? {
+                click.changed.push(r.i16()?);
+                ItemStack::read_hashed(r)?;
+            }
+            Inbound::Click(click)
+        }
+        PlayIn::ContainerClose => Inbound::CloseWindow,
+        PlayIn::Interact => Inbound::Interact { target: r.varint()?, offhand: r.varint()? == 1 },
+        PlayIn::KeepAlive => Inbound::KeepAlive { id: r.i64()?, at: Instant::now() },
+        PlayIn::MovePlayerPos | PlayIn::MovePlayerPosRot | PlayIn::MovePlayerRot | PlayIn::MovePlayerStatusOnly => {
+            let pos = match kind {
+                PlayIn::MovePlayerPos | PlayIn::MovePlayerPosRot => {
+                    Some([r.finite_f64()?, r.finite_f64()?, r.finite_f64()?])
+                }
+                _ => None,
+            };
+            let look = match kind {
+                PlayIn::MovePlayerPosRot | PlayIn::MovePlayerRot => Some([r.finite_f32()?, r.finite_f32()?]),
+                _ => None,
+            };
+            Inbound::Move { pos, look, ground: r.u8()? & 1 != 0 }
+        }
+        PlayIn::PickItemFromBlock => Inbound::PickBlock(r.position()?),
+        PlayIn::PingRequest => Inbound::Ping(r.i64()?),
+        PlayIn::PlayerAbilities => Inbound::Flying(r.u8()? & 2 != 0),
+        PlayIn::PlayerAction => {
+            let act = *usize::try_from(r.varint()?)
+                .ok()
+                .and_then(|i| Act::ALL.get(i))
+                .ok_or(DecodeError::Invalid("Aktion"))?;
+            let pos = r.position()?;
+            r.u8()?;
+            Inbound::Action { act, pos, sequence: r.varint()? }
+        }
+        PlayIn::PlayerCommand => {
+            r.varint()?;
+            match r.varint()? {
+                0 => Inbound::LeaveBed,
+                1 => Inbound::Sprint(true),
+                2 => Inbound::Sprint(false),
+                _ => return Ok(None),
+            }
+        }
+        PlayIn::PlayerInput => Inbound::Input(r.u8()?),
+        PlayIn::Punch => Inbound::Swing,
+        PlayIn::SetCarriedItem => Inbound::Hotbar(r.i16()?),
+        PlayIn::SetCreativeModeSlot => Inbound::Creative { slot: r.i16()?, item: ItemStack::read_delimited(r)? },
+        PlayIn::SignUpdate => {
+            let pos = r.position()?;
+            let mut lines: [String; 4] = Default::default();
+            for line in &mut lines {
+                *line = r.string(384)?.to_owned();
+            }
+            // 0 ist die Rueckseite, 1 die Vorderseite.
+            Inbound::Sign { pos, back: r.varint()? == 0, lines }
+        }
+        PlayIn::UseItemOn => {
+            let offhand = r.varint()? == 1;
+            let pos = r.position()?;
+            let face = face(r.varint()?)?;
+            let cursor = [r.finite_f32()?, r.finite_f32()?, r.finite_f32()?];
+            r.bool()?;
+            r.bool()?;
+            Inbound::UseOn { offhand, pos, face, cursor, sequence: r.varint()? }
+        }
+        PlayIn::UseItem => Inbound::Use { offhand: r.varint()? == 1, sequence: r.varint()? },
+        PlayIn::CustomPayload | PlayIn::PlayerLoaded => return Ok(None),
+    }))
+}
