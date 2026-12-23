@@ -4,7 +4,10 @@
 
 use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::BlockPos;
+use rc_world::ChunkPos;
 
+use crate::inventory::Kind;
+use crate::support::{Grounds, Scene, Support, gaze};
 use crate::world::World;
 
 /// Directions in the order of the block faces.
@@ -38,40 +41,6 @@ fn clockwise(face: usize) -> usize {
 
 pub fn horizontal(yaw: f32) -> usize {
     BY_YAW[((yaw / 90.0 + 0.5).floor() as i32 & 3) as usize]
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Support {
-    None,
-    /// Ground from a certain set
-    Soil(Soil),
-    /// Closed top face below
-    Floor,
-    /// Any block below
-    Below,
-    /// Attached to the side opposite `facing`
-    Wall,
-    /// Buttons, levers: side by `face` and `facing`
-    Face,
-    /// Lanterns: standing or hanging
-    Hanging,
-    Cactus,
-    Cane,
-    LilyPad,
-    Seagrass,
-    Kelp,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Soil {
-    Vegetation,
-    Crops,
-    Dry,
-    NetherWart,
-    Mushroom,
-    Azalea,
-    BigDripleaf,
-    SmallDripleaf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +78,10 @@ pub enum Usage {
     Candle,
     Composter,
     Bell,
+    /// Workplaces with a window of their own
+    Bench(Kind),
+    Lectern,
+    Cauldron,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,16 +141,13 @@ pub enum Cut {
 
 pub struct Tables {
     traits: Vec<Traits>,
-    vegetation: BlockSet,
-    crops: BlockSet,
-    dry: BlockSet,
-    azalea: BlockSet,
-    big_dripleaf: BlockSet,
-    small_dripleaf: BlockSet,
-    cactus: BlockSet,
-    cane: BlockSet,
+    pub grounds: Grounds,
     leaf_anchor: BlockSet,
     gates: BlockSet,
+    /// Bookshelves for the enchanting table and what may stand in between
+    pub shelves: BlockSet,
+    pub shelf_gaps: BlockSet,
+    pub beacon_base: BlockSet,
     pub farmland_from: BlockSet,
     pub path_from: BlockSet,
     pub logs: BlockSet,
@@ -205,20 +175,9 @@ fn cut(name: &str) -> (String, Cut) {
 impl Tables {
     pub fn new(data: &GameData) -> Self {
         let set = |name: &str| data.block_set(name);
-        let [azalea, big_dripleaf, small_dripleaf] =
-            ["supports_azalea", "supports_big_dripleaf", "supports_small_dripleaf"].map(set);
-        let sets = [
-            "supports_vegetation",
-            "supports_crops",
-            "supports_dry_vegetation",
-            "supports_cactus",
-            "supports_sugar_cane",
-            "prevents_nearby_leaf_decay",
-            "fence_gates",
-        ]
-        .map(set);
-        let [vegetation, crops, dry, cactus, cane, leaf_anchor, gates] = sets;
-        let traits = classify(data);
+        let [leaf_anchor, gates] = ["prevents_nearby_leaf_decay", "fence_gates"].map(set);
+        let mut grounds = Grounds::new(data);
+        let traits = classify(data, &mut grounds);
         let cuts = data.blocks.iter().map(|b| {
             let (name, cut) = cut(b.short_name());
             Some((data.block_id(&name)?, cut))
@@ -226,16 +185,12 @@ impl Tables {
         let waxed = data.blocks.iter().map(|b| data.block_id(&format!("waxed_{}", b.short_name())));
         Self {
             traits,
-            vegetation,
-            crops,
-            dry,
-            azalea,
-            big_dripleaf,
-            small_dripleaf,
-            cactus,
-            cane,
+            grounds,
             leaf_anchor,
             gates,
+            shelves: set("enchantment_power_provider"),
+            shelf_gaps: set("enchantment_power_transmitter"),
+            beacon_base: set("beacon_base_blocks"),
             farmland_from: set("turns_into_farmland"),
             path_from: set("turns_into_dirt_path"),
             logs: set("logs"),
@@ -250,11 +205,10 @@ impl Tables {
     }
 }
 
-fn classify(data: &GameData) -> Vec<Traits> {
+fn classify(data: &GameData, grounds: &mut Grounds) -> Vec<Traits> {
     let set = |name: &str| data.block_set(name);
     let (leaves, washed, climbable) = (set("leaves"), set("washed_away_by_fluids"), set("climbable"));
-    let (small_flowers, saplings, crops) = (set("small_flowers"), set("saplings"), set("crops"));
-    let (carpets, plates, rails) = (set("wool_carpets"), set("pressure_plates"), set("rails"));
+    let saplings = set("saplings");
     let (powders, anvils) = (set("concrete_powders"), set("anvil"));
     let (doors, fences, walls, bars) = (set("doors"), set("fences"), set("walls"), set("bars"));
     let (wooden_doors, wooden_fences) = (set("wooden_doors"), set("wooden_fences"));
@@ -272,56 +226,7 @@ fn classify(data: &GameData) -> Vec<Traits> {
                 () if double => Pair::Plant,
                 () => Pair::None,
             };
-            let support = match name {
-                _ if pair == Pair::Door => Support::Floor,
-                "cactus" => Support::Cactus,
-                "sugar_cane" => Support::Cane,
-                "lily_pad" => Support::LilyPad,
-                "seagrass" => Support::Seagrass,
-                "kelp" | "kelp_plant" => Support::Kelp,
-                "nether_wart" => Support::Soil(Soil::NetherWart),
-                "dead_bush" | "short_dry_grass" | "tall_dry_grass" => Support::Soil(Soil::Dry),
-                "brown_mushroom" | "red_mushroom" => Support::Soil(Soil::Mushroom),
-                "melon_stem"
-                | "pumpkin_stem"
-                | "attached_melon_stem"
-                | "attached_pumpkin_stem"
-                | "torchflower_crop"
-                | "pitcher_crop" => Support::Soil(Soil::Crops),
-                "short_grass" | "fern" | "sweet_berry_bush" | "pink_petals" | "wildflowers" | "bush"
-                | "firefly_bush" => Support::Soil(Soil::Vegetation),
-                "azalea" | "flowering_azalea" => Support::Soil(Soil::Azalea),
-                "big_dripleaf" | "big_dripleaf_stem" => Support::Soil(Soil::BigDripleaf),
-                "small_dripleaf" => Support::Soil(Soil::SmallDripleaf),
-                "leaf_litter" => Support::Floor,
-                "tall_seagrass" => Support::Seagrass,
-                _ if crops.contains(id) => Support::Soil(Soil::Crops),
-                _ if pair == Pair::Plant => Support::Soil(Soil::Vegetation),
-                _ if small_flowers.contains(id) || saplings.contains(id) => Support::Soil(Soil::Vegetation),
-                "ladder" => Support::Wall,
-                _ if name.ends_with("wall_torch")
-                    || name.ends_with("wall_sign")
-                    || name.ends_with("wall_banner")
-                    || name.ends_with("coral_wall_fan") =>
-                {
-                    if name.ends_with("hanging_sign") {
-                        Support::None
-                    } else {
-                        Support::Wall
-                    }
-                }
-                "torch" | "soul_torch" | "redstone_torch" | "copper_torch" | "redstone_wire" | "repeater"
-                | "comparator" | "snow" => Support::Floor,
-                _ if name.ends_with("lantern") && block.has("hanging") => Support::Hanging,
-                _ if block.has("face") && block.has("facing") && name != "grindstone" => Support::Face,
-                _ if carpets.contains(id) || name == "moss_carpet" => Support::Below,
-                _ if plates.contains(id) || rails.contains(id) => Support::Floor,
-                _ if (name.ends_with("_sign") || name.ends_with("_banner")) && !name.ends_with("hanging_sign") => {
-                    Support::Below
-                }
-                "cake" => Support::Below,
-                _ => Support::None,
-            };
+            let support = grounds.classify(data, block, id, pair);
             let connect = match () {
                 () if fences.contains(id) => Connect::Fence { wooden: wooden_fences.contains(id) },
                 () if walls.contains(id) => Connect::Wall,
@@ -343,6 +248,17 @@ fn classify(data: &GameData) -> Vec<Traits> {
                 "cake" => Usage::Cake,
                 "composter" => Usage::Composter,
                 "bell" => Usage::Bell,
+                "stonecutter" => Usage::Bench(Kind::Stonecutter),
+                "smithing_table" => Usage::Bench(Kind::Smithing),
+                "loom" => Usage::Bench(Kind::Loom),
+                "cartography_table" => Usage::Bench(Kind::Cartography),
+                "anvil" | "chipped_anvil" | "damaged_anvil" => Usage::Bench(Kind::Anvil),
+                "grindstone" => Usage::Bench(Kind::Grindstone),
+                "enchanting_table" => Usage::Bench(Kind::Enchanting),
+                "brewing_stand" => Usage::Bench(Kind::Brewing),
+                "beacon" => Usage::Bench(Kind::Beacon),
+                "lectern" => Usage::Lectern,
+                _ if name.ends_with("cauldron") => Usage::Cauldron,
                 _ if rc_world::chunk::is_furnace(name) => Usage::Furnace,
                 _ if rc_world::chunk::container_size(name).is_some() => Usage::Container,
                 _ if pair == Pair::Bed => Usage::Bed,
@@ -413,12 +329,6 @@ impl World {
         self.data.block_of[usize::from(self.block(pos))]
     }
 
-    /// Does the block at `pos` hold something attached from outside to its face `face`?
-    fn holds(&self, tables: &Tables, pos: BlockPos, face: usize) -> bool {
-        let state = self.block(pos);
-        self.data.is_sturdy(state, face) && !tables.of(self.data, state).leaves
-    }
-
     /// Position and states that an item for `block` results in here. `None` if it does not fit.
     pub fn placement(
         &self,
@@ -449,6 +359,20 @@ impl World {
                 return Some(vec![(pos, state)]);
             }
         }
+        if let Support::Cling { .. } = tables.of(data, data.blocks[usize::from(block)].default_state).support {
+            // Vines and lichen take one side after the other in the same cell.
+            let (pos, old) = if clicked_block == block { (placing.clicked, clicked) } else { (pos, old) };
+            let grown = data.block_of[usize::from(old)] == block;
+            if !grown && !data.has(old, state_flags::REPLACEABLE | state_flags::AIR) {
+                return None;
+            }
+            let fresh = data.blocks[usize::from(block)].default_state;
+            let wet = data.fluid[usize::from(old)] == 1 && data.has(old, state_flags::FLUID_SOURCE);
+            let state = if grown { old } else { data.with(fresh, "waterlogged", if wet { "true" } else { "false" }) };
+            let first = (pos != placing.clicked).then_some(opposite(face));
+            let order = first.into_iter().chain(gaze(placing.yaw, placing.pitch));
+            return self.scene(tables, |scene| scene.cling(pos, state, order)).map(|state| vec![(pos, state)]);
+        }
         if !data.has(old, state_flags::REPLACEABLE | state_flags::AIR) {
             return None;
         }
@@ -456,16 +380,26 @@ impl World {
         let wall_state = wall_block.map(|b| data.blocks[usize::from(b)].default_state);
         let base = data.blocks[usize::from(block)].default_state;
         // Torches and signs: the wall form on walls, otherwise standing.
+        let hangs = data.block(base).short_name().ends_with("hanging_sign");
         let candidates = match wall_state {
+            Some(_) if hangs && face < 2 => [Some(base), None],
             Some(wall) if face >= 2 => [Some(wall), Some(base)],
             Some(_) if face == 0 => [None, None],
             _ => [Some(base), None],
         };
-        for base in candidates.into_iter().flatten() {
-            let mut state = self.orient(tables, base, pos, face, placing);
+        let ways = candidates.into_iter().flatten().flat_map(|base| {
+            let state = self.orient(tables, base, pos, face, placing);
+            self.scene(tables, |scene| scene.attached(pos, state, face, placing))
+        });
+        // Seagrass and kelp cannot be planted on land.
+        let still = |state: u16| data.fluid[usize::from(state)] == 1 && data.has(state, state_flags::FLUID_SOURCE);
+        for mut state in ways {
+            let aquatic = data.fluid[usize::from(state)] == 1 && !tables.of(data, state).waterloggable;
+            if aquatic && !still(old) {
+                continue;
+            }
             if tables.of(data, state).waterloggable {
-                let wet = data.fluid[usize::from(old)] == 1 && data.has(old, state_flags::FLUID_SOURCE);
-                state = data.with(state, "waterlogged", if wet { "true" } else { "false" });
+                state = data.with(state, "waterlogged", if still(old) { "true" } else { "false" });
             }
             state = data.with(state, "persistent", "true");
             let mut parts = vec![(pos, state)];
@@ -473,10 +407,12 @@ impl World {
                 Pair::None => {}
                 Pair::Door | Pair::Plant => {
                     let above = pos.offset(0, 1, 0);
-                    if !data.has(self.get(above)?, state_flags::REPLACEABLE | state_flags::AIR) {
+                    let over = self.get(above)?;
+                    if !data.has(over, state_flags::REPLACEABLE | state_flags::AIR) || aquatic && !still(over) {
                         continue;
                     }
-                    parts.push((above, data.with(state, "half", "upper")));
+                    let upper = data.with(state, "waterlogged", if still(over) { "true" } else { "false" });
+                    parts.push((above, data.with(upper, "half", "upper")));
                 }
                 Pair::Bed => {
                     let head = step(pos, face_of(data.prop(state, "facing").unwrap_or("north")));
@@ -664,90 +600,19 @@ impl World {
         .filter(|other| self.block_id_at(*other) == self.block_id_at(pos))
     }
 
+    /// Runs a check with the surroundings of blocks in this world.
+    pub fn scene<T>(&self, tables: &Tables, check: impl FnOnce(&Scene) -> T) -> T {
+        let light = |pos: BlockPos| {
+            self.live(ChunkPos::of(pos)).map_or(0, |live| {
+                live.chunk.sky_light(pos.x, pos.y, pos.z).max(live.chunk.block_light(pos.x, pos.y, pos.z))
+            })
+        };
+        check(&Scene { data: self.data, tables, block: &|pos| self.block(pos), light: &light })
+    }
+
     /// Does this block find support at this position?
     pub fn supported(&self, tables: &Tables, pos: BlockPos, state: u16) -> bool {
-        let data = self.data;
-        let below = pos.offset(0, -1, 0);
-        let ground = self.block_id_at(below);
-        let own = data.block_of[usize::from(state)];
-        let traits = tables.of(data, state);
-        if traits.pair == Pair::Plant && data.prop(state, "half") == Some("upper") {
-            return ground == own && data.prop(self.block(below), "half") == Some("lower");
-        }
-        if traits.pair == Pair::Door && data.prop(state, "half") == Some("upper") {
-            return ground == own;
-        }
-        match traits.support {
-            Support::None => true,
-            Support::Soil(soil) => match soil {
-                Soil::Vegetation => tables.vegetation.contains(ground),
-                Soil::Crops => tables.crops.contains(ground),
-                Soil::Dry => tables.dry.contains(ground),
-                Soil::NetherWart => data.blocks[usize::from(ground)].short_name() == "soul_sand",
-                Soil::Azalea => tables.azalea.contains(ground),
-                Soil::BigDripleaf => {
-                    let name = data.blocks[usize::from(ground)].short_name();
-                    tables.big_dripleaf.contains(ground) || name == "big_dripleaf" || name == "big_dripleaf_stem"
-                }
-                Soil::SmallDripleaf => {
-                    let wet = self.waterlogged(state) || data.fluid[usize::from(self.block(pos))] == 1;
-                    tables.small_dripleaf.contains(ground) || wet && tables.vegetation.contains(ground)
-                }
-                Soil::Mushroom => data.is_full_cube(self.block(below)),
-            },
-            Support::Floor => self.holds(tables, below, 1),
-            Support::Below => {
-                let block = self.block(below);
-                !data.is_air(block) && data.fluid[usize::from(block)] == 0 || !data.collision(block).is_empty()
-            }
-            Support::Wall => {
-                let facing = face_of(data.prop(state, "facing").unwrap_or("north"));
-                self.holds(tables, step(pos, opposite(facing)), facing)
-            }
-            Support::Face => {
-                let facing = face_of(data.prop(state, "facing").unwrap_or("north"));
-                match data.prop(state, "face") {
-                    Some("floor") => self.holds(tables, below, 1),
-                    Some("ceiling") => self.holds(tables, pos.offset(0, 1, 0), 0),
-                    _ => self.holds(tables, step(pos, opposite(facing)), facing),
-                }
-            }
-            Support::Hanging => match data.prop(state, "hanging") {
-                Some("true") => {
-                    let above = self.block(pos.offset(0, 1, 0));
-                    !data.collision(above).is_empty() && !tables.of(data, above).leaves
-                }
-                _ => {
-                    let under = self.block(below);
-                    data.is_sturdy(under, 1)
-                        || matches!(tables.of(data, under).connect, Connect::Fence { .. } | Connect::Wall)
-                }
-            },
-            Support::Cactus => {
-                (ground == own || tables.cactus.contains(ground))
-                    && (2..6).all(|side| data.collision(self.block(step(pos, side))).is_empty())
-            }
-            Support::Cane => {
-                ground == own
-                    || tables.cane.contains(ground)
-                        && (2..6).any(|side| {
-                            let beside = self.block(step(below, side));
-                            data.fluid[usize::from(beside)] == 1
-                                || self.waterlogged(beside)
-                                || data.block(beside).short_name() == "frosted_ice"
-                        })
-            }
-            Support::LilyPad => {
-                let under = self.block(below);
-                data.fluid[usize::from(under)] == 1 && data.has(under, state_flags::FLUID_SOURCE)
-                    || data.block(under).short_name() == "ice"
-            }
-            Support::Seagrass => self.holds(tables, below, 1),
-            Support::Kelp => {
-                let name = data.blocks[usize::from(ground)].short_name();
-                self.holds(tables, below, 1) || name == "kelp_plant" || name == "kelp"
-            }
-        }
+        self.scene(tables, |scene| scene.supported(pos, state))
     }
 
     pub fn waterlogged(&self, state: u16) -> bool {
@@ -765,7 +630,7 @@ impl World {
                     let snowy = matches!(above, "snow" | "snow_block" | "powder_snow");
                     return data.with(state, "snowy", if snowy { "true" } else { "false" });
                 }
-                state
+                self.scene(tables, |scene| scene.grown(pos, state))
             }
             Connect::Stairs => data.with(state, "shape", self.stair_shape(tables, pos, state)),
             Connect::Fence { .. } | Connect::Pane | Connect::Wall => {

@@ -126,6 +126,22 @@ impl Storage {
         write_compressed(&self.player_path(id), tag, true)
     }
 
+    /// Content of a map. The counter for new ones is the file `last_id`.
+    pub fn load_map(&self, name: &str) -> io::Result<Option<Compound>> {
+        let file = read_compressed(&self.root.join(format!("data/minecraft/maps/{name}.dat")))?;
+        Ok(file.and_then(|mut file| match file.0.iter_mut().find(|(key, _)| key == "data") {
+            Some((_, Nbt::Compound(content))) => Some(std::mem::take(content)),
+            _ => None,
+        }))
+    }
+
+    pub fn save_map(&self, data: &GameData, name: &str, content: Compound) -> io::Result<()> {
+        let dir = self.root.join("data/minecraft/maps");
+        fs::create_dir_all(&dir)?;
+        let file = Compound::new().with("DataVersion", data.data_version).with("data", content);
+        write_compressed(&dir.join(format!("{name}.dat")), file, false)
+    }
+
     fn record_path(&self, name: &str) -> PathBuf {
         self.root.join(format!("data/minecraft/{name}.dat"))
     }

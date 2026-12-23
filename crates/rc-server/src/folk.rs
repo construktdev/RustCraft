@@ -100,8 +100,14 @@ impl Offer {
         self.takes(one) && one.count >= self.price() && second
     }
 
+    /// Nobody is served an explorer map whose destination is still being looked for.
     pub fn sold_out(&self) -> bool {
-        self.uses >= self.limit
+        self.uses >= self.limit || self.vague()
+    }
+
+    /// An explorer map without a destination
+    pub fn vague(&self) -> bool {
+        self.gives.map().is_none() && data().chart(self.gives.id).is_some()
     }
 
     /// Rolls an offer. `None` if nothing came of it, such as an enchantment.
@@ -396,8 +402,7 @@ impl Server {
     fn stock_up(&mut self, mob: &mut Mob, set: &str) {
         let Some(set) = self.data.trades.get(set) else { return };
         let home = self.data.registry_name("minecraft:villager_type", mob.look & 0xFF).map_or("", rc_data::short);
-        let fits = |trade: &&Trade| trade.homes.is_empty() || trade.homes.iter().any(|h| rc_data::short(h) == home);
-        let mut trades: Vec<&Trade> = set.trades.iter().filter(fits).collect();
+        let mut trades: Vec<&Trade> = set.trades.iter().filter(|trade| trade.lives_in(home)).collect();
         let Some(folk) = &mut mob.folk else { return };
         let mut missing = set.amount;
         while missing > 0 && !trades.is_empty() {
@@ -406,6 +411,39 @@ impl Server {
                 folk.offers.push(offer);
                 missing -= 1;
             }
+        }
+    }
+
+    /// The search for the destination of an explorer map is over. Without one, the cartographer
+    /// offers something else from the same level.
+    pub fn stock_map(&mut self, id: i32, map: i32, found: Option<ItemStack>) {
+        let Some(index) = self.entities.by_id(id) else { return };
+        let Some(entity) = self.entities.get_mut(index) else { return };
+        let Kind::Mob(mob) = &mut entity.kind else { return };
+        let look = mob.look & 0xFF;
+        let Some(folk) = &mut mob.folk else { return };
+        let vague = |offer: &Offer| offer.gives.id == map && offer.vague();
+        let Some(place) = folk.offers.iter().position(vague) else { return };
+        if let Some(item) = found {
+            folk.offers[place].gives = item;
+        } else {
+            let home = self.data.registry_name("minecraft:villager_type", look).map_or("", rc_data::short);
+            let set = self.data.trades.values().find(|set| set.trades.iter().any(|trade| trade.gives.0 == map));
+            let fresh = |trade: &&Trade| {
+                let same = |offer: &Offer| (offer.gives.id, offer.wants.0) == (trade.gives.0, trade.wants.0);
+                trade.lives_in(home) && trade.gives.0 != map && !folk.offers.iter().any(same)
+            };
+            let trades: Vec<&Trade> = set.into_iter().flat_map(|set| &set.trades).filter(fresh).collect();
+            let pick = (!trades.is_empty()).then(|| trades[self.rng.below(trades.len() as u32) as usize]);
+            match pick.and_then(|trade| Offer::roll(self.data, trade, &mut self.rng)) {
+                Some(offer) => folk.offers[place] = offer,
+                None => _ = folk.offers.remove(place),
+            }
+        }
+        let cell = entity.cell;
+        self.world.touch(cell);
+        if let Some(pid) = self.customer(id) {
+            self.show_offers(pid);
         }
     }
 
@@ -593,6 +631,9 @@ impl Server {
                 }
             }
             return true;
+        }
+        if entity.age.is_multiple_of(20) {
+            self.draft_wares(entity.id, crate::mobs::block_at(entity.pos), &folk.offers);
         }
         let day = clock.div_euclid(DAY);
         if folk.day != day {

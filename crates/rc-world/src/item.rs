@@ -29,6 +29,13 @@ pub struct ItemStack {
     pub components: Option<Box<Components>>,
 }
 
+/// Finishing of a crafted map in the order of the game
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapChange {
+    Lock,
+    Scale,
+}
+
 /// Content of a potion or a tipped arrow.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Potion {
@@ -52,6 +59,13 @@ struct Ids {
     title: i32,
     tooltip: i32,
     rarity: i32,
+    repair_cost: i32,
+    trim: i32,
+    draft: i32,
+    book: i32,
+    map: i32,
+    map_goals: i32,
+    map_change: i32,
 }
 
 fn ids() -> &'static Ids {
@@ -72,6 +86,13 @@ fn ids() -> &'static Ids {
             title: id("minecraft:item_name"),
             tooltip: id("minecraft:tooltip_display"),
             rarity: id("minecraft:rarity"),
+            repair_cost: id("minecraft:repair_cost"),
+            trim: id("minecraft:trim"),
+            draft: id("minecraft:writable_book_content"),
+            book: id("minecraft:written_book_content"),
+            map: id("minecraft:map_id"),
+            map_goals: id("minecraft:map_decorations"),
+            map_change: id("minecraft:map_post_processing"),
         }
     })
 }
@@ -101,6 +122,9 @@ fn readable() -> &'static [(i32, &'static str, Form)] {
             ("minecraft:item_name", Form::Text),
             ("minecraft:lore", Form::Texts),
             ("minecraft:potion_contents", Form::Potion),
+            ("minecraft:map_id", Form::Number),
+            // Not text, but likewise a tag in both forms
+            ("minecraft:map_decorations", Form::Text),
         ]
         .into_iter()
         .filter_map(|(name, form)| Some((data().registry_id("minecraft:data_component_type", name)?, name, form)))
@@ -298,6 +322,49 @@ impl ItemStack {
         self.set_component(ids().damage, value);
     }
 
+    /// Number of the map this item shows
+    pub fn map(&self) -> Option<i32> {
+        self.component(ids().map).and_then(|raw| Reader::new(raw).varint().ok())
+    }
+
+    pub fn set_map(&mut self, map: i32) {
+        let mut out = Vec::new();
+        out.varint(map);
+        self.set_component(ids().map, Some(out));
+    }
+
+    /// Destinations on an explorer map: kind of marker, position and rotation in degrees
+    pub fn map_goals(&self) -> Vec<(i32, [f64; 2], f32)> {
+        let Some(raw) = self.component(ids().map_goals) else { return Vec::new() };
+        let Ok(Some(Nbt::Compound(all))) = Nbt::read_network(&mut Reader::new(raw)) else { return Vec::new() };
+        let goal = |(_, goal): &(String, Nbt)| {
+            let goal = goal.as_compound()?;
+            let kind = data().registry_id("minecraft:map_decoration_type", goal.string("type")?)?;
+            Some((kind, [goal.double("x")?, goal.double("z")?], goal.double("rotation").unwrap_or(0.0) as f32))
+        };
+        all.0.iter().filter_map(goal).collect()
+    }
+
+    pub fn set_map_goal(&mut self, mark: i32, [x, z]: [f64; 2]) {
+        let Some(kind) = data().registry_name("minecraft:map_decoration_type", mark) else { return };
+        let goal = Compound::new().with("type", kind).with("x", x).with("z", z).with("rotation", Nbt::Float(180.0));
+        let mut out = Vec::new();
+        Nbt::Compound(Compound::new().with("+", goal)).write_network(&mut out);
+        self.set_component(ids().map_goals, Some(out));
+    }
+
+    /// What still has to happen to a map that was just crafted
+    pub fn map_change(&self) -> Option<MapChange> {
+        match self.component(ids().map_change)? {
+            [0] => Some(MapChange::Lock),
+            _ => Some(MapChange::Scale),
+        }
+    }
+
+    pub fn set_map_change(&mut self, change: Option<MapChange>) {
+        self.set_component(ids().map_change, change.map(|change| vec![change as u8]));
+    }
+
     /// Potency of an ominous bottle, 0 to 4
     pub fn omen(&self) -> i32 {
         self.component(ids().omen).and_then(|raw| Reader::new(raw).varint().ok()).unwrap_or(0).clamp(0, 4)
@@ -365,6 +432,115 @@ impl ItemStack {
         self.set_component(slot, (!all.is_empty()).then_some(out));
     }
 
+    /// Enchantments as ID and level, those stored in books too
+    pub fn magic(&self) -> Vec<(i32, i32)> {
+        let Some(raw) = self.component(self.magic_slot()) else { return Vec::new() };
+        let mut r = Reader::new(raw);
+        let count = r.varint().unwrap_or(0).clamp(0, 256);
+        (0..count).map_while(|_| Some((r.varint().ok()?, r.varint().ok()?))).collect()
+    }
+
+    /// Books store enchantments without being enchanted themselves.
+    fn magic_slot(&self) -> i32 {
+        let book = data().item(self.id).short_name() == "enchanted_book";
+        if book { ids().stored } else { ids().enchantments }
+    }
+
+    pub fn set_magic(&mut self, all: &[(i32, i32)]) {
+        let mut out = Vec::new();
+        out.varint(all.len() as i32);
+        for (id, level) in all {
+            out.varint(*id);
+            out.varint(*level);
+        }
+        self.components.iter_mut().for_each(|c| c.add.retain(|c| ![ids().stored, ids().enchantments].contains(&c.0)));
+        self.set_component(self.magic_slot(), (!all.is_empty()).then_some(out));
+    }
+
+    /// Surcharge in the anvil for earlier uses
+    pub fn repair_cost(&self) -> i32 {
+        self.component(ids().repair_cost).and_then(|raw| Reader::new(raw).varint().ok()).unwrap_or(0)
+    }
+
+    pub fn set_repair_cost(&mut self, cost: i32) {
+        let mut out = Vec::new();
+        out.varint(cost);
+        self.set_component(ids().repair_cost, (cost > 0).then_some(out));
+    }
+
+    /// Material and pattern of an armor trim
+    pub fn trim(&self) -> Option<(i32, i32)> {
+        let mut r = Reader::new(self.component(ids().trim)?);
+        // Definitions of their own begin with 0.
+        let (material, pattern) = (r.varint().ok()?, r.varint().ok()?);
+        (material > 0 && pattern > 0).then_some((material - 1, pattern - 1))
+    }
+
+    pub fn set_trim(&mut self, (material, pattern): (i32, i32)) {
+        let mut out = Vec::new();
+        out.varint(material + 1);
+        out.varint(pattern + 1);
+        self.set_component(ids().trim, Some(out));
+    }
+
+    /// Texts in a book that is still being written
+    pub fn draft(&self) -> Vec<String> {
+        let Some(raw) = self.component(ids().draft) else { return Vec::new() };
+        let mut r = Reader::new(raw);
+        let count = r.len(MAX_COMPONENTS).unwrap_or(0);
+        let mut page = || {
+            let text = r.string(1024).ok()?.to_owned();
+            if r.bool().ok()? {
+                r.string(1024).ok()?;
+            }
+            Some(text)
+        };
+        (0..count).map_while(|_| page()).collect()
+    }
+
+    pub fn set_draft(&mut self, pages: &[String]) {
+        let mut out = Vec::new();
+        out.varint(pages.len() as i32);
+        for page in pages {
+            out.string(page);
+            out.boolean(false);
+        }
+        self.set_component(ids().draft, Some(out));
+    }
+
+    /// Turns a draft into a finished book.
+    pub fn sign_book(&mut self, title: &str, author: &str, pages: &[String]) {
+        let mut out = Vec::new();
+        out.string(title);
+        out.boolean(false);
+        out.string(author);
+        out.varint(0);
+        out.varint(pages.len() as i32);
+        for page in pages {
+            Text::new(page.as_str()).write(&mut out);
+            out.boolean(false);
+        }
+        out.boolean(true);
+        self.set_component(ids().draft, None);
+        self.set_component(ids().book, Some(out));
+        self.id = data().item_id("written_book").unwrap_or(self.id);
+    }
+
+    /// Number of pages of a book
+    pub fn pages(&self) -> usize {
+        let written = || {
+            let mut r = Reader::new(self.component(ids().book)?);
+            r.string(32).ok()?;
+            if r.bool().ok()? {
+                r.string(32).ok()?;
+            }
+            r.string(32767).ok()?;
+            r.varint().ok()?;
+            r.varint().ok()
+        };
+        written().map_or_else(|| self.draft().len(), |count| count.max(0) as usize)
+    }
+
     /// Effects of a potion, `None` for everything else.
     pub fn potion(&self) -> Option<Potion> {
         let mut r = Reader::new(self.component(ids().potion)?);
@@ -404,6 +580,37 @@ impl ItemStack {
         Nbt::read_network(&mut Reader::new(self.component(ids().custom_name)?)).ok().flatten()
     }
 
+    /// Name given in an anvil without its formatting
+    pub fn plain_name(&self) -> Option<String> {
+        match self.custom_name()? {
+            Nbt::String(text) => Some(text),
+            Nbt::Compound(parts) => parts.string("text").map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    pub fn clear_name(&mut self) {
+        self.set_component(ids().custom_name, None);
+    }
+
+    /// Color of dyed leather
+    pub fn is_dyed(&self) -> bool {
+        self.component(ids().dye).is_some()
+    }
+
+    pub fn clear_dye(&mut self) {
+        self.set_component(ids().dye, None);
+    }
+
+    /// Layers of a banner. `None` if one of them is defined in the item itself.
+    pub fn patterns(&self) -> Option<Vec<(i32, i32)>> {
+        let Some(raw) = self.component(ids().patterns) else { return Some(Vec::new()) };
+        let mut r = Reader::new(raw);
+        let count = r.len(MAX_COMPONENTS).ok()?;
+        let mut layer = || Some((r.varint().ok().filter(|id| *id > 0)? - 1, r.varint().ok()?));
+        (0..count).map(|_| layer()).collect()
+    }
+
     /// Layers of a banner: pattern and color
     pub fn set_patterns(&mut self, layers: &[(i32, i32)]) {
         let mut out = Vec::new();
@@ -412,7 +619,7 @@ impl ItemStack {
             out.varint(pattern + 1);
             out.varint(*color);
         }
-        self.set_component(ids().patterns, Some(out));
+        self.set_component(ids().patterns, (!layers.is_empty()).then_some(out));
     }
 
     /// Makes a banner a special one: its own name, uncommon, and the pattern is not listed.

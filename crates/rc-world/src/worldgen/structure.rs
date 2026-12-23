@@ -1,5 +1,6 @@
 //! Structures: where they begin, which pieces they consist of and how they get into the chunks.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -275,6 +276,8 @@ struct Family {
     rarity: Option<(Rarity, f32)>,
     /// Distance in chunks to another set
     avoids: Option<(usize, i32)>,
+    /// Block in the chunk that maps point to
+    offset: (i32, i32),
 }
 
 impl Family {
@@ -323,7 +326,21 @@ impl Family {
             salt: int_or(placement, "salt", 0),
             rarity: (frequency < 1.0).then_some((rarity, frequency)),
             avoids,
+            offset: {
+                let part = |i: usize| placement["locate_offset"][i].as_i64().unwrap_or(0) as i32;
+                (part(0), part(2))
+            },
         })
+    }
+
+    /// The only chunk of a grid cell in which something can begin.
+    fn place_in(&self, seed: i64, cx: i32, cz: i32, spacing: i32, room: i32, triangular: bool) -> (i32, i32) {
+        let mut random = salted_random(seed, cx, cz, self.salt);
+        let mut roll = || match triangular {
+            true => (random.below(room) + random.below(room)) / 2,
+            false => random.below(room),
+        };
+        (cx * spacing + roll(), cz * spacing + roll())
     }
 
     fn starts_at(&self, families: &[Self], world: &Overworld, x: i32, z: i32) -> bool {
@@ -331,13 +348,7 @@ impl Family {
         let placed = match &self.spread {
             Spread::Grid { spacing, room, triangular } => {
                 let (cx, cz) = (x.div_euclid(*spacing), z.div_euclid(*spacing));
-                let mut random = salted_random(seed, cx, cz, self.salt);
-                let mut roll = || match triangular {
-                    true => (random.below(*room) + random.below(*room)) / 2,
-                    false => random.below(*room),
-                };
-                let at = (cx * spacing + roll(), cz * spacing + roll());
-                at == (x, z)
+                self.place_in(seed, cx, cz, *spacing, *room, *triangular) == (x, z)
             }
             Spread::Rings(rings) => rings.contain(world, x, z),
         };
@@ -408,33 +419,88 @@ impl Structures {
     pub(super) fn begin(&self, world: &Overworld, x: i32, z: i32) -> Vec<Arc<Start>> {
         let mut starts = Vec::new();
         for family in &self.families {
-            let mut options: Vec<(usize, i32)> = family.members.clone();
-            if options.iter().all(|(kind, _)| self.kinds[*kind].plan.is_none())
-                || !family.starts_at(&self.families, world, x, z)
-            {
-                continue;
-            }
-            let mut choice = origin_random(world.seed, x, z);
-            while !options.is_empty() {
-                let mut picked = 0;
-                if family.members.len() > 1 {
-                    let mut at = choice.below(options.iter().map(|(_, weight)| weight).sum());
-                    picked = options
-                        .iter()
-                        .position(|(_, weight)| {
-                            at -= weight;
-                            at < 0
-                        })
-                        .unwrap_or(0);
-                }
-                let (kind, _) = options.remove(picked);
-                if let Some(start) = self.build(world, kind, x, z) {
-                    starts.push(Arc::new(start));
-                    break;
-                }
-            }
+            starts.extend(self.raise(family, world, x, z).map(Arc::new));
         }
         starts
+    }
+
+    /// The structure of a family that begins in this chunk.
+    fn raise(&self, family: &Family, world: &Overworld, x: i32, z: i32) -> Option<Start> {
+        let possible = family.members.iter().any(|(kind, _)| self.kinds[*kind].plan.is_some());
+        if !possible || !family.starts_at(&self.families, world, x, z) {
+            return None;
+        }
+        let mut options: Vec<(usize, i32)> = family.members.clone();
+        let mut choice = origin_random(world.seed, x, z);
+        while !options.is_empty() {
+            let mut picked = 0;
+            if family.members.len() > 1 {
+                let mut at = choice.below(options.iter().map(|(_, weight)| weight).sum());
+                picked = options
+                    .iter()
+                    .position(|(_, weight)| {
+                        at -= weight;
+                        at < 0
+                    })
+                    .unwrap_or(0);
+            }
+            let (kind, _) = options.remove(picked);
+            if let Some(start) = self.build(world, kind, x, z) {
+                return Some(start);
+            }
+        }
+        None
+    }
+
+    /// Block position of a nearby structure of one of these kinds, at least `gap` chunks away.
+    /// Remembers nothing on the way, since the search passes thousands of chunks. Takes up to a few
+    /// seconds and ends early with `stop`.
+    pub fn seek(
+        &self,
+        world: &Overworld,
+        goals: &[String],
+        from: BlockPos,
+        gap: i32,
+        stop: &AtomicBool,
+    ) -> Option<BlockPos> {
+        /// Grid cells in each direction
+        const RINGS: i32 = 100;
+        let (x, z) = (from.x >> 4, from.z >> 4);
+        let wanted = |kind: usize| goals.iter().any(|goal| goal == self.kinds[kind].name);
+        let far = |(cx, cz): (i32, i32)| i64::from(cx - x).pow(2) + i64::from(cz - z).pow(2);
+        let mut best: Option<(i64, BlockPos)> = None;
+        for family in &self.families {
+            if !family.members.iter().any(|(kind, _)| wanted(*kind) && self.kinds[*kind].plan.is_some()) {
+                continue;
+            }
+            let found = match &family.spread {
+                Spread::Grid { spacing, room, triangular } => {
+                    let (cx, cz) = (x.div_euclid(*spacing), z.div_euclid(*spacing));
+                    let hits = |place: &(i32, i32)| {
+                        far(*place) >= i64::from(gap).pow(2)
+                            && self.raise(family, world, place.0, place.1).is_some_and(|start| wanted(start.kind))
+                    };
+                    (0..=RINGS).take_while(|_| !stop.load(Ordering::Relaxed)).find_map(|ring| {
+                        let edge = (-ring..=ring).flat_map(|dx| (-ring..=ring).map(move |dz| (dx, dz)));
+                        let edge = edge.filter(|(dx, dz)| dx.abs().max(dz.abs()) == ring);
+                        let mut places = edge.map(|(dx, dz)| {
+                            family.place_in(world.seed, cx + dx, cz + dz, *spacing, *room, *triangular)
+                        });
+                        places.find(|place| !stop.load(Ordering::Relaxed) && hits(place))
+                    })
+                }
+                Spread::Rings(rings) => {
+                    let mut drafts: Vec<_> = rings.drafts.get_or_init(|| rings.draft(world.seed)).iter().collect();
+                    drafts.sort_by_key(|(x, z, _)| far((*x, *z)));
+                    let near = drafts.into_iter().take(3);
+                    near.map(|(x, z, random)| rings.search(world, *x, *z, random.clone())).min_by_key(|at| far(*at))
+                }
+            };
+            if let Some(at) = found.filter(|at| best.as_ref().is_none_or(|(distance, _)| far(*at) < *distance)) {
+                best = Some((far(at), BlockPos::new(at.0 * 16 + family.offset.0, 0, at.1 * 16 + family.offset.1)));
+            }
+        }
+        best.map(|(_, at)| at)
     }
 
     fn build(&self, world: &Overworld, index: usize, x: i32, z: i32) -> Option<Start> {

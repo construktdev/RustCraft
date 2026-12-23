@@ -43,7 +43,7 @@ pub struct Overworld {
     havens: Vec<Haven>,
     pub(super) growth: Growth,
     /// Missing if the world should have no structures.
-    pub(super) structures: Option<Structures>,
+    pub(crate) structures: Option<Structures>,
     region_seeds: Positional,
     /// Caches waiting for their next use
     contexts: Mutex<Vec<Context<'static>>>,
@@ -159,7 +159,7 @@ impl Overworld {
         self.tree.find(climate, &mut None)
     }
 
-    pub(super) fn biome_near(&self, p: BlockPos) -> u8 {
+    pub(crate) fn biome_near(&self, p: BlockPos) -> u8 {
         self.biome_at(&mut Context::uncached(), p.x >> 2, p.y >> 2, p.z >> 2)
     }
 

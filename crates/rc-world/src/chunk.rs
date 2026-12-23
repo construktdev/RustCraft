@@ -194,6 +194,7 @@ impl Default for Heightmaps {
 pub enum BlockEntity {
     Container(Vec<ItemStack>),
     Furnace(Box<Furnace>),
+    Brewing(Box<Brewing>),
     Sign(Box<Sign>),
     /// Unknown content, is saved and sent along unchanged.
     Other(Compound),
@@ -206,6 +207,20 @@ pub struct Furnace {
     pub burn_left: i32,
     pub burn_total: i32,
     pub progress: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Brewing {
+    /// Three bottles, ingredient, fuel
+    pub items: [ItemStack; 5],
+    /// Remaining and entire duration
+    pub left: i32,
+    pub total: i32,
+    /// How many more times the fuel is enough, and for how many it was in the beginning
+    pub fuel: i32,
+    pub fuel_total: i32,
+    /// Ingredient the process began with
+    pub reagent: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -235,7 +250,7 @@ impl BlockEntity {
     /// opened.
     pub fn client_nbt(&self) -> Compound {
         match self {
-            Self::Container(_) | Self::Furnace(_) => Compound::new(),
+            Self::Container(_) | Self::Furnace(_) | Self::Brewing(_) => Compound::new(),
             Self::Sign(sign) => Compound::new()
                 .with("front_text", Sign::side(&sign.front))
                 .with("back_text", Sign::side(&sign.back))
@@ -252,6 +267,12 @@ impl BlockEntity {
                 .with("lit_time_remaining", f.burn_left as i16)
                 .with("lit_total_time", f.burn_total as i16)
                 .with("cooking_time_spent", f.progress as i16),
+            Self::Brewing(b) => Compound::new()
+                .with("Items", items_to_nbt(&b.items))
+                .with("BrewTime", b.left)
+                .with("total_brew_time", b.total)
+                .with("Fuel", b.fuel)
+                .with("total_fuel", b.fuel_total),
             Self::Sign(_) => self.client_nbt(),
             Self::Other(tag) => tag.clone(),
         }
@@ -274,6 +295,19 @@ impl BlockEntity {
                 progress: int("cooking_time_spent"),
             }));
         }
+        if name == "brewing_stand" {
+            let mut slots = items(5).into_iter();
+            let items: [ItemStack; 5] = std::array::from_fn(|_| slots.next().unwrap_or_default());
+            let int = |key| tag.int(key).unwrap_or(0) as i32;
+            return Self::Brewing(Box::new(Brewing {
+                left: int("BrewTime"),
+                total: int("total_brew_time"),
+                fuel: int("Fuel"),
+                fuel_total: int("total_fuel"),
+                reagent: items[3].id,
+                items,
+            }));
+        }
         if name.ends_with("sign") {
             return Self::Sign(Box::new(Sign {
                 front: Sign::read_side(tag.compound("front_text")),
@@ -293,7 +327,10 @@ impl BlockEntity {
         let items = match self {
             Self::Container(items) => std::mem::take(items),
             Self::Furnace(f) => std::mem::take(&mut f.items).into(),
-            _ => Vec::new(),
+            Self::Brewing(b) => std::mem::take(&mut b.items).into(),
+            // The book on a lectern
+            Self::Other(tag) => tag.compound("Book").map(ItemStack::from_nbt).into_iter().collect(),
+            Self::Sign(_) => Vec::new(),
         };
         items.into_iter().filter(|i| !i.is_empty()).collect()
     }

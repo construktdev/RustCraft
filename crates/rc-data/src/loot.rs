@@ -302,7 +302,7 @@ fn bind(data: &GameData, drop: &mut Drop) {
 }
 
 /// Enchantments as at the table: high costs bring high levels and more often several.
-fn choose_enchantments(data: &GameData, item: i32, choices: &[i32], levels: i32, rng: &mut Rng) -> Vec<(i32, i32)> {
+pub fn choose_enchantments(data: &GameData, item: i32, choices: &[i32], levels: i32, rng: &mut Rng) -> Vec<(i32, i32)> {
     let ability = data.item(item).enchantable;
     let mut out: Vec<(i32, i32)> = Vec::new();
     if ability <= 0 {

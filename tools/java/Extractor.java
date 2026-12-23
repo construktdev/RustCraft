@@ -111,7 +111,7 @@ public final class Extractor {
         }
 
         // Per state: [flags, light, dampening, fluid, fluid amount, hardness, shape index,
-        // supporting faces]
+        // supporting faces, color on maps]
         Map<String, Integer> shapeIndex = new LinkedHashMap<>();
         shapeIndex.put("[]", 0);
         out.append("],\"states\":[");
@@ -170,7 +170,8 @@ public final class Extractor {
                 .append(',').append(state.getFluidState().getAmount())
                 .append(',').append(num(state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)))
                 .append(',').append(index)
-                .append(',').append(sturdy).append(']');
+                .append(',').append(sturdy)
+                .append(',').append(state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).id).append(']');
         }
 
         out.append("],\"shapes\":[");

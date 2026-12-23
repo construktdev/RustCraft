@@ -4,6 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, select_biased, unbounded};
 
@@ -71,16 +72,26 @@ impl Pool {
     }
 }
 
+/// After this time without work, a thread gives back its working memory.
+const REST: Duration = Duration::from_secs(10);
+
 fn run(queues: &[Receiver<Job>; 3], open: &AtomicUsize) {
     let mut alive = [true; 3];
     let never = crossbeam_channel::never::<Job>();
+    let mut rested = true;
     while alive.contains(&true) {
         let pick = |i: usize| if alive[i] { &queues[i] } else { &never };
         let (index, job) = select_biased! {
             recv(pick(0)) -> job => (0, job),
             recv(pick(1)) -> job => (1, job),
             recv(pick(2)) -> job => (2, job),
+            default(if rested { Duration::from_secs(3600) } else { REST }) => {
+                rc_world::light::rest();
+                rested = true;
+                continue;
+            }
         };
+        rested = false;
         match job {
             Ok(job) => {
                 // An error in a job must not take the thread down with it.

@@ -135,13 +135,24 @@ async fn hears(client: &mut Client, text: &str) -> Outcome {
     client.until(text, |c, id| id == chat && c.text().is_some_and(|t| t.contains(text))).await
 }
 
-/// Waits for a block change at exactly this position.
+/// Waits for a block change at exactly this position, alone or together with others.
 async fn sees(client: &mut Client, pos: BlockPos, block: &str) -> Outcome {
     let data = client.data;
+    let state = data.parse_state(block).ok_or("unknown block")?;
+    let ids = &data.packets.play_out;
     let mut wanted = Vec::new();
     wanted.position(pos);
-    wanted.varint(i32::from(data.parse_state(block).ok_or("unknown block")?));
-    client.until(block, |c, id| id == data.packets.play_out.block_update && c.body() == wanted).await
+    wanted.varint(i32::from(state));
+    let section = [pos.x >> 4, pos.y >> 4, pos.z >> 4].map(i64::from);
+    let section = (section[0] & 0x3F_FFFF) << 42 | (section[2] & 0x3F_FFFF) << 20 | section[1] & 0xF_FFFF;
+    let entry = i64::from(state) << 12 | i64::from((pos.x & 15) << 8 | (pos.z & 15) << 4 | pos.y & 15);
+    let together = |c: &Client| {
+        let mut r = Reader::new(c.body());
+        r.i64().is_ok_and(|at| at == section)
+            && r.varint().is_ok_and(|count| (0..count).any(|_| r.varlong().is_ok_and(|e| e == entry)))
+    };
+    let alone = |c: &Client, id: i32| id == ids.block_update && c.body() == wanted;
+    client.until(block, |c, id| alone(c, id) || id == ids.section_blocks_update && together(c)).await
 }
 
 fn check(outcome: Outcome) {
@@ -945,4 +956,124 @@ async fn bosses_and_evokers_fight() {
     };
     check(run.await);
     server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plants_and_fixtures_need_their_holder() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "holders", "gamemode=creative", "");
+    server.say("gamerule spawn_mobs false");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default().map(|v| v.floor() as i32);
+        let ground = BlockPos::new(x + 2, y - 1, z + 1);
+        let holder = BlockPos::new(x + 2, y + 2, z);
+        let slot = |anna: &mut Client, item: &str| {
+            anna.creative_slot(36, data.item_id(item).ok_or(format!("{item} is missing"))?, 1)
+        };
+
+        // None of this stays on bare grass.
+        for item in ["cocoa_beans", "vine", "oak_hanging_sign", "nether_wart", "kelp", "chorus_flower", "lily_pad"] {
+            slot(&mut anna, item)?;
+            anna.use_on(ground)?;
+            anna.flush().await?;
+            sees(&mut anna, ground.offset(0, 1, 0), "air").await.map_err(|e| format!("{item}: {e}"))?;
+        }
+
+        // On the right holder it does, and falls once that is gone.
+        let cases = [
+            ("jungle_log", "cocoa_beans", 4, "cocoa[facing=east]"),
+            ("stone", "vine", 4, "vine[east=true]"),
+            ("stone", "ladder", 4, "ladder[facing=west]"),
+            ("stone", "oak_hanging_sign", 0, "oak_hanging_sign[rotation=8]"),
+            ("stone", "bell", 0, "bell[attachment=ceiling,facing=south]"),
+            ("stone", "pointed_dripstone", 0, "pointed_dripstone[vertical_direction=down]"),
+            ("grass_block", "bamboo", 1, "bamboo_sapling"),
+            ("end_stone", "chorus_flower", 1, "chorus_flower"),
+        ];
+        for (block, item, face, wanted) in cases {
+            server.say(&format!("setblock {} {} {} {block}", holder.x, holder.y, holder.z));
+            sees(&mut anna, holder, block).await?;
+            slot(&mut anna, item)?;
+            anna.use_side(holder, face)?;
+            anna.flush().await?;
+            let (dx, dy) = [(0, -1), (0, 1), (0, 0), (0, 0), (-1, 0), (1, 0)][face];
+            let at = holder.offset(dx, dy, 0);
+            sees(&mut anna, at, wanted).await?;
+            anna.dig(holder)?;
+            anna.flush().await?;
+            sees(&mut anna, at, "air").await.map_err(|e| format!("{item} floats: {e}"))?;
+        }
+
+        // Cocoa only grows on jungle wood.
+        server.say(&format!("setblock {} {} {} oak_log", holder.x, holder.y, holder.z));
+        sees(&mut anna, holder, "oak_log").await?;
+        slot(&mut anna, "cocoa_beans")?;
+        anna.use_side(holder, 4)?;
+        anna.flush().await?;
+        sees(&mut anna, holder.offset(-1, 0, 0), "air").await
+    };
+    check(run.await);
+    server.stop();
+}
+
+fn middle(colors: &[u8]) -> Vec<u8> {
+    (0..64 * 64).map(|i| colors[(32 + i / 64) * 128 + 32 + i % 64]).collect()
+}
+
+/// Collects the parts of a map picture until everything around the middle has a color.
+async fn picture(client: &mut Client, id: i32) -> Result<Vec<u8>, String> {
+    let kind = client.data.packets.play_out.map_item_data;
+    let mut colors = vec![0; 128 * 128];
+    let mut read = |c: &Client| -> Option<()> {
+        let mut r = Reader::new(c.body());
+        if r.varint().ok()? != id {
+            return None;
+        }
+        let _ = (r.u8().ok()?, r.bool().ok()?);
+        if r.bool().ok()? {
+            for _ in 0..r.varint().ok()? {
+                let _ = (r.varint().ok()?, r.u8().ok()?, r.u8().ok()?, r.u8().ok()?, r.bool().ok()?);
+            }
+        }
+        let width = usize::from(r.u8().ok()?);
+        if width > 0 {
+            let [height, x, z] = [r.u8().ok()?, r.u8().ok()?, r.u8().ok()?].map(usize::from);
+            r.varint().ok()?;
+            for i in 0..width * height {
+                colors[(z + i / width) * 128 + x + i % width] = r.u8().ok()?;
+            }
+        }
+        middle(&colors).iter().all(|color| *color != 0).then_some(())
+    };
+    client.until("map", |c, packet| packet == kind && read(c).is_some()).await?;
+    Ok(middle(&colors))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maps_survive_a_restart() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "maps", "gamemode=survival\ndifficulty=peaceful", "");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        // Within one map, whose middle is the origin
+        server.say("tp Anna 0 -60 0");
+        anna.until("middle", |c, _| c.pos.is_some_and(|pos| pos[0].abs() < 1.0)).await?;
+        server.say("fill 2 -60 2 9 -60 9 gold_block");
+        hold(&mut server, &mut anna, "map", 1).await?;
+        anna.queue(PlayIn::UseItem, |out| {
+            out.varint(0);
+            out.varint(1);
+            out.extend_from_slice(&[0; 8]);
+        })?;
+        anna.flush().await?;
+        picture(&mut anna, 0).await
+    };
+    let drawn = run.await.unwrap_or_else(|e| panic!("{e}"));
+    let gold = data.map_color[usize::from(data.parse_state("gold_block").unwrap())];
+    assert_eq!(drawn[(32 + 5) * 64 + 32 + 5] / 4, gold);
+
+    let server = server.restart();
+    let mut anna = server.join(data, "Anna").await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(picture(&mut anna, 0).await.as_deref(), Ok(&*drawn));
 }

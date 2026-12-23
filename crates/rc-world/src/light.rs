@@ -45,8 +45,16 @@ struct Scratch {
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
-        levels: vec![0; CELLS].into_boxed_slice(),
+        levels: Box::default(),
         buckets: Default::default(),
+    });
+}
+
+/// Frees the working memory of this thread until light is needed again.
+pub fn rest() {
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.levels = Box::default();
+        scratch.buckets = Default::default();
     });
 }
 
@@ -110,7 +118,12 @@ impl Spread<'_> {
 
 /// Computes the light of the middle chunk. Height maps must be current.
 pub fn light_chunk(data: &GameData, area: Area<'_>) -> Light {
-    SCRATCH.with_borrow_mut(|scratch| Light { sky: sky(data, area, scratch), block: block(data, area, scratch) })
+    SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.levels.is_empty() {
+            scratch.levels = vec![0; CELLS].into_boxed_slice();
+        }
+        Light { sky: sky(data, area, scratch), block: block(data, area, scratch) }
+    })
 }
 
 fn sky(data: &GameData, area: Area<'_>, scratch: &mut Scratch) -> [LightSection; LIGHT_SECTIONS] {

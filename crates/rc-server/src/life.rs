@@ -54,6 +54,7 @@ impl Server {
         if self.is_alive(pid) {
             self.tick_hunger(pid);
         }
+        self.consult_maps(pid);
         self.sync_vitals(pid);
     }
 

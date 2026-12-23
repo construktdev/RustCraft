@@ -354,13 +354,20 @@ impl Client {
 
     /// Uses the held item on the top of a block.
     pub fn use_on(&mut self, pos: BlockPos) -> Result<(), String> {
+        self.use_side(pos, 1)
+    }
+
+    /// Uses the held item in the middle of a face: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east.
+    pub fn use_side(&mut self, pos: BlockPos, face: usize) -> Result<(), String> {
+        let mut cursor = [0.5; 3];
+        cursor[[1, 1, 2, 2, 0, 0][face]] = (face % 2) as f32;
         self.sequence += 1;
         let sequence = self.sequence;
         self.queue(PlayIn::UseItemOn, |out| {
             out.varint(0);
             out.position(pos);
-            out.varint(1);
-            [0.5, 1.0, 0.5].iter().for_each(|v| out.put_f32(*v));
+            out.varint(face as i32);
+            cursor.iter().for_each(|v| out.put_f32(*v));
             out.boolean(false);
             out.boolean(false);
             out.varint(sequence);

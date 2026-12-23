@@ -1,7 +1,7 @@
 //! Converts the output of the official data generator and of our own extractor into the compact
 //! data file.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ struct Context<'a> {
     potion_tags: BTreeMap<String, Vec<i32>>,
     /// Currently handling the loot of blocks.
     blocks: Cell<bool>,
+    /// Explorer maps that have appeared as loot or goods so far
+    charts: RefCell<BTreeMap<i32, Chart>>,
 }
 
 impl Context<'_> {
@@ -124,6 +126,7 @@ pub fn import(generated: &Path, extracted: &Path, version: (&str, i32, i32)) -> 
         enchantment_tags: out.tags.get("minecraft:enchantment").cloned().unwrap_or_default(),
         potion_tags: out.tags.get("minecraft:potion").cloned().unwrap_or_default(),
         blocks: Cell::new(false),
+        charts: RefCell::default(),
     };
 
     import_blocks(&mut out, &read_json(&reports.join("blocks.json"))?, &extract)?;
@@ -132,6 +135,7 @@ pub fn import(generated: &Path, extracted: &Path, version: (&str, i32, i32)) -> 
     import_recipes(&mut out, &context)?;
     import_loot(&mut out, &context)?;
     import_trades(&mut out, &context)?;
+    out.charts = context.charts.take().into_values().collect();
     import_worldgen(&mut out, &context, &reports, &extract)?;
     import_enchantments(&mut out, &context)?;
     for (name, field) in object(&extract["fields"])? {
@@ -238,6 +242,7 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
             float(&v[5])?,
             int(&v[6])? as u16,
             int(&v[7])? as u32,
+            int(&v[8])? as u8,
         ));
     }
 
@@ -308,7 +313,29 @@ fn consumed(context: &Context<'_>, value: &Value) -> Option<Consumed> {
     })
 }
 
+/// Dyes by ID
+const COLORS: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+
 fn import_items(out: &mut RawData, context: &Context<'_>, dir: &Path) -> Result<()> {
+    let none = BTreeMap::new();
+    let tags = out.tags.get("minecraft:banner_pattern").unwrap_or(&none);
     for name in &out.registries["minecraft:item"] {
         let path = dir.join(format!("{}.json", short(name)));
         let report = read_json(&path)?;
@@ -324,6 +351,13 @@ fn import_items(out: &mut RawData, context: &Context<'_>, dir: &Path) -> Result<
             fuel: context.provided("context_int_provider", &get("cooking_fuel")["burn_time"])? as i32,
             enchantable: get("enchantable")["value"].as_i64().unwrap_or(0) as i32,
             compost: context.provided("context_int_provider", &get("compostable")["layers"])? as f32,
+            mended_by: context.ingredient(&get("repairable")["items"]),
+            brew_fuel: context.provided("context_int_provider", &get("brewing_fuel")["uses"])? as i32,
+            dye: get("dye").as_str().and_then(|n| COLORS.iter().position(|c| *c == n)).map(|i| i as i32),
+            trim_material: get("provides_trim_material")
+                .as_str()
+                .and_then(|n| context.id("minecraft:trim_material", n)),
+            patterns: context.tagged("minecraft:banner_pattern", tags, get("provides_banner_patterns")),
             ..RawItem::default()
         };
         if let Some(food) = get("food").as_object() {
@@ -376,6 +410,35 @@ fn import_recipes(out: &mut RawData, context: &Context<'_>) -> Result<()> {
         let result = &recipe["result"];
         let item = result["id"].as_str().and_then(|n| context.id("minecraft:item", n));
         let count = result["count"].as_u64().unwrap_or(1) as u8;
+        match kind.as_str() {
+            "smithing_transform" | "smithing_trim" => {
+                let trim = kind == "smithing_trim";
+                let pattern = || context.id("minecraft:trim_pattern", recipe["pattern"].as_str()?);
+                out.smithing.push(RawSmithing {
+                    template: context.ingredient(&recipe["template"]),
+                    base: context.ingredient(&recipe["base"]),
+                    addition: context.ingredient(&recipe["addition"]),
+                    result: if trim { pattern() } else { item }.ok_or("Unknown result of a smithing recipe")?,
+                    trim,
+                });
+                continue;
+            }
+            "brewing" => {
+                let (input, output) = (&recipe["input"], &recipe["output"]);
+                let id = |value: &Value| context.id("minecraft:item", value.as_str()?);
+                let kinds =
+                    context.tagged("minecraft:potion", &context.potion_tags, &input["potion_contents"]["potions"]);
+                let after = output["components"]["minecraft:potion_contents"]["potion"].as_str();
+                let after = after.and_then(|n| context.id("minecraft:potion", n));
+                out.brewing.push(RawBrewing {
+                    input: (id(&input["item"]).ok_or("Unknown bottle")?, kinds),
+                    reagent: context.ingredient(&recipe["reagent"]["item"]),
+                    output: (id(&output["id"]).ok_or("Unknown bottle")?, after.ok_or("Unknown potion")?),
+                });
+                continue;
+            }
+            _ => {}
+        }
         // Results with components of their own (such as potions) are not reproduced.
         let (Some(item), true) = (item, result.get("components").is_none()) else { continue };
         match kind.as_str() {
@@ -407,6 +470,9 @@ fn import_recipes(out: &mut RawData, context: &Context<'_>) -> Result<()> {
             "crafting_shapeless" => {
                 let cells = array(&recipe["ingredients"])?.iter().map(|i| context.ingredient(i)).collect();
                 out.recipes.push(RawRecipe { width: 0, height: 0, cells, result: item, count });
+            }
+            "stonecutting" => {
+                out.cutting.push(RawCutting { input: context.ingredient(&recipe["ingredient"]), result: item, count });
             }
             "smelting" | "blasting" | "smoking" => out.smelting.push(RawSmelting {
                 kind,
@@ -496,6 +562,7 @@ fn import_enchantments(out: &mut RawData, context: &Context<'_>) -> Result<()> {
             max_level: number(&info["max_level"]),
             min_cost: cost("min_cost"),
             max_cost: cost("max_cost"),
+            anvil_cost: number(&info["anvil_cost"]),
             items: context.ingredient(&info["supported_items"]),
             excludes: context.enchantments(&info["exclusive_set"]),
         });
@@ -583,11 +650,16 @@ impl Context<'_> {
 
     /// Enchantments as a name, `#tag` or a list of them
     fn enchantments(&self, value: &Value) -> Vec<i32> {
+        self.tagged("minecraft:enchantment", &self.enchantment_tags, value)
+    }
+
+    /// Entries of a registry as a name, `#tag` or a list of them
+    fn tagged(&self, registry: &str, tags: &BTreeMap<String, Vec<i32>>, value: &Value) -> Vec<i32> {
         let mut out = Vec::new();
         for name in strings(value) {
             match name.strip_prefix('#') {
-                Some(tag) => out.extend(self.enchantment_tags.get(tag).into_iter().flatten()),
-                None => out.extend(self.id("minecraft:enchantment", &name)),
+                Some(tag) => out.extend(tags.get(tag).into_iter().flatten()),
+                None => out.extend(self.id(registry, &name)),
             }
         }
         out
@@ -620,7 +692,6 @@ impl Context<'_> {
         Condition::Never
     }
 
-    /// `None` for offers whose goods the server does not know, namely explorer maps.
     fn trade(&self, value: &Value) -> Option<Trade> {
         let item = |value: &Value| {
             let count = value["count"].as_i64().unwrap_or(1) as i32;
@@ -629,9 +700,8 @@ impl Context<'_> {
         let changes = &value["given_item_modifier"];
         let list: Vec<&Value> = changes.as_array().map_or_else(|| vec![changes], |list| list.iter().collect());
         let has = |kind: &str| list.iter().any(|m| m["type"].as_str().map(short) == Some(kind));
-        if has("exploration_map") {
-            return None;
-        }
+        let gives = item(&value["gives"])?;
+        self.note_chart(gives.0, changes);
         let surcharge = list.iter().any(|m| m["include_additional_cost_component"].as_bool() == Some(true));
         let homes = &value["merchant_predicate"]["predicate"]["minecraft:predicates"]["minecraft:villager/variant"];
         let water = value["wants"]["components"]["minecraft:potion_contents"].clone();
@@ -640,15 +710,47 @@ impl Context<'_> {
             wants: item(&value["wants"])?,
             potion: water,
             also: item(&value["additional_wants"]),
-            gives: item(&value["gives"])?,
+            gives,
             modifiers: self.modifiers(changes),
-            enchanted: has("filtered"),
+            enchanted: has("filtered") && !has("exploration_map"),
             surcharge: surcharge.then(|| self.enchantments(&value["double_trade_price_enchantments"])),
             uses: value["max_uses"].as_i64().unwrap_or(4) as i32,
             experience: value["xp"].as_i64().unwrap_or(1) as i32,
             sway: value["reputation_discount"].as_f64().unwrap_or(0.0) as f32,
             homes: strings(homes).iter().map(|name| short(name).to_owned()).collect(),
         })
+    }
+
+    /// Remembers where an explorer map leads. If there are several destinations, any of them counts.
+    fn note_chart(&self, item: i32, modifiers: &Value) {
+        let list = modifiers.as_array().map_or_else(|| std::slice::from_ref(modifiers), Vec::as_slice);
+        for m in list.iter().filter(|m| m["type"].as_str().map(short) == Some("exploration_map")) {
+            let mark = m["decoration"].as_str().unwrap_or("minecraft:mansion");
+            let mut charts = self.charts.borrow_mut();
+            let chart = charts.entry(item).or_insert_with(|| Chart {
+                item,
+                goals: Vec::new(),
+                mark: self.id("minecraft:map_decoration_type", mark).unwrap_or(0),
+                zoom: m["zoom"].as_u64().unwrap_or(2) as u8,
+            });
+            for name in strings(&m["destination"]) {
+                self.structures(&name, &mut chart.goals, 0);
+            }
+        }
+    }
+
+    /// Structures behind a name or `#tag`
+    fn structures(&self, name: &str, out: &mut Vec<String>, depth: u32) {
+        let Some(tag) = name.strip_prefix('#').filter(|_| depth < 8) else {
+            if !out.iter().any(|known| known == short(name)) {
+                out.push(short(name).to_owned());
+            }
+            return;
+        };
+        let path = self.data.join("tags/worldgen/structure").join(format!("{}.json", short(tag)));
+        for name in read_json(&path).iter().flat_map(|tag| strings(&tag["values"])) {
+            self.structures(&name, out, depth + 1);
+        }
     }
 
     fn amount(&self, value: &Value) -> Amount {
@@ -822,7 +924,10 @@ impl Context<'_> {
             Some("alternatives") => Entry::First { children: children(), when },
             Some("group" | "sequence") => Entry::All { children: children(), when },
             Some("item") => match value["name"].as_str().and_then(|n| self.id("minecraft:item", n)) {
-                Some(item) => Entry::Item { item, weight, when, modifiers: self.modifiers(&value["modifier"]) },
+                Some(item) => {
+                    self.note_chart(item, &value["modifier"]);
+                    Entry::Item { item, weight, when, modifiers: self.modifiers(&value["modifier"]) }
+                }
                 None => Entry::Empty { weight, when },
             },
             Some("tag") => {

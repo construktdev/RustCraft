@@ -178,6 +178,8 @@ pub struct Player {
     pub xp_level: i32,
     pub xp_progress: f32,
     pub xp_total: i32,
+    /// Decides what the enchanting table offers
+    pub fortune: i32,
     /// Tick of death
     pub dead: Option<u64>,
     pub last_hurt: u64,
@@ -275,6 +277,7 @@ impl Player {
             xp_level: 0,
             xp_progress: 0.0,
             xp_total: 0,
+            fortune: join.profile.id.0 as i32,
             dead: None,
             last_hurt: 0,
             last_damage: 0.0,
@@ -502,6 +505,7 @@ impl Player {
             .with("XpLevel", self.xp_level)
             .with("XpP", self.xp_progress)
             .with("XpTotal", self.xp_total)
+            .with("XpSeed", self.fortune)
             .with("playerGameType", self.mode as i32)
             .with("SelectedItemSlot", self.held as i32)
             .with("Inventory", items_to_nbt(&inventory))
@@ -541,6 +545,7 @@ impl Player {
         self.xp_level = int("XpLevel", 0).max(0);
         self.xp_progress = finite(float("XpP", 0.0), 0.0).clamp(0.0, 1.0);
         self.xp_total = int("XpTotal", 0).max(0);
+        self.fortune = int("XpSeed", self.fortune);
         self.held = int("SelectedItemSlot", 0).clamp(0, 8) as usize;
         let mut inventory = items_from_nbt(tag.list("Inventory").unwrap_or_default(), 36);
         for (slot, item) in inventory.drain(..).enumerate() {

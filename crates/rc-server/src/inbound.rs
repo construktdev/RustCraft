@@ -112,6 +112,21 @@ pub enum Inbound {
         ground: bool,
     },
     SelectTrade(i32),
+    /// Button in a window: recipe, enchantment, page
+    Button {
+        window: i32,
+        button: i32,
+    },
+    Rename(String),
+    Beacon {
+        primary: Option<i32>,
+        secondary: Option<i32>,
+    },
+    Book {
+        slot: i32,
+        pages: Vec<String>,
+        title: Option<String>,
+    },
     Swing,
     Hotbar(i16),
     Creative {
@@ -243,6 +258,19 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
             ground: r.bool()?,
         },
         PlayIn::SelectTrade => Inbound::SelectTrade(r.varint()?),
+        PlayIn::ContainerButtonClick => Inbound::Button { window: r.varint()?, button: r.varint()? },
+        PlayIn::RenameItem => Inbound::Rename(r.string(32767)?.to_owned()),
+        PlayIn::SetBeacon => {
+            let mut power = || if r.bool()? { r.varint().map(Some) } else { Ok(None) };
+            Inbound::Beacon { primary: power()?, secondary: power()? }
+        }
+        PlayIn::EditBook => {
+            let slot = r.varint()?;
+            let count = r.len(100)?;
+            let pages = (0..count).map(|_| Ok(r.string(1024)?.to_owned())).collect::<Result<_>>()?;
+            let title = if r.bool()? { Some(r.string(32)?.to_owned()) } else { None };
+            Inbound::Book { slot, pages, title }
+        }
         PlayIn::Punch => Inbound::Swing,
         PlayIn::SetCarriedItem => Inbound::Hotbar(r.i16()?),
         PlayIn::SetCreativeModeSlot => Inbound::Creative { slot: r.i16()?, item: ItemStack::read_delimited(r)? },

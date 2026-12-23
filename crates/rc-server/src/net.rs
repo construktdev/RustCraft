@@ -901,9 +901,10 @@ async fn transmit(
         encryptor.apply(buffer);
     }
     let result = tokio::time::timeout(Duration::from_secs(30), writer.write_all(buffer)).await;
+    let sent = buffer.len();
     buffer.clear();
-    if buffer.capacity() > 1 << 20 {
-        // Shrink again after the large initial load.
+    if buffer.capacity() > 64 * 1024 && sent < buffer.capacity() / 8 {
+        // Shrink again after the large initial load, but not while chunks keep coming.
         *buffer = BytesMut::with_capacity(16 * 1024);
     }
     match result {

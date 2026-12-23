@@ -127,6 +127,10 @@ impl Server {
             Inbound::Leap(force) => self.leap(pid, force),
             Inbound::MountWindow => self.open_mount(pid),
             Inbound::SelectTrade(index) => self.select_trade(pid, index),
+            Inbound::Button { window, button } => self.press(pid, window, button),
+            Inbound::Rename(name) => self.rename(pid, &name),
+            Inbound::Beacon { primary, secondary } => self.set_beacon(pid, primary, secondary),
+            Inbound::Book { slot, pages, title } => self.edit_book(pid, slot, &pages, title.as_deref()),
             Inbound::Swing => {
                 player.last_attack = tick;
                 let packet = packets::swing(player.entity, false);
@@ -687,7 +691,7 @@ impl Server {
             return;
         }
         let item = self.players[pid].hand(offhand).clone();
-        if !offhand && self.tie_to_fence(pid, pos) || item.is_empty() {
+        if !offhand && self.tie_to_fence(pid, pos) || item.is_empty() || self.note_banner(&item, pos) {
             return;
         }
         let player = &self.players[pid];
@@ -750,6 +754,9 @@ impl Server {
             }
             Usage::Composter => return self.use_composter(pid, pos, state),
             Usage::Bell => self.ring(pid, pos, state),
+            Usage::Bench(_) => self.open_block(pid, pos, state),
+            Usage::Lectern => return self.use_lectern(pid, pos, state),
+            Usage::Cauldron => return self.use_cauldron(pid, pos, state),
         }
         true
     }
@@ -1100,7 +1107,19 @@ impl Server {
             self.use_bucket(pid, offhand, name);
             return;
         }
+        if name == "glass_bottle" {
+            self.fill_bottle(pid, offhand);
+            return;
+        }
+        if name == "map" {
+            self.unfold_map(pid, offhand);
+            return;
+        }
         let player = &mut self.players[pid];
+        if name == "written_book" {
+            player.out.send(packets::open_book(offhand));
+            return;
+        }
         player.cooldowns.retain(|(_, until)| *until > tick);
         if player.cooldowns.iter().any(|(id, _)| *id == item.id) {
             return;
@@ -1275,17 +1294,7 @@ impl Server {
             _ => "item.bucket.empty",
         };
         self.sound_for_others(pid, sound, pos, 1.0, 1.0);
-        if self.players[pid].mode == GameMode::Creative {
-            return;
-        }
-        let mut filled = ItemStack::new(data.item_id(result).unwrap_or(0), 1);
-        let hand = self.players[pid].hand_mut(offhand);
-        hand.split(1);
-        if hand.is_empty() {
-            *hand = filled;
-        } else if !self.players[pid].collect(&mut filled) {
-            self.throw(pid, filled);
-        }
+        self.exchange(pid, offhand, ItemStack::new(data.item_id(result).unwrap_or(0), 1));
     }
 
     /// Middle mouse button: brings the block into the hand.

@@ -5,6 +5,7 @@ use rc_protocol::{BlockPos, Text};
 use rc_world::chunk::{BlockEntity, Furnace};
 use rc_world::{ChunkPos, ItemStack};
 
+use crate::benches::{Bench, Work};
 use crate::blocks::Usage;
 use crate::entity::Kind as Holder;
 use crate::inbound::Click;
@@ -24,6 +25,7 @@ fn stored(world: &World, pos: BlockPos) -> Option<&[ItemStack]> {
     match world.entity(pos)? {
         BlockEntity::Container(items) if !items.is_empty() => Some(items),
         BlockEntity::Furnace(furnace) => Some(&furnace.items),
+        BlockEntity::Brewing(stand) => Some(&stand.items),
         _ => None,
     }
 }
@@ -41,7 +43,8 @@ impl Server {
         let size = window.kind.size();
         let mut slots = Vec::with_capacity(size + 37);
         match window.kind {
-            Kind::Crafting | Kind::Trade => slots.extend_from_slice(&window.grid),
+            kind if kind.loose() => slots.extend_from_slice(&window.grid),
+            Kind::Lectern => slots.push(self.lectern_book(window.source.0)?),
             _ if let Some(host) = window.host => slots.extend(self.luggage(host)?),
             _ if window.blocks.is_empty() => slots.extend_from_slice(&player.ender),
             _ => {
@@ -72,7 +75,7 @@ impl Server {
         for (slot, (_, new)) in changed {
             if slot >= size {
                 player.items[MAIN + slot - size] = new;
-            } else if matches!(window.kind, Kind::Crafting | Kind::Trade) {
+            } else if window.kind.loose() {
                 window.grid[slot] = new;
             } else if let Some(host) = window.host {
                 stowed.push((host, slot, new));
@@ -91,6 +94,10 @@ impl Server {
                         furnace.items[slot] = new;
                         self.furnaces.insert(pos);
                     }
+                    Some(BlockEntity::Brewing(stand)) => {
+                        stand.items[slot] = new;
+                        self.stands.insert(pos);
+                    }
                     _ => {}
                 }
             }
@@ -103,6 +110,10 @@ impl Server {
     pub fn click(&mut self, pid: Pid, click: &Click) {
         let player = &mut self.players[pid];
         if click.window != player.window.as_ref().map_or(0, |w| w.id) {
+            return;
+        }
+        if player.window.as_ref().is_some_and(|w| w.kind == Kind::Lectern) {
+            self.resend_window(pid);
             return;
         }
         if player.mode == GameMode::Spectator || click.state != player.state {
@@ -132,6 +143,17 @@ impl Server {
         };
         let kind = self.window_kind(pid);
         let deal = self.deal(pid);
+        let mut bench = self.bench(pid);
+        if matches!(kind, Kind::Own | Kind::Crafting | Kind::Cartography) {
+            let maps = before.iter().chain([&self.players[pid].cursor]).filter_map(ItemStack::map);
+            let mut maps: Vec<i32> = maps.collect();
+            maps.sort_unstable();
+            maps.dedup();
+            let tick = self.world.tick;
+            let sheet = |id: i32| self.maps.sheet(id, tick).map(|(scale, locked)| (id, scale, locked));
+            bench.sheets = maps.into_iter().filter_map(sheet).collect();
+        }
+        let source = self.players[pid].window.as_ref().map(|w| w.source.0);
         let player = &mut self.players[pid];
         let mut drag = std::mem::take(&mut player.drag);
         let mut board = Board {
@@ -144,17 +166,28 @@ impl Server {
             dropped: Vec::new(),
             smelted: 0,
             deal,
+            bench,
+            work: Work::default(),
         };
         board.click(click.slot, click.button, click.mode, &mut drag);
-        let Board { slots, cursor, dropped, smelted, deal, .. } = board;
+        let Board { slots, cursor, dropped, smelted, deal, bench, work, .. } = board;
         (player.cursor, player.drag) = (cursor, drag);
+        if let Some(window) = &mut player.window {
+            window.bench = bench;
+            window.bench.sheets = Vec::new();
+        }
         let output = before.get(2).map_or(0, |item| item.id);
         self.store_slots(pid, &before, slots);
-        for item in dropped {
+        self.finish_maps(pid);
+        for mut item in dropped {
+            self.finish_map(&mut item);
             self.throw(pid, item);
         }
         for index in deal.made {
             self.conclude(pid, index);
+        }
+        if let Some(pos) = source.filter(|_| work.done > 0) {
+            self.worked(pid, kind, pos, &work);
         }
         if let Kind::Furnace(kind) = kind
             && smelted > 0
@@ -163,6 +196,20 @@ impl Server {
             // Draw lots for the fraction, so that single pieces are right on average too.
             let extra = self.rng.f32() < experience.fract();
             self.give_experience(pid, experience as i32 + i32::from(extra));
+        }
+    }
+
+    /// Maps that just came from a workplace. The result cell still keeps its preview.
+    fn finish_maps(&mut self, pid: Pid) {
+        for slot in 0..SLOTS {
+            let player = &mut self.players[pid];
+            let place = if slot == 0 { &mut player.cursor } else { &mut player.items[slot] };
+            if place.map_change().is_some() {
+                let mut item = std::mem::take(place);
+                self.finish_map(&mut item);
+                let player = &mut self.players[pid];
+                *if slot == 0 { &mut player.cursor } else { &mut player.items[slot] } = item;
+            }
         }
     }
 
@@ -180,12 +227,49 @@ impl Server {
             dropped: Vec::new(),
             smelted: 0,
             deal: self.deal(pid),
+            bench: Bench::new(),
+            work: Work::default(),
         };
         board.select(index);
         let slots = board.slots;
         self.store_slots(pid, &before, slots);
         if let Some(window) = &mut self.players[pid].window {
             window.choice = index;
+        }
+    }
+
+    /// State of the workplace in the open window
+    fn bench(&self, pid: Pid) -> Bench {
+        let player = &self.players[pid];
+        let mut bench = player.window.as_ref().map_or_else(Bench::new, |w| w.bench.clone());
+        bench.levels = player.xp_level;
+        bench
+    }
+
+    /// Changes a setting of the open workplace and works out the result anew.
+    pub fn rework(&mut self, pid: Pid, change: impl FnOnce(&mut Bench, Kind)) {
+        let Some(before) = self.window_slots(pid) else { return };
+        let kind = self.window_kind(pid);
+        let mut bench = self.bench(pid);
+        change(&mut bench, kind);
+        let mut board = Board {
+            data: self.data,
+            recipes: &self.recipes,
+            kind,
+            slots: before.clone(),
+            cursor: ItemStack::EMPTY,
+            creative: self.players[pid].mode == GameMode::Creative,
+            dropped: Vec::new(),
+            smelted: 0,
+            deal: Default::default(),
+            bench,
+            work: Work::default(),
+        };
+        board.refresh();
+        let Board { slots, bench, .. } = board;
+        self.store_slots(pid, &before, slots);
+        if let Some(window) = &mut self.players[pid].window {
+            window.bench = bench;
         }
     }
 
@@ -221,13 +305,16 @@ impl Server {
         if window != 0 {
             slots.pop();
         }
+        if player.window.as_ref().is_some_and(|w| w.kind == Kind::Lectern) {
+            slots.truncate(1);
+        }
         let packet = packets::container_content(window, player.state, &slots, &player.cursor);
         player.out.send(packet);
         player.shown_cursor = player.cursor.clone();
         match &mut player.window {
             Some(open) => {
                 open.shown = slots;
-                open.values = [-1; 4];
+                open.values.clear();
             }
             None => player.shown = slots,
         }
@@ -273,16 +360,7 @@ impl Server {
             return;
         };
         slots.pop();
-        let furnace = self.players[pid].window.as_ref().filter(|w| matches!(w.kind, Kind::Furnace(_))).and_then(|w| {
-            match self.world.entity(*w.blocks.first()?)? {
-                BlockEntity::Furnace(f) => {
-                    let Kind::Furnace(kind) = w.kind else { return None };
-                    let total = self.recipes.smelt(kind, f.items[0].id).map_or(200, |s| s.ticks);
-                    Some([f.burn_left, f.burn_total, f.progress, total])
-                }
-                _ => None,
-            }
-        });
+        let readings = self.readings(pid);
         let Player { window, state, out, .. } = &mut self.players[pid];
         let Some(window) = window else { return };
         for (slot, (item, shown)) in slots.into_iter().zip(&mut window.shown).enumerate() {
@@ -292,13 +370,13 @@ impl Server {
                 *shown = item;
             }
         }
-        for (property, value) in (0i16..).zip(furnace.into_iter().flatten()) {
-            let shown = &mut window.values[property as usize];
-            if *shown != value {
-                *shown = value;
-                out.send(packets::container_data(window.id, property, value.clamp(0, 32767) as i16));
+        for (property, value) in (0i16..).zip(readings.iter().copied()) {
+            if window.values.get(property as usize) != Some(&value) {
+                let value = value.clamp(-1 << 15, (1 << 15) - 1) as i16;
+                out.send(packets::container_data(window.id, property, value));
             }
         }
+        window.values = readings;
     }
 
     // ---- Opening and closing ---------------------------------------------------------------
@@ -355,7 +433,8 @@ impl Server {
             choice: 0,
             grid,
             shown: Vec::new(),
-            values: [-1; 4],
+            values: Vec::new(),
+            bench: Bench::new(),
         });
         self.resend_window(pid);
         id
@@ -401,6 +480,21 @@ impl Server {
                     None => (Kind::Chest(3), "container.chest"),
                 },
             },
+            Usage::Lectern => (Kind::Lectern, "container.lectern"),
+            Usage::Bench(kind) => {
+                let title = match kind {
+                    Kind::Stonecutter => "container.stonecutter",
+                    Kind::Smithing => "container.upgrade",
+                    Kind::Loom => "container.loom",
+                    Kind::Cartography => "container.cartography_table",
+                    Kind::Anvil => "container.repair",
+                    Kind::Grindstone => "container.grindstone_title",
+                    Kind::Enchanting => "container.enchant",
+                    Kind::Brewing => "container.brewing",
+                    _ => "container.beacon",
+                };
+                (kind, title)
+            }
             _ => return,
         };
         if chest && (shut(pos) || blocks.iter().any(|b| shut(*b))) {
@@ -408,14 +502,14 @@ impl Server {
         }
         // Containers without an entry come from foreign worlds and get their place here.
         for block in &blocks {
-            if kind != Kind::Crafting && stored(&self.world, *block).is_none() {
+            if !kind.loose() && kind != Kind::Lectern && stored(&self.world, *block).is_none() {
                 self.world.set_entity(*block, BlockEntity::fresh(name));
             }
         }
         self.close_window(pid, true);
         let menu = data.registry_id("minecraft:menu", kind.menu()).unwrap_or(0);
-        let grid = if kind == Kind::Crafting { vec![ItemStack::EMPTY; 10] } else { Vec::new() };
-        let container = kind != Kind::Crafting && !matches!(kind, Kind::Furnace(_));
+        let grid = vec![ItemStack::EMPTY; if kind.loose() { kind.size() } else { 0 }];
+        let container = kind.lidded();
         let player = &mut self.players[pid];
         player.windows = player.windows % 100 + 1;
         let id = player.windows;
@@ -423,8 +517,18 @@ impl Server {
         let source = (pos, data.block_of[usize::from(state)]);
         let lids = if blocks.is_empty() { vec![pos] } else { blocks.clone() };
         let (host, choice) = (None, 0);
-        player.window =
-            Some(Window { id, kind, source, blocks, host, choice, grid, shown: Vec::new(), values: [-1; 4] });
+        player.window = Some(Window {
+            id,
+            kind,
+            source,
+            blocks,
+            host,
+            choice,
+            grid,
+            shown: Vec::new(),
+            values: Vec::new(),
+            bench: Bench::new(),
+        });
         self.resend_window(pid);
         if container {
             self.show_lids(&lids, true);
@@ -478,15 +582,19 @@ impl Server {
         loose.extend(player.items[1..ARMOR].iter_mut().map(std::mem::take));
         player.items[0] = ItemStack::EMPTY;
         match window.as_mut() {
-            Some(window) if window.kind == Kind::Crafting => loose.extend(window.grid.drain(..).skip(1)),
-            Some(window) if window.kind == Kind::Trade => loose.extend(window.grid.drain(..).take(2)),
+            Some(window) if window.kind.loose() => {
+                let result = window.kind.result();
+                loose.extend(
+                    window.grid.drain(..).enumerate().filter(|(i, _)| Some(*i) != result).map(|(_, item)| item),
+                );
+            }
             _ => {}
         }
         player.drag = Default::default();
         loose.iter_mut().for_each(|item| _ = player.collect(item));
         loose.into_iter().filter(|i| !i.is_empty()).for_each(|item| self.throw(pid, item));
         if let Some(window) = window {
-            if window.host.is_none() && window.kind != Kind::Crafting && !matches!(window.kind, Kind::Furnace(_)) {
+            if window.host.is_none() && window.kind.lidded() {
                 let blocks = if window.blocks.is_empty() { vec![window.source.0] } else { window.blocks };
                 self.show_lids(&blocks, false);
             }

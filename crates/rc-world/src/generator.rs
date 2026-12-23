@@ -4,6 +4,7 @@
 //! equal worlds there. Flat worlds consist only of layers.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use rc_data::GameData;
 use rc_protocol::BlockPos;
@@ -58,12 +59,22 @@ impl Generator {
         match self {
             Self::Terrain(terrain) => terrain.chunk(pos),
             Self::Flat { layers, biome } => {
+                // Equal sections share their memory, above all the air.
+                let mut air = None;
                 let sections = std::array::from_fn(|i| {
+                    let empty = i * 16 >= layers.len();
+                    if let Some(air) = air.as_ref().filter(|_| empty) {
+                        return Arc::clone(air);
+                    }
                     let mut states = [0u16; VOLUME];
                     for (y, layer) in states.as_chunks_mut::<256>().0.iter_mut().enumerate() {
                         layer.fill(layers.get(i * 16 + y).copied().unwrap_or(0));
                     }
-                    Arc::new(Section::from_states(data, &states, BiomeStorage::Single(*biome)))
+                    let section = Arc::new(Section::from_states(data, &states, BiomeStorage::Single(*biome)));
+                    if empty {
+                        air = Some(section.clone());
+                    }
+                    section
                 });
                 let mut chunk = Chunk::new(pos, sections);
                 chunk.rebuild_heights(data);
@@ -76,6 +87,21 @@ impl Generator {
     pub fn rest(&self) {
         if let Self::Terrain(terrain) = self {
             terrain.rest();
+        }
+    }
+
+    /// Position of a nearby structure of one of these kinds, at least `gap` chunks away. Can take
+    /// seconds and ends early with `stop`.
+    pub fn seek(&self, goals: &[String], from: BlockPos, gap: i32, stop: &AtomicBool) -> Option<BlockPos> {
+        let Self::Terrain(terrain) = self else { return None };
+        terrain.world.structures.as_ref()?.seek(&terrain.world, goals, from, gap, stop)
+    }
+
+    /// Biome at sea level without generating anything.
+    pub fn biome(&self, x: i32, z: i32) -> u8 {
+        match self {
+            Self::Terrain(terrain) => terrain.world.biome_near(BlockPos::new(x, 63, z)),
+            Self::Flat { biome, .. } => *biome,
         }
     }
 

@@ -6,6 +6,7 @@
 #[macro_use]
 pub mod log;
 pub mod access;
+pub mod benches;
 pub mod blocks;
 pub mod boss;
 pub mod combat;
@@ -19,6 +20,7 @@ pub mod inventory;
 pub mod level;
 pub mod life;
 pub mod link;
+pub mod maps;
 pub mod missiles;
 pub mod mobs;
 pub mod motion;
@@ -41,10 +43,12 @@ pub mod server;
 pub mod spawning;
 pub mod species;
 mod start;
+mod support;
 pub mod tame;
 pub mod tracker;
 pub mod view;
 pub mod windows;
+pub mod workshop;
 pub mod world;
 
 pub use plugins::{Plugin, PluginCommand};

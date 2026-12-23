@@ -2,13 +2,14 @@
 //! happens in the outbox.
 
 use bytes::BufMut;
-use rc_data::data;
 use rc_data::ids::PlayOut;
+use rc_data::{GameData, data};
 use rc_protocol::{BlockPos, Nbt, Text, Uuid, Write};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::effects::{Effect, Modifier};
 use crate::folk::Offer;
+use crate::maps::Marker;
 
 pub type Buf = Vec<u8>;
 
@@ -510,6 +511,84 @@ pub fn merchant_offers(window: i32, offers: &[Offer], level: i32, experience: i3
     // Progress bar and restocking only concern settled villagers.
     out.boolean(settled);
     out.boolean(settled);
+    out
+}
+
+/// Recipes clients have to know themselves: what fits into which cell, and the stonecutter's list
+pub fn recipes(data: &GameData) -> Buf {
+    let mut out = begin(ids().update_recipes);
+    let smelting = |kind: &str| data.smelting.iter().filter(|r| r.kind == kind).flat_map(|r| &r.input).collect();
+    let sets: [(&str, Vec<&i32>); 8] = [
+        ("smithing_template", data.smithing.iter().flat_map(|r| &r.template).collect()),
+        ("smithing_base", data.smithing.iter().flat_map(|r| &r.base).collect()),
+        ("smithing_addition", data.smithing.iter().flat_map(|r| &r.addition).collect()),
+        ("furnace_input", smelting("smelting")),
+        ("blast_furnace_input", smelting("blasting")),
+        ("smoker_input", smelting("smoking")),
+        ("brewing_input", data.brewing.iter().map(|r| &r.input.0).collect()),
+        ("brewing_reagent", data.brewing.iter().flat_map(|r| &r.reagent).collect()),
+    ];
+    out.varint(sets.len() as i32);
+    for (name, mut items) in sets {
+        items.sort_unstable();
+        items.dedup();
+        out.string(&format!("minecraft:{name}"));
+        out.varint(items.len() as i32);
+        items.into_iter().for_each(|id| out.varint(*id));
+    }
+    let shown = data.registry_id("minecraft:slot_display", "minecraft:item_stack").unwrap_or(0);
+    out.varint(data.cutting.len() as i32);
+    for recipe in &data.cutting {
+        out.varint(recipe.input.len() as i32 + 1);
+        recipe.input.iter().for_each(|id| out.varint(*id));
+        out.varint(shown);
+        out.varint(recipe.result);
+        out.varint(i32::from(recipe.count).max(1));
+        out.varint(0);
+        out.varint(0);
+    }
+    out
+}
+
+/// Part of a map: corner, width and height, then the colors row by row
+pub type Patch<I> = ([u8; 2], [u8; 2], I);
+
+pub fn map_item_data(
+    id: i32,
+    scale: u8,
+    locked: bool,
+    markers: Option<&[Marker]>,
+    patch: Option<Patch<impl Iterator<Item = u8>>>,
+) -> Buf {
+    let mut out = begin(ids().map_item_data);
+    out.varint(id);
+    out.put_u8(scale);
+    out.boolean(locked);
+    out.boolean(markers.is_some());
+    if let Some(markers) = markers {
+        out.varint(markers.len() as i32);
+        for Marker { kind, at, turn } in markers {
+            out.varint(i32::from(*kind));
+            out.extend_from_slice(&[at[0] as u8, at[1] as u8, *turn]);
+            out.boolean(false);
+        }
+    }
+    let Some((from, size, colors)) = patch else {
+        out.put_u8(0);
+        return out;
+    };
+    out.extend_from_slice(&size);
+    out.extend_from_slice(&from);
+    let count = usize::from(size[0]) * usize::from(size[1]);
+    out.varint(count as i32);
+    out.reserve(count);
+    out.extend(colors);
+    out
+}
+
+pub fn open_book(offhand: bool) -> Buf {
+    let mut out = begin(ids().open_book);
+    out.varint(i32::from(offhand));
     out
 }
 

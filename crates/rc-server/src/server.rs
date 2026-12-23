@@ -12,6 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use rc_data::{GameData, Rng};
 use rc_protocol::crypto::hashed_seed;
 use rc_protocol::{BlockPos, Compound, Text, Uuid, Write};
+use rc_world::chunk::BlockEntity;
 use rc_world::storage::Storage;
 use rc_world::{ChunkPos, ItemStack};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -24,6 +25,7 @@ use crate::config::Config;
 use crate::entity::{Entities, Kind};
 use crate::level::Level;
 use crate::link;
+use crate::maps::Maps;
 use crate::net::{self, Join, Shared};
 use crate::packets::{self, Buf, game};
 use crate::player::{GameMode, Player, Players, Relay};
@@ -219,6 +221,9 @@ pub struct Server {
     pub stats: Stats,
     pub ids: Ids,
     pub furnaces: FxHashSet<BlockPos>,
+    /// Brewing stands in which something happens, and beacons with an effect
+    pub stands: FxHashSet<BlockPos>,
+    pub beacons: FxHashSet<BlockPos>,
     pub stop: Option<String>,
     pub dir: PathBuf,
     /// Reload scripts at the beginning of the next tick
@@ -232,6 +237,7 @@ pub struct Server {
     simulated: Vec<ChunkPos>,
     next_entity: i32,
     pub tree: Vec<Buf>,
+    pub maps: Maps,
 }
 
 pub struct Parts {
@@ -260,6 +266,7 @@ impl Server {
             ids: Ids::new(parts.data)?,
             tables: Tables::new(parts.data),
             recipes: Recipes::new(parts.data),
+            maps: Maps::new(parts.data, parts.storage.clone()),
             data: parts.data,
             config: parts.config,
             access: parts.access,
@@ -281,6 +288,8 @@ impl Server {
             plugins: parts.plugins,
             stats: Stats::new(),
             furnaces: FxHashSet::default(),
+            stands: FxHashSet::default(),
+            beacons: FxHashSet::default(),
             stop: None,
             dir: parts.dir,
             reload_plugins: false,
@@ -476,13 +485,23 @@ impl Server {
                 self.first_herds(pos);
             }
             self.world.resume_ticks(pos);
+            self.world.unpack(pos);
             let Some(live) = self.world.live(pos) else { continue };
             let furnaces = live.chunk.block_entities.iter().filter(|(_, e)| match e {
-                rc_world::chunk::BlockEntity::Furnace(f) => f.burn_left > 0 || !f.items[0].is_empty(),
+                BlockEntity::Furnace(f) => f.burn_left > 0 || !f.items[0].is_empty(),
                 _ => false,
             });
             let furnaces: Vec<BlockPos> = furnaces.map(|(key, _)| live.chunk.entity_pos(*key)).collect();
             self.furnaces.extend(furnaces);
+            for (key, entity) in &live.chunk.block_entities {
+                match entity {
+                    BlockEntity::Brewing(_) => _ = self.stands.insert(live.chunk.entity_pos(*key)),
+                    BlockEntity::Other(tag) if tag.string("primary_effect").is_some() => {
+                        self.beacons.insert(live.chunk.entity_pos(*key));
+                    }
+                    _ => {}
+                }
+            }
         }
         for pos in std::mem::take(&mut self.world.gone) {
             if !self.world.is_loaded(pos) {
@@ -506,6 +525,8 @@ impl Server {
             self.world.random_ticks(&self.tables, &chunks, picks, &mut self.rng);
         }
         self.tick_furnaces();
+        self.tick_stands();
+        self.tick_beacons();
     }
 
     fn tick_time(&mut self) {
@@ -783,6 +804,7 @@ impl Server {
         let performance = &self.config.settings.performance;
         let (autosave, unload) =
             (performance.autosave_seconds.max(10) * 20, performance.unload_after_seconds.max(1) * 20);
+        self.tend_maps();
         let (tracker, entities) = (&self.tracker, &self.entities);
         self.world.maintain(autosave, unload, &|pos| crate::entity::loose(tracker, entities, pos));
         let due: Vec<Pid> =
@@ -1024,6 +1046,7 @@ impl Server {
         let out = &mut player.out;
         out.send(login);
         out.send(packets::difficulty(difficulty));
+        out.send(packets::recipes(self.data));
         out.send(tree);
         let abilities = player.abilities();
         let out = &mut player.out;
@@ -1146,6 +1169,7 @@ impl Server {
         }
         let view = std::mem::take(&mut self.players[pid].view);
         self.release_view(pid, view);
+        self.forget_viewer(pid);
         let Some(player) = self.players.remove(pid) else { return };
         let reason = player.link.reason.lock().clone().unwrap_or_else(|| "Connection closed".into());
         player.link.fail(&reason);
@@ -1199,6 +1223,7 @@ impl Server {
     fn shutdown(&mut self) {
         let reason = self.stop.clone().unwrap_or_default();
         info!("Stopping the server");
+        self.maps.halt();
         for join in self.joining.drain(..) {
             join.link.fail(&reason);
         }
@@ -1223,6 +1248,7 @@ impl Server {
             warning!("{} chunks could not be saved", self.world.unsaved());
         }
         self.world.pool.finish();
+        self.maps.save_all();
         self.world.sync();
         info!("Everything saved");
     }

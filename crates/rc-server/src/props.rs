@@ -461,7 +461,12 @@ impl Server {
             Prop::Frame(frame) => {
                 let wall = step(block_at(entity.pos), frame.face ^ 1);
                 let holds = frame.fixed || !self.data.collision(self.world.block(wall)).is_empty();
-                entity.set_resting(true);
+                let map = frame.item.map().is_some();
+                if holds && map && entity.age.is_multiple_of(10) {
+                    let item = frame.item.clone();
+                    self.exhibit(entity.cell, &item, block_at(entity.pos), frame.face, entity.id);
+                }
+                entity.set_resting(!map);
                 if !holds {
                     self.drop_prop(entity, true);
                 }
@@ -535,7 +540,10 @@ impl Server {
                 }
             }
             Prop::Stand(stand) => out.extend(stand.items.iter_mut().map(std::mem::take)),
-            Prop::Frame(frame) => out.push(std::mem::take(&mut frame.item)),
+            Prop::Frame(frame) => {
+                self.unhang(&frame.item, block_at(pos));
+                out.push(std::mem::take(&mut frame.item));
+            }
             Prop::Cushion(color) => name = format!("{}_cushion", COLORS[*color as usize & 15]),
             Prop::Knot => name = String::new(),
             Prop::Crystal(_) | Prop::Fangs { .. } | Prop::Cloud { .. } => return,
@@ -597,6 +605,7 @@ impl Server {
                 Prop::Frame(frame) if !frame.fixed || creative => {
                     if by.is_some() && !frame.item.is_empty() {
                         let item = std::mem::take(&mut frame.item);
+                        self.unhang(&item, block_at(pos));
                         let glow = if frame.glow { "glow_" } else { "" };
                         if !creative {
                             self.scatter(pos, item);

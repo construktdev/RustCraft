@@ -73,6 +73,7 @@ enum Arg {
     Enchantment,
     Effect,
     Creature,
+    Structure,
     Position,
     Choice(&'static [&'static str]),
     Any,
@@ -138,6 +139,7 @@ const COMMANDS: &[Command] = commands! {
         [Arg::Creature, Arg::Position, Arg::Position, Arg::Position] => cmd_summon;
     "event" 2 "<raid|patrol|trader|stop> [player] [level]" "Sends raiders or a wandering trader, or ends all raids"
         [Arg::Choice(&["raid", "patrol", "trader", "stop"]), Arg::Player, Arg::Any] => cmd_event;
+    "locate" 2 "<structure>" "Looks for the nearest structure" [Arg::Structure] => cmd_locate;
     "title" 2 "<player> <text> [| subtitle]" "Shows a title" [Arg::Player, Arg::Any] => cmd_title;
     "time" 2 "<set|add|query> [value]" "Sets the time of day"
         [Arg::Choice(&["set", "add", "query"]), Arg::Choice(&["day", "noon", "night", "midnight"])] => cmd_time;
@@ -169,6 +171,11 @@ const COMMANDS: &[Command] = commands! {
     "save-all" 4 "" "Saves the world and players" [] => cmd_save;
     "stop" 4 "" "Stops the server" [] => cmd_stop;
 };
+
+/// Structures by name, such as `village_plains`
+fn structures(data: &rc_data::GameData) -> impl Iterator<Item = &str> {
+    data.worldgen.entries.get("structure").into_iter().flatten().map(|(name, _)| &**name)
+}
 
 fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name || c.aliases.contains(&name))
@@ -345,6 +352,7 @@ impl Server {
             Arg::Enchantment => resources(&mut data.registry("minecraft:enchantment").iter().map(String::as_str)),
             Arg::Effect => resources(&mut data.effects.iter().map(|e| e.name.as_str())),
             Arg::Creature => resources(&mut species::names()),
+            Arg::Structure => resources(&mut structures(data)),
             Arg::Rule => matching(Rules::NAMES),
             Arg::Choice(options) => matching(options),
             Arg::Position => matching(&["~"]),
@@ -560,6 +568,7 @@ impl Server {
     fn cmd_mspt(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         self.cmd_tps(from, args)?;
         let world = self.world.stats();
+        let (maps, images) = self.maps.stats();
         let up = self.stats.started.elapsed().as_secs();
         let lines = [
             format!(
@@ -577,6 +586,7 @@ impl Server {
                 world.cached >> 20,
                 self.world.generated
             ),
+            format!("&6Maps&7: {maps} loaded ({} KiB)", images >> 10),
             format!(
                 "&6Jobs&7: {} pending on {} threads, {} scheduled block ticks, {} furnaces",
                 self.world.pool.open(),
@@ -887,6 +897,29 @@ impl Server {
             }
         }
         self.reply(from, format!("Sent: {kind}"));
+        Ok(())
+    }
+
+    fn cmd_locate(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
+        let name = rc_data::short(args.get(0).ok_or("Usage: /locate <structure>")?).to_owned();
+        if !structures(self.data).any(|known| known == name) {
+            return Err(format!("Unknown structure `{name}`"));
+        }
+        let start = match from {
+            Source::Player(pid) => self.players[*pid].block(),
+            _ => self.level.spawn,
+        };
+        let source = std::mem::replace(from, Source::Plugin);
+        self.seek((vec![name.clone()], start, 0), None, move |server, found| {
+            let answer = match found.map(|found| found.pos) {
+                Some(at) => {
+                    let far = f64::from(at.x - start.x).hypot(f64::from(at.z - start.z));
+                    Text::new(format!("The nearest {name} is at {} ~ {} ({far:.0} blocks away)", at.x, at.z))
+                }
+                None => Text::new(format!("There is no {name} nearby")).color(Color::Red),
+            };
+            server.reply(&source, answer);
+        });
         Ok(())
     }
 

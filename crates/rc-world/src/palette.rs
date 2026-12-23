@@ -99,6 +99,7 @@ impl BlockStorage {
         }
         let bits = bits_for(palette.len());
         let data = with_bits!(bits, B => pack::<B>(&indices));
+        palette.shrink_to_fit();
         Self::Paletted { bits, palette, data }
     }
 

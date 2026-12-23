@@ -174,6 +174,15 @@ pub struct Item {
     pub compost: f32,
     /// Enchantability
     pub enchantable: i32,
+    /// Items that mend this one in an anvil
+    pub mended_by: Vec<i32>,
+    /// Number of potions a brewing stand makes with this as fuel
+    pub brew_fuel: i32,
+    pub dye: Option<i32>,
+    /// Material this gives an armor trim
+    pub trim_material: Option<i32>,
+    /// Patterns this offers in a loom
+    pub patterns: Vec<i32>,
     /// Block this item places
     pub block: Option<u16>,
     /// Wall variant of the block (torches, signs, banners)
@@ -191,6 +200,10 @@ impl Item {
 pub struct BlockSet(Vec<u64>);
 
 impl BlockSet {
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+
     pub fn insert(&mut self, block: u16) {
         let word = usize::from(block / 64);
         if self.0.len() <= word {
@@ -267,6 +280,10 @@ pub struct GameData {
     pub tags: BTreeMap<String, BTreeMap<String, Vec<i32>>>,
     pub recipes: Vec<RawRecipe>,
     pub smelting: Vec<RawSmelting>,
+    /// Recipes of the stonecutter in the order in which clients list them
+    pub cutting: Vec<raw::RawCutting>,
+    pub smithing: Vec<raw::RawSmithing>,
+    pub brewing: Vec<raw::RawBrewing>,
     loot: Vec<Option<LootTable>>,
     /// Loot tables by name, such as `entities/cow`
     tables: BTreeMap<String, LootTable>,
@@ -282,6 +299,9 @@ pub struct GameData {
     pub damage: Vec<(String, f32)>,
     /// Offers of the merchants, such as `farmer/level_1`
     pub trades: BTreeMap<String, raw::TradeSet>,
+    pub charts: Vec<raw::Chart>,
+    /// Color on maps per state, 0 = see-through
+    pub map_color: Box<[u8]>,
     pub worldgen: Worldgen,
     block_names: HashMap<Box<str>, u16>,
     item_names: HashMap<Box<str>, i32>,
@@ -386,10 +406,17 @@ impl GameData {
                     damage_per_block: t.damage_per_block,
                     rules: t.rules.iter().map(|(names, speed, ok)| (to_set(names), *speed, *ok)).collect(),
                 }),
-                remainder: item.remainder.and_then(|n| item_names.get(n.as_str()).copied()).unwrap_or(0),
+                remainder: vessel(&item.name, item.remainder.as_deref())
+                    .and_then(|n| item_names.get(n).copied())
+                    .unwrap_or(0),
                 fuel: item.fuel,
                 compost: item.compost,
                 enchantable: item.enchantable,
+                mended_by: item.mended_by,
+                brew_fuel: item.brew_fuel,
+                dye: item.dye,
+                trim_material: item.trim_material,
+                patterns: item.patterns,
                 name: item.name.into(),
                 block,
                 wall_block,
@@ -437,6 +464,9 @@ impl GameData {
             tags: raw.tags,
             recipes: raw.recipes,
             smelting: raw.smelting,
+            cutting: raw.cutting,
+            smithing: raw.smithing,
+            brewing: raw.brewing,
             loot,
             tables,
             entities: raw.entities,
@@ -446,6 +476,8 @@ impl GameData {
             potions: raw.potions,
             damage: raw.damage,
             trades: raw.trades,
+            charts: raw.charts,
+            map_color: raw.states.iter().map(|s| s.8).collect(),
             worldgen: raw.worldgen,
             block_names,
             item_names,
@@ -621,6 +653,11 @@ impl GameData {
         self.tables.get(short(name))
     }
 
+    /// Destination of an explorer map
+    pub fn chart(&self, item: i32) -> Option<&raw::Chart> {
+        self.charts.iter().find(|chart| chart.item == item)
+    }
+
     /// Index and serializer of a metadata field such as `Sheep.DATA_WOOL_ID`.
     pub fn field(&self, name: &str) -> Option<(u8, i32)> {
         self.fields.get(name).copied()
@@ -665,4 +702,13 @@ pub fn save(raw: &RawData, path: &Path) -> Result<(), String> {
     serde_json::to_writer(&mut out, raw).map_err(|e| e.to_string())?;
     out.finish().and_then(|mut w| w.flush()).map_err(error)?;
     fs::rename(&temporary, path).map_err(error)
+}
+
+/// What is left of an item after use. For some items only the code of the game knows it, not the data.
+fn vessel<'a>(name: &str, known: Option<&'a str>) -> Option<&'a str> {
+    known.or(match name.trim_start_matches("minecraft:") {
+        "water_bucket" | "lava_bucket" | "milk_bucket" => Some("minecraft:bucket"),
+        "dragon_breath" => Some("minecraft:glass_bottle"),
+        _ => None,
+    })
 }

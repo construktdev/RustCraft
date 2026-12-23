@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Increase on every incompatible change to these structures.
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 8;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct RawData {
@@ -43,10 +43,15 @@ pub struct RawData {
     pub damage: Vec<(String, f32)>,
     pub recipes: Vec<RawRecipe>,
     pub smelting: Vec<RawSmelting>,
+    /// Recipes of the stonecutter in the order in which clients list them
+    pub cutting: Vec<RawCutting>,
+    pub smithing: Vec<RawSmithing>,
+    pub brewing: Vec<RawBrewing>,
     /// `blocks/stone`, `entities/cow`, `chests/igloo_chest`, ...
     pub loot: BTreeMap<String, LootTable>,
     /// `farmer/level_1`, `wandering_trader/common`, ...
     pub trades: BTreeMap<String, TradeSet>,
+    pub charts: Vec<Chart>,
     pub worldgen: Worldgen,
 }
 
@@ -107,6 +112,8 @@ pub struct RawEnchantment {
     /// Cost of the first level and surcharge for each further one
     pub min_cost: (i32, i32),
     pub max_cost: (i32, i32),
+    /// Price per level in the anvil
+    pub anvil_cost: i32,
     pub items: Vec<i32>,
     /// Incompatible enchantments
     pub excludes: Vec<i32>,
@@ -132,9 +139,10 @@ pub struct RawBlock {
     pub block_entity: i32,
 }
 
-/// flags, light, light dampening, fluid, fluid amount, hardness, shape, supporting faces
+/// flags, light, light dampening, fluid, fluid amount, hardness, shape, supporting faces, color on
+/// maps
 #[derive(Serialize, Deserialize, Clone, Copy)]
-pub struct RawState(pub u16, pub u8, pub u8, pub u8, pub u8, pub f32, pub u16, pub u32);
+pub struct RawState(pub u16, pub u8, pub u8, pub u8, pub u8, pub f32, pub u16, pub u32, pub u8);
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct RawItem {
@@ -177,6 +185,19 @@ pub struct RawItem {
     /// Enchantability
     #[serde(default, skip_serializing_if = "is_default")]
     pub enchantable: i32,
+    /// Items that mend this one in an anvil
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mended_by: Vec<i32>,
+    /// Number of potions a brewing stand makes with this as fuel
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub brew_fuel: i32,
+    /// Color, the material of an armor trim and patterns for banners as IDs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dye: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_material: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<i32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -211,6 +232,31 @@ pub struct RawSmelting {
     pub count: u8,
     pub ticks: u32,
     pub experience: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RawCutting {
+    pub input: Vec<i32>,
+    pub result: i32,
+    pub count: u8,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RawSmithing {
+    pub template: Vec<i32>,
+    pub base: Vec<i32>,
+    pub addition: Vec<i32>,
+    /// The new item or the ID of the trim pattern
+    pub result: i32,
+    pub trim: bool,
+}
+
+/// Item and kind of potion before and after
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RawBrewing {
+    pub input: (i32, Vec<i32>),
+    pub reagent: Vec<i32>,
+    pub output: (i32, i32),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -321,6 +367,17 @@ pub struct LootTable {
     pub modifiers: Vec<Modifier>,
 }
 
+/// An explorer map: item and what it leads to
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Chart {
+    pub item: i32,
+    /// Structures without `minecraft:`
+    pub goals: Vec<String>,
+    /// Marker at the destination by ID
+    pub mark: i32,
+    pub zoom: u8,
+}
+
 /// Offers of a merchant from which some are drawn.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TradeSet {
@@ -347,4 +404,10 @@ pub struct Trade {
     pub sway: f32,
     /// Origins of the villagers who offer it, empty = all
     pub homes: Vec<String>,
+}
+
+impl Trade {
+    pub fn lives_in(&self, home: &str) -> bool {
+        self.homes.is_empty() || self.homes.iter().any(|name| name == home)
+    }
 }

@@ -7,6 +7,7 @@ use rc_data::GameData;
 use rc_protocol::BlockPos;
 use rc_world::ItemStack;
 
+use crate::benches::{self, Bench, Work};
 use crate::folk::Offer;
 use crate::recipes::Recipes;
 
@@ -38,6 +39,21 @@ pub enum Kind {
     },
     /// Two inputs and the goods of a merchant
     Trade,
+    Stonecutter,
+    /// Template, item, material, result
+    Smithing,
+    /// Banner, dye, pattern, result
+    Loom,
+    Cartography,
+    Anvil,
+    Grindstone,
+    /// Item and lapis lazuli
+    Enchanting,
+    /// Three bottles, ingredient, fuel
+    Brewing,
+    Beacon,
+    /// Shows only the book, without the player inventory
+    Lectern,
 }
 
 /// What an animal wears besides its saddle
@@ -73,7 +89,11 @@ impl Kind {
             Self::Hopper => 5,
             Self::Shulker => 27,
             Self::Mount { columns, .. } => 2 + 3 * usize::from(columns),
-            Self::Trade => 3,
+            Self::Trade | Self::Cartography | Self::Anvil | Self::Grindstone => 3,
+            Self::Stonecutter | Self::Enchanting => 2,
+            Self::Smithing | Self::Loom => 4,
+            Self::Brewing => 5,
+            Self::Beacon | Self::Lectern => 1,
         }
     }
 
@@ -91,7 +111,43 @@ impl Kind {
             Self::Dispenser => "minecraft:generic_3x3",
             Self::Hopper => "minecraft:hopper",
             Self::Shulker => "minecraft:shulker_box",
+            Self::Stonecutter => "minecraft:stonecutter",
+            Self::Smithing => "minecraft:smithing",
+            Self::Loom => "minecraft:loom",
+            Self::Cartography => "minecraft:cartography_table",
+            Self::Anvil => "minecraft:anvil",
+            Self::Grindstone => "minecraft:grindstone",
+            Self::Enchanting => "minecraft:enchantment",
+            Self::Brewing => "minecraft:brewing_stand",
+            Self::Beacon => "minecraft:beacon",
+            Self::Lectern => "minecraft:lectern",
         }
+    }
+
+    /// Cell in which a result appears that takes its ingredients along
+    pub fn result(self) -> Option<usize> {
+        match self {
+            Self::Own | Self::Crafting => Some(0),
+            Self::Stonecutter => Some(1),
+            Self::Trade | Self::Cartography | Self::Anvil | Self::Grindstone => Some(2),
+            Self::Smithing | Self::Loom => Some(3),
+            _ => None,
+        }
+    }
+
+    /// Workplaces whose result follows from [`benches::result`]
+    fn makes(self) -> bool {
+        self.result().is_some() && !matches!(self, Self::Own | Self::Crafting | Self::Trade)
+    }
+
+    /// The content lies there only as long as the window is open.
+    pub fn loose(self) -> bool {
+        self != Self::Own && self.result().is_some() || matches!(self, Self::Enchanting | Self::Beacon)
+    }
+
+    /// Containers with a lid or at least with a sound on opening
+    pub fn lidded(self) -> bool {
+        matches!(self, Self::Chest(_) | Self::Dispenser | Self::Hopper | Self::Shulker)
     }
 }
 
@@ -110,7 +166,9 @@ pub struct Window {
     /// What only lies here while the window is open: crafting grid or goods for a merchant
     pub grid: Vec<ItemStack>,
     pub shown: Vec<ItemStack>,
-    pub values: [i32; 4],
+    /// Values shown to the client, such as the progress of a furnace
+    pub values: Vec<i32>,
+    pub bench: Bench,
 }
 
 /// Distribution in progress by dragging with the button held down.
@@ -135,6 +193,8 @@ pub struct Board<'a> {
     /// Number of pieces taken from a furnace
     pub smelted: i32,
     pub deal: Deal,
+    pub bench: Bench,
+    pub work: Work,
 }
 
 impl Board<'_> {
@@ -160,7 +220,7 @@ impl Board<'_> {
     }
 
     fn is_result(&self, slot: usize) -> bool {
-        slot == 0 && self.grid().is_some() || slot == 2 && self.kind == Kind::Trade
+        self.kind.result() == Some(slot)
     }
 
     fn is_output(&self, slot: usize) -> bool {
@@ -192,6 +252,9 @@ impl Board<'_> {
                     Gear::None => false,
                 }
             }
+            _ if slot < self.main() && (self.kind.makes() || self.kind.loose() || self.kind == Kind::Brewing) => {
+                self.kind == Kind::Crafting || benches::accepts(self.data, self.kind, slot, item)
+            }
             Kind::Shulker if slot < 27 => !self.data.item(item.id).name.ends_with("shulker_box"),
             _ => true,
         }
@@ -201,6 +264,8 @@ impl Board<'_> {
         let single = match self.kind {
             Kind::Own => (ARMOR..ARMOR + 4).contains(&slot),
             Kind::Mount { .. } => slot < 2,
+            Kind::Enchanting | Kind::Beacon => slot == 0,
+            Kind::Brewing => slot < 3,
             _ => false,
         };
         if single { 1 } else { item.max_stack() }
@@ -277,8 +342,15 @@ impl Board<'_> {
         if self.kind == Kind::Trade {
             self.display();
         }
+        if let Some(slot) = self.kind.result().filter(|_| self.kind.makes()) {
+            self.slots[slot] = benches::result(self.data, self.kind, &self.slots, &mut self.bench, self.creative);
+        }
         if let Some((start, width)) = self.grid() {
-            self.slots[0] = self.recipes.find(&self.slots[start..start + width * width], width);
+            let grid = &self.slots[start..start + width * width];
+            self.slots[0] = self.recipes.find(grid, width);
+            if self.slots[0].is_empty() {
+                self.slots[0] = benches::copy_map(self.data, &self.slots[start..start + width * width], &self.bench);
+            }
         }
     }
 
@@ -286,6 +358,11 @@ impl Board<'_> {
     fn craft(&mut self) {
         if self.kind == Kind::Trade {
             self.settle();
+            return;
+        }
+        if self.kind.makes() {
+            benches::spend(self.data, self.kind, &mut self.slots, &self.bench, self.creative, &mut self.work);
+            self.refresh();
             return;
         }
         let Some((start, width)) = self.grid() else { return };
@@ -310,9 +387,17 @@ impl Board<'_> {
         }
     }
 
+    /// An anvil only hands over what the player can pay for.
+    fn affordable(&self) -> bool {
+        self.kind != Kind::Anvil || self.creative || self.bench.levels - self.work.levels >= self.bench.price
+    }
+
     /// Takes out up to `amount` pieces, for results always everything.
     fn take(&mut self, slot: usize, amount: i32) -> ItemStack {
         if self.is_result(slot) {
+            if !self.affordable() {
+                return ItemStack::EMPTY;
+            }
             let item = self.slots[slot].clone();
             if !item.is_empty() {
                 self.craft();
@@ -348,7 +433,7 @@ impl Board<'_> {
         if self.is_result(slot) {
             // The entire result has to fit, otherwise it stays.
             let kind = self.slots[slot].id;
-            while !self.slots[slot].is_empty() && self.slots[slot].id == kind {
+            while !self.slots[slot].is_empty() && self.slots[slot].id == kind && self.affordable() {
                 let mut item = self.slots[slot].clone();
                 let before = self.slots.clone();
                 self.shift(&mut item, main..end, true);
@@ -386,6 +471,17 @@ impl Board<'_> {
                         self.shift(&mut item, 0..1, false);
                     } else if self.recipes.fuel(item.id) > 0 {
                         self.shift(&mut item, 1..2, false);
+                    }
+                }
+                // Fuel and lapis lazuli have a place of their own that comes first.
+                Kind::Brewing => {
+                    self.shift(&mut item, 4..5, false);
+                    self.shift(&mut item, 0..4, false);
+                }
+                Kind::Enchanting => {
+                    self.shift(&mut item, 1..2, false);
+                    if !self.accepts(1, &item) {
+                        self.shift(&mut item, 0..1, false);
                     }
                 }
                 _ => self.shift(&mut item, 0..main, false),

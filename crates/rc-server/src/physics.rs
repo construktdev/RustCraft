@@ -6,7 +6,8 @@ use rc_protocol::BlockPos;
 use rc_world::ItemStack;
 use rc_world::chunk::{Chunk, ChunkPos, MIN_Y};
 
-use crate::blocks::{Growth, Pair, Support, Tables, face_of, step};
+use crate::blocks::{Growth, Pair, Tables, face_of, step};
+use crate::support::Support;
 use crate::world::{Effect, TickKind, World, around};
 
 /// Upper limit per tick. The rest follows in the next one, the server stays responsive.
@@ -80,7 +81,14 @@ impl World {
             }
             _ => {}
         }
-        if traits.support != Support::None && !self.supported(tables, pos, state) {
+        if let Support::Cling { .. } = traits.support
+            && self.surrounded(pos)
+            && let Some(left) = self.scene(tables, |scene| scene.trimmed(pos, state)).filter(|left| *left != state)
+        {
+            self.place(pos, left);
+            return;
+        }
+        if traits.support != Support::None && self.surrounded(pos) && !self.supported(tables, pos, state) {
             self.break_block(pos, true, rng);
             return;
         }

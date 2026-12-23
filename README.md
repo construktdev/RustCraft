@@ -44,13 +44,15 @@ If you open the server to others, the
 |---|---|
 | **World** | Vanilla seeds: the same seed gives the same Overworld as in the game, including biomes, caves, ores, plants and structures such as villages, mineshafts, strongholds, ocean monuments and woodland mansions; flat worlds; sky and block light; storage in the game's region format |
 | **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, ender dragon (through `/summon`), elder guardian and evoker |
+| **Maps** | Drawing while held, with players, banners and item frames as markers; enlarging, locking and copying in the cartography table or crafting grid; explorer maps from chests and cartographers that lead to the real structure; `/locate` |
 | **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, armor stands and item frames, placed by hand and, where they belong, in generated structures |
 | **Survival** | Mining with tools and enchantments, loot tables, hunger, healing, fall damage, drowning, fire, lava, beds, death and respawning, experience |
 | **Crafting** | 1185 crafting recipes, crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes |
+| **Workstations** | Stonecutter, smithing table with armor trims, loom, anvil, grindstone, enchanting table with bookshelves, brewing stand, beacon, lectern with books, cauldron; each one gives a villager its profession |
 | **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, snowballs, ender pearls, splash potions, TNT |
 | **Effects** | Status effects from food, potions, arrows and `/effect`, including their modifiers |
 | **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, time of day, weather |
-| **Administration** | 42 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
+| **Administration** | 43 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
 | **Protection** | Movement checks (speed, flying, through walls), reach checks, anti-xray, packet, connection and chat limits |
 | **Network** | Encrypted login with a Microsoft account, compression, Velocity forwarding |
 
@@ -64,6 +66,8 @@ If you open the server to others, the
   are kept and only rebuilt after a change.
 - **Copy only when needed.** For saving, the background threads receive a snapshot without the world being paused or
   duplicated.
+- **Memory goes back.** Buffers, generator caches and maps nobody looks at are freed after a while. Without players, a
+  freshly started server settles at about 70 MiB.
 - **Metered chunks.** Each client receives as many chunks as it reports it can process.
 
 ### Measurements
@@ -72,8 +76,8 @@ A tick may take at most 50 ms for the game to run at 20 TPS. In all cases it was
 
 | Test clients | Mobs and other entities | Average tick | 95% below | Maximum | Memory |
 |---|---:|---:|---:|---:|---:|
-| 300 milling about in a small area | 566 | 5.42 ms | 7.35 ms | 12.56 ms | 384 MiB |
-| 100 flying into new terrain | 921 | 12.10 ms | 17.52 ms | 23.53 ms | 439 MiB |
+| 300 milling about in a small area | 456 | 4.44 ms | 6.08 ms | 8.28 ms | 247 MiB |
+| 100 flying into new terrain | 960 | 11.00 ms | 15.39 ms | 18.40 ms | 290 MiB |
 
 View distance was 10. In the second case, the median join took 0.6 seconds until the full view was in place.
 
@@ -240,20 +244,19 @@ building. Only Windows 11 has been tested so far.
 ## Limitations
 
 - **Mobs are close to the game, but not identical.** Parrots do not sit on shoulders, llamas do not form caravans,
-  cartographers sell no explorer maps, and there are no shulkers. The ender dragon has no End to live in: it circles the
-  place where it was summoned and never lands.
+  and there are no shulkers. The ender dragon has no End to live in: it circles the place where it was summoned and
+  never lands.
 - **Chest contents** come from the game's loot tables and are fixed by the seed, but individual rolls differ from the
   game.
 - **No redstone.** Levers, buttons and doors can be operated by hand but do not switch anything. Hoppers, dispensers and
   droppers store items but do not move them. Pistons stay still.
 - **Overworld only.** Portals lead nowhere.
-- **Workstations without function:** enchanting table, anvil, grindstone, stonecutter, smithing table, loom, cartography
-  table, brewing stand, beacon. Enchantments and potions are available through `/enchant` and `/give`.
-- **Decorative only:** cauldron, campfire, flower pot, sponge, note block, jukebox, lectern, chiseled bookshelf, respawn
-  anchor and beehive.
+- **Workstations:** the enchanting table follows the rules of the game but rolls its own offers. Rain and dripstone do
+  not fill cauldrons.
+- **Decorative only:** campfire, flower pot, sponge, note block, jukebox, chiseled bookshelf, respawn anchor and beehive.
 - **Items without effect:** crossbow, trident, fishing rod, fireworks, wind charges, lingering potions, elytra, totem of
-  undying, boats and paintings. Recipes with special rules are also missing, such as dyeing armor,
-  repairing in the crafting grid and maps.
+  undying, boats and paintings. Recipes with special rules are also missing, such as dyeing armor and
+  repairing in the crafting grid.
 - **Simplified:** experience goes directly to players instead of through orbs, copper does not age, and advancements and
   statistics are not tracked.
 - **Chat without signatures.** On joining, the game points out that messages cannot be verified.

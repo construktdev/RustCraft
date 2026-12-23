@@ -58,7 +58,7 @@ import net.minecraft.world.phys.*;
 /**
  * Checks a running server with the protocol classes of a locally installed game version.
  *
- * Usage: play HOST PORT WORLD_FOLDER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | zoo HOST PORT | bosses HOST PORT | crypto HOST PORT
+ * Usage: play HOST PORT WORLD_FOLDER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | zoo HOST PORT | benches HOST PORT | maps HOST PORT | holders HOST PORT | bosses HOST PORT | crypto HOST PORT
  *
  * Original source code. It uses the classes of the installation only at runtime and contains nothing from them.
  */
@@ -540,6 +540,9 @@ public final class ClientCheck {
             case "magic" -> magic(args[1], Integer.parseInt(args[2]));
             case "tour" -> tour(args[1], Integer.parseInt(args[2]), Integer.parseInt(args[3]));
             case "zoo" -> zoo(args[1], Integer.parseInt(args[2]));
+            case "benches" -> benches(args[1], Integer.parseInt(args[2]));
+            case "maps" -> maps(args[1], Integer.parseInt(args[2]));
+            case "holders" -> holders(args[1], Integer.parseInt(args[2]));
             case "bosses" -> bosses(args[1], Integer.parseInt(args[2]));
             case "crypto" -> crypto(args[1], Integer.parseInt(args[2]));
             default -> throw new IllegalArgumentException(args[0]);
@@ -1167,6 +1170,496 @@ public final class ClientCheck {
     }
 
     /** Every kind of creature, trading, a raid and the bosses. The player needs operator rights, the world should be flat. */
+    /** Value the open window shows, such as a price. */
+    static int reading(Client a, int index) {
+        var p = a.last(ClientboundContainerSetDataPacket.class, x -> x.getContainerId() == a.windowId && x.getId() == index);
+        return p == null ? Integer.MIN_VALUE : p.getValue();
+    }
+
+    /** Puts a block down, opens it and lays items from the bar into its cells. */
+    static void bench(Client a, BlockPos at, String block, MenuType<?> menu, String... items) throws Exception {
+        if (a.menu != null) a.send(new ServerboundContainerClosePacket(a.windowId));
+        a.menu = null;
+        a.command("clear");
+        a.command("setblock " + at.getX() + " " + at.getY() + " " + at.getZ() + " air");
+        a.command("setblock " + at.getX() + " " + at.getY() + " " + at.getZ() + " " + block);
+        a.await(() -> a.count(Items.DIAMOND_BLOCK) == 0 && a.inventory[36].isEmpty(), 1000);
+        for (int i = 0; i < items.length; i++) {
+            int slot = 36 + i;
+            a.command("give @s " + items[i]);
+            if (!a.await(() -> !a.inventory[slot].isEmpty(), 2000)) problem("Not received: " + items[i]);
+        }
+        a.hold(8);
+        a.use(at, Direction.UP);
+        a.expect(block + " opens", () -> a.menu == menu && !a.window.isEmpty());
+        int bar = a.window.size() - 9;
+        for (int i = 0; i < items.length; i++) {
+            a.click(bar + i, 0, ContainerInput.QUICK_MOVE, Map.of());
+            Thread.sleep(80);
+        }
+        Thread.sleep(150);
+    }
+
+    static ItemStack made(Client a, int slot) throws Exception {
+        a.await(() -> !a.window.get(slot).isEmpty(), 1500);
+        var made = a.window.get(slot).copy();
+        a.click(slot, 0, ContainerInput.PICKUP, Map.of());
+        a.await(() -> ItemStack.isSameItemSameComponents(a.cursor, made), 1500);
+        return a.cursor;
+    }
+
+    static void press(Client a, int button) throws Exception {
+        a.send(new ServerboundContainerButtonClickPacket(a.windowId, button));
+        Thread.sleep(150);
+    }
+
+    static void benches(String host, int port) throws Exception {
+        OUT.println("Workplaces");
+        var a = join(host, port, "Keeper", 6);
+        enter(a);
+        a.command("gamerule spawn_mobs false");
+        a.command("time set 3000");
+        a.command("gamemode survival");
+        a.expect("Survival mode", () -> a.mode == GameType.SURVIVAL);
+        var at = BlockPos.containing(a.pos);
+        var spot = at.offset(2, 0, 0);
+
+        var recipes = a.last(ClientboundUpdateRecipesPacket.class, p -> true);
+        check(recipes != null && recipes.itemSets().size() >= 8, "Recipe properties for all windows");
+        if (recipes != null) {
+            var granite = recipes.stonecutterRecipes().selectByInput(stack(Items.STONE, 1));
+            check(granite.size() > 3, granite.size() + " stonecutter recipes for stone");
+        }
+
+        var jobs = List.of("blast_furnace", "smoker", "cartography_table", "brewing_stand", "composter", "barrel", "fletching_table",
+            "water_cauldron[level=2]", "lectern", "stonecutter", "loom", "smithing_table", "grindstone");
+        for (int i = 0; i < jobs.size(); i++) {
+            a.command("setblock " + (at.getX() - 6 + i) + " " + at.getY() + " " + (at.getZ() + 5) + " " + jobs.get(i));
+            a.command("summon villager ~" + (i - 6) + " ~ ~3");
+        }
+        var found = new TreeSet<String>();
+        a.await(() -> {
+            found.clear();
+            for (var e : a.entities.values()) {
+                if (e.getType() != EntityTypes.VILLAGER) continue;
+                var p = a.last(ClientboundSetEntityDataPacket.class, x -> x.id() == e.getId() && x.packedItems().stream().anyMatch(v -> v.value() instanceof net.minecraft.world.entity.npc.villager.VillagerData));
+                if (p == null) continue;
+                for (var v : p.packedItems()) if (v.value() instanceof net.minecraft.world.entity.npc.villager.VillagerData d) found.add(d.profession().unwrapKey().orElseThrow().identifier().getPath());
+            }
+            found.remove("none");
+            return found.size() == 13;
+        }, 25000);
+        check(found.size() == 13, found.size() + " professions: " + found);
+        a.command("kill @e[type=villager]");
+        for (int i = 0; i < jobs.size(); i++) a.command("setblock " + (at.getX() - 6 + i) + " " + at.getY() + " " + (at.getZ() + 5) + " air");
+
+        bench(a, spot, "stonecutter", MenuType.STONECUTTER, "stone 3");
+        press(a, 0);
+        check(!made(a, 1).isEmpty() && a.window.get(0).getCount() == 2, "Cut: " + a.cursor);
+
+        bench(a, spot, "smithing_table", MenuType.SMITHING, "netherite_upgrade_smithing_template", "diamond_sword", "netherite_ingot");
+        check(made(a, 3).is(Items.NETHERITE_SWORD), "Forged: " + a.cursor);
+        bench(a, spot, "smithing_table", MenuType.SMITHING, "bolt_armor_trim_smithing_template", "iron_chestplate", "amethyst_shard");
+        check(made(a, 3).has(DataComponents.TRIM), "Trimmed: " + a.cursor.get(DataComponents.TRIM));
+
+        bench(a, spot, "loom", MenuType.LOOM, "white_banner", "red_dye");
+        press(a, 3);
+        check(made(a, 3).getOrDefault(DataComponents.BANNER_PATTERNS, net.minecraft.world.level.block.entity.BannerPatternLayers.EMPTY).layers().size() == 1, "Woven: " + a.cursor.get(DataComponents.BANNER_PATTERNS));
+
+        bench(a, spot, "cartography_table", MenuType.CARTOGRAPHY_TABLE, "paper 5");
+        check(a.window.get(1).getCount() == 5, "Paper lies in the second cell");
+        a.send(new ServerboundContainerClosePacket(a.windowId));
+        a.expect("Closing gives the paper back", () -> a.count(Items.PAPER) == 5);
+
+        a.command("xp set @s 40 levels");
+        bench(a, spot, "anvil", MenuType.ANVIL, "diamond_sword");
+        a.send(new ServerboundRenameItemPacket("Excalibur"));
+        a.await(() -> reading(a, 0) == 1, 2000);
+        check(reading(a, 0) == 1 && made(a, 2).getHoverName().getString().equals("Excalibur"), "Renamed for one level: " + a.cursor.getHoverName().getString());
+        a.expect("The level is gone", () -> { var p = a.last(ClientboundSetExperiencePacket.class, x -> true); return p != null && p.getExperienceLevel() == 39; });
+
+        for (int x = -2; x <= 2; x++) for (int z = -2; z <= 2; z++) {
+            if ((Math.abs(x) == 2 || Math.abs(z) == 2) && !(x == -2 && z == 0)) a.command("setblock " + (spot.getX() + x) + " " + (spot.getY() + 1) + " " + (spot.getZ() + z) + " bookshelf");
+        }
+        bench(a, spot, "enchanting_table", MenuType.ENCHANTMENT, "diamond_pickaxe", "lapis_lazuli 5");
+        a.await(() -> reading(a, 2) > 0, 2000);
+        check(reading(a, 2) == 30 && reading(a, 6) >= 0 && reading(a, 9) > 0, "Offers for " + reading(a, 0) + ", " + reading(a, 1) + " and " + reading(a, 2) + " levels");
+        press(a, 2);
+        a.expect("Enchanted for three lapis lazuli", () -> a.window.get(0).isEnchanted() && a.window.get(1).getCount() == 2);
+        OUT.println("  " + a.window.get(0).getEnchantments());
+        var enchanted = made(a, 0).copy();
+        a.command("fill " + (spot.getX() - 2) + " " + (spot.getY() + 1) + " " + (spot.getZ() - 2) + " " + (spot.getX() + 2) + " " + (spot.getY() + 1) + " " + (spot.getZ() + 2) + " air");
+        a.click(0, 0, ContainerInput.PICKUP, Map.of());
+
+        bench(a, spot, "grindstone", MenuType.GRINDSTONE, "stick");
+        a.send(new ServerboundContainerClosePacket(a.windowId));
+        a.menu = null;
+        a.take("diamond_sword", Items.DIAMOND_SWORD);
+        a.command("enchant @s sharpness 3");
+        a.await(() -> a.inventory[36].isEnchanted(), 2000);
+        a.use(spot, Direction.UP);
+        a.await(() -> a.menu == MenuType.GRINDSTONE && !a.window.isEmpty(), 2000);
+        a.click(a.window.size() - 9, 0, ContainerInput.QUICK_MOVE, Map.of());
+        check(!made(a, 2).isEnchanted() && a.cursor.is(Items.DIAMOND_SWORD), "Ground: " + a.cursor);
+
+        bench(a, spot, "brewing_stand", MenuType.BREWING_STAND, "potion[potion_contents=water]", "nether_wart", "blaze_powder");
+        a.expect("The stand brews", () -> reading(a, 0) > 0 && reading(a, 1) > 0);
+        a.await(() -> a.window.get(3).isEmpty(), 25000);
+        var potion = a.window.get(0).get(DataComponents.POTION_CONTENTS);
+        check(potion != null && potion.is(net.minecraft.world.item.alchemy.Potions.AWKWARD), "Brewed: " + potion);
+
+        a.command("fill " + (spot.getX() - 1) + " " + (spot.getY() - 1) + " " + (spot.getZ() - 1) + " " + (spot.getX() + 1) + " " + (spot.getY() - 1) + " " + (spot.getZ() + 1) + " iron_block");
+        bench(a, spot, "beacon", MenuType.BEACON, "emerald");
+        a.expect("The beacon stands on one layer", () -> reading(a, 0) == 1);
+        a.send(new ServerboundSetBeaconPacket(Optional.of(net.minecraft.world.effect.MobEffects.SPEED), Optional.empty()));
+        a.expect("The payment is used up", () -> a.window.get(0).isEmpty());
+        a.await(() -> a.effect(net.minecraft.world.effect.MobEffects.SPEED) != null, 6000);
+        check(a.effect(net.minecraft.world.effect.MobEffects.SPEED) != null, "The beacon gives speed");
+
+        a.send(new ServerboundContainerClosePacket(a.windowId));
+        a.menu = null;
+        a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " air");
+        a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " lectern");
+        a.take("writable_book", Items.WRITABLE_BOOK);
+        a.send(new ServerboundEditBookPacket(0, List.of("One", "Two", "Three"), Optional.of("Notes")));
+        a.command("give @s stick");
+        a.await(() -> a.count(Items.STICK) == 1, 2000);
+        a.useItem();
+        a.expect("The signed book opens", () -> a.got(ClientboundOpenBookPacket.class));
+        a.use(spot, Direction.UP);
+        a.await(() -> a.block(spot).getValue(net.minecraft.world.level.block.LecternBlock.HAS_BOOK), 2000);
+        a.use(spot, Direction.UP);
+        a.expect("The lectern shows the book", () -> a.menu == MenuType.LECTERN && a.window.size() == 1 && a.window.get(0).has(DataComponents.WRITTEN_BOOK_CONTENT));
+        press(a, 2);
+        a.expect("Next page", () -> reading(a, 0) == 1);
+        press(a, 3);
+        a.expect("The book is back", () -> a.count(Items.WRITTEN_BOOK) == 1);
+        for (var s : a.inventory) if (s.is(Items.WRITTEN_BOOK)) OUT.println("  " + s.get(DataComponents.WRITTEN_BOOK_CONTENT));
+
+        a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " cauldron");
+        a.take("water_bucket", Items.WATER_BUCKET);
+        a.use(spot, Direction.UP);
+        a.expect("The cauldron is full, the bucket empty", () -> a.is(spot, Blocks.WATER_CAULDRON) && a.count(Items.BUCKET) == 1);
+        a.take("glass_bottle", Items.GLASS_BOTTLE);
+        a.use(spot, Direction.UP);
+        a.expect("A bottle of water", () -> a.count(Items.POTION) == 1);
+        summary(a);
+    }
+
+    /** The world as this client sees it, for asking the rules of the game. In daylight. */
+    static net.minecraft.world.level.LevelReader eyes(Client a) {
+        InvocationHandler answer = (proxy, method, args) -> switch (method.getName()) {
+            case "getBlockState" -> a.block((BlockPos) args[0]);
+            case "getFluidState" -> a.block((BlockPos) args[0]).getFluidState();
+            case "getBlockEntity" -> null;
+            case "getMinY" -> -64;
+            case "getHeight" -> 384;
+            case "getRawBrightness", "getMaxLocalRawBrightness", "getBrightness" -> 15;
+            case "canSeeSky" -> true;
+            case "isClientSide" -> false;
+            default -> {
+                if (method.isDefault()) yield InvocationHandler.invokeDefault(proxy, method, args);
+                throw new UnsupportedOperationException(method.toString());
+            }
+        };
+        var kind = net.minecraft.world.level.LevelReader.class;
+        return (net.minecraft.world.level.LevelReader) Proxy.newProxyInstance(kind.getClassLoader(), new Class<?>[] {kind}, answer);
+    }
+
+    /** Clicks this side like someone who looks at the block, and waits for the answer of the server. */
+    static void put(Client a, BlockPos at, Direction face) throws Exception {
+        var to = Vec3.atCenterOf(at).subtract(a.pos.add(0, 1.62, 0));
+        a.look((float) Math.toDegrees(Math.atan2(-to.x, to.z)), (float) Math.toDegrees(-Math.atan2(to.y, Math.hypot(to.x, to.z))));
+        int sequence = a.use(at, face);
+        if (!a.await(() -> a.last(ClientboundBlockChangedAckPacket.class, p -> p.sequence() >= sequence) != null, 2000)) problem("No answer to a click");
+        Thread.sleep(5);
+    }
+
+    static void block(Client a, BlockPos at, String name) throws Exception {
+        a.command("setblock " + at.getX() + " " + at.getY() + " " + at.getZ() + " " + name);
+        var block = BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.withDefaultNamespace(name));
+        if (!a.await(() -> a.is(at, block), 2000)) problem("Block does not appear: " + name);
+    }
+
+    /** What needs support only stands where the game itself allows it. Needs a flat world. */
+    static void holders(String host, int port) throws Exception {
+        OUT.println("Holders");
+        var a = join(host, port, "Keeper", 4);
+        enter(a);
+        a.command("gamerule spawn_mobs false");
+        a.command("time set 6000");
+        a.command("gamemode creative");
+        a.expect("Creative mode", () -> a.mode == GameType.CREATIVE);
+        var eyes = eyes(a);
+        var spot = BlockPos.containing(a.pos).offset(2, 2, 1);
+        var cocoa = Blocks.COCOA.defaultBlockState();
+        var facing = net.minecraft.world.level.block.CocoaBlock.FACING;
+        check(Blocks.JUNGLE_LOG.defaultBlockState().is(net.minecraft.tags.BlockTags.SUPPORTS_COCOA), "The client knows what holds cocoa");
+
+        // Cocoa on every side of all sorts of blocks
+        int right = 0, all = 0;
+        var wrong = new TreeSet<String>();
+        a.give(36, stack(Items.COCOA_BEANS, 64));
+        a.hold(0);
+        for (var name : List.of("grass_block", "dirt", "stone", "oak_log", "jungle_planks", "jungle_leaves", "glass", "jungle_log", "stripped_jungle_log", "jungle_wood", "stripped_jungle_wood")) {
+            block(a, spot, name);
+            boolean holds = a.block(spot).is(net.minecraft.tags.BlockTags.SUPPORTS_COCOA);
+            for (var face : Direction.values()) {
+                var at = spot.relative(face);
+                put(a, spot, face);
+                var expected = holds && face.getAxis().isHorizontal() ? cocoa.setValue(facing, face.getOpposite()) : Blocks.AIR.defaultBlockState();
+                all++;
+                if (a.block(at) == expected) right++; else wrong.add(name + " " + face + ": " + a.block(at));
+                if (!a.block(at).isAir()) block(a, at, "air");
+            }
+        }
+        check(right == all, right + " of " + all + " sides treat cocoa like the game " + wrong);
+        block(a, spot, "jungle_log");
+        put(a, spot, Direction.WEST);
+        check(a.is(spot.west(), Blocks.COCOA), "Cocoa hangs on the log");
+        block(a, spot, "oak_log");
+        a.expect("Without jungle wood it falls", () -> a.block(spot.west()).isAir());
+
+        // Everything else that cannot float
+        int tried = 0, stood = 0;
+        var floating = new TreeSet<String>();
+        block(a, spot, "air");
+        for (var item : BuiltInRegistries.ITEM) {
+            if (!(item instanceof BlockItem kind)) continue;
+            boolean picky = kind.getBlock().getStateDefinition().getPossibleStates().stream().anyMatch(state -> !state.canSurvive(eyes, spot.above(8)));
+            if (!picky) continue;
+            tried++;
+            var name = BuiltInRegistries.ITEM.getKey(item).getPath();
+            a.give(36, stack(item, 1));
+            for (var face : List.of(Direction.UP, Direction.WEST, Direction.DOWN)) {
+                block(a, spot, "stone");
+                var at = spot.relative(face);
+                put(a, spot, face);
+                var state = a.block(at);
+                if (state.isAir()) continue;
+                stood++;
+                if (!state.canSurvive(eyes, at)) floating.add(name + " " + face + " " + state);
+                block(a, spot, "air");
+                if (!a.await(() -> a.block(at).isAir() || a.block(at).canSurvive(eyes, at), 1500)) floating.add(name + " " + face + " stays without its holder");
+                if (!a.block(at).isAir()) a.command("fill " + (spot.getX() - 1) + " " + (spot.getY() - 1) + " " + (spot.getZ() - 1) + " " + (spot.getX() + 1) + " " + (spot.getY() + 2) + " " + (spot.getZ() + 1) + " air");
+                a.await(() -> a.block(at).isAir(), 1000);
+            }
+        }
+        check(floating.isEmpty(), tried + " kinds that need support, " + stood + " placements, floating: " + floating);
+        summary(a);
+    }
+
+    /** Everything a client knows about a map, put together from the parts it received. */
+    static byte[] picture(Client a, int id) {
+        var colors = new byte[128 * 128];
+        synchronized (a.log) {
+            for (var p : a.log) if (p instanceof ClientboundMapItemDataPacket m && m.mapId().id() == id && m.colorPatch().isPresent()) {
+                var patch = m.colorPatch().get();
+                for (int x = 0; x < patch.width(); x++) for (int y = 0; y < patch.height(); y++) {
+                    colors[patch.startX() + x + (patch.startY() + y) * 128] = patch.mapColors()[x + y * patch.width()];
+                }
+            }
+        }
+        return colors;
+    }
+
+    static Set<String> marks(Client a, int id) {
+        var p = a.last(ClientboundMapItemDataPacket.class, m -> m.mapId().id() == id && m.decorations().isPresent());
+        var names = new TreeSet<String>();
+        if (p != null) for (var d : p.decorations().get()) names.add(d.type().unwrapKey().orElseThrow().identifier().getPath());
+        return names;
+    }
+
+    static int map(ItemStack item) {
+        var id = item.get(DataComponents.MAP_ID);
+        return id == null ? -1 : id.id();
+    }
+
+    static long drawn(Client a, int id) {
+        int count = 0;
+        for (var c : picture(a, id)) if (c != 0) count++;
+        return count;
+    }
+
+    /** Needs a world with terrain. */
+    static void maps(String host, int port) throws Exception {
+        OUT.println("Maps");
+        var a = join(host, port, "Keeper", 8);
+        enter(a);
+        a.command("gamerule spawn_mobs false");
+        a.command("time set 3000");
+        a.command("gamemode survival");
+        a.expect("Survival mode", () -> a.mode == GameType.SURVIVAL);
+        var at = BlockPos.containing(a.pos);
+        a.command("clear");
+        a.command("give @s map");
+        a.await(() -> !a.inventory[36].isEmpty(), 2000);
+        a.hold(0);
+        a.useItem();
+        a.expect("The empty map becomes a real one", () -> map(a.inventory[36]) >= 0);
+        int id = map(a.inventory[36]);
+        a.await(() -> false, 2500);
+        check(drawn(a, id) > 3000, drawn(a, id) + " pixels drawn, markers " + marks(a, id));
+        check(marks(a, id).contains("player"), "The player is on their map");
+
+        // Every pixel close by shows the color the game itself has for the topmost block.
+        var colors = picture(a, id);
+        int cx = Math.floorDiv(at.getX() + 64, 128) * 128, cz = Math.floorDiv(at.getZ() + 64, 128) * 128;
+        int right = 0, all = 0;
+        var wrong = new TreeMap<String, Integer>();
+        for (int x = at.getX() - 30; x <= at.getX() + 30; x++) for (int z = at.getZ() - 30; z <= at.getZ() + 30; z++) {
+            int px = x - cx + 64, pz = z - cz + 64;
+            if (px < 0 || pz < 0 || px > 127 || pz > 127) continue;
+            int y = 319;
+            var none = net.minecraft.world.level.material.MapColor.NONE;
+            while (y > -64 && a.block(new BlockPos(x, y, z)).getMapColor(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO) == none) y--;
+            var state = a.block(new BlockPos(x, y, z));
+            var expected = state.getMapColor(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            if (!state.getFluidState().isEmpty()) expected = state.getFluidState().createLegacyBlock().getMapColor(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            all++;
+            if ((colors[px + pz * 128] & 255) >> 2 == expected.id) right++; else wrong.merge(state + " is " + ((colors[px + pz * 128] & 255) >> 2), 1, Integer::sum);
+        }
+        check(all > 500 && right == all, right + " of " + all + " pixels have the color of the game " + wrong);
+
+        a.command("setblock " + (at.getX() + 1) + " " + at.getY() + " " + at.getZ() + " red_banner");
+        a.await(() -> false, 300);
+        a.use(at.offset(1, 0, 0), Direction.UP);
+        a.expect("A banner is noted on the map", () -> marks(a, id).contains("banner_red"));
+        a.command("setblock " + (at.getX() + 1) + " " + at.getY() + " " + at.getZ() + " air");
+        a.expect("Without the banner, the marker disappears", () -> !marks(a, id).contains("banner_red"));
+
+        var spot = at.offset(2, 0, 0);
+        var ways = List.of("paper", "glass_pane", "map");
+        for (var way : ways) {
+            a.command("clear");
+            a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " air");
+            a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " cartography_table");
+            a.await(() -> a.inventory[36].isEmpty(), 1000);
+            a.command("give @s map");
+            a.await(() -> !a.inventory[36].isEmpty(), 2000);
+            a.hold(0);
+            a.useItem();
+            a.await(() -> map(a.inventory[36]) >= 0, 2000);
+            int old = map(a.inventory[36]);
+            a.await(() -> false, 1000);
+            a.command("give @s " + way);
+            a.await(() -> !a.inventory[37].isEmpty(), 2000);
+            a.hold(8);
+            a.menu = null;
+            a.use(spot, Direction.UP);
+            a.expect("The cartography table opens", () -> a.menu == MenuType.CARTOGRAPHY_TABLE && !a.window.isEmpty());
+            int bar = a.window.size() - 9;
+            for (int i = 0; i < 2; i++) { a.click(bar + i, 0, ContainerInput.QUICK_MOVE, Map.of()); Thread.sleep(120); }
+            a.await(() -> !a.window.get(2).isEmpty(), 2000);
+            a.click(2, 0, ContainerInput.QUICK_MOVE, Map.of());
+            a.await(() -> a.window.get(0).isEmpty() && a.window.get(1).isEmpty(), 2000);
+            a.await(() -> false, 200);
+            ItemStack made = ItemStack.EMPTY;
+            int slot = 0;
+            for (int i = 3; i < a.window.size(); i++) if (map(a.window.get(i)) >= 0) { made = a.window.get(i); slot = i; }
+            a.send(new ServerboundContainerClosePacket(a.windowId));
+            a.menu = null;
+            a.hold(slot - bar);
+            int now = map(made);
+            a.await(() -> a.last(ClientboundMapItemDataPacket.class, m -> m.mapId().id() == now) != null, 3000);
+            a.await(() -> false, 300);
+            var sent = a.last(ClientboundMapItemDataPacket.class, m -> m.mapId().id() == now);
+            boolean fits = sent != null && !made.has(DataComponents.MAP_POST_PROCESSING) && switch (way) {
+                case "paper" -> now != old && sent.scale() == 1 && !sent.locked();
+                case "glass_pane" -> now != old && sent.locked() && Arrays.equals(picture(a, now), picture(a, old));
+                default -> now == old && made.getCount() == 2;
+            };
+            check(fits, "Cartography table with " + way + ": " + made + " " + old + " -> " + now);
+        }
+        a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " air");
+
+        // A framed map also reaches someone who never held it.
+        a.command("clear");
+        a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " stone");
+        a.take("item_frame", Items.ITEM_FRAME);
+        a.use(spot, Direction.WEST);
+        a.expect("The frame hangs", () -> a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.ITEM_FRAME));
+        a.command("clear");
+        a.await(() -> a.inventory[36].isEmpty(), 1000);
+        a.command("give @s map");
+        a.await(() -> !a.inventory[36].isEmpty(), 2000);
+        a.hold(0);
+        a.useItem();
+        a.await(() -> map(a.inventory[36]) >= 0, 2000);
+        int framed = map(a.inventory[36]);
+        a.await(() -> false, 1000);
+        a.entities.values().stream().filter(e -> e.getType() == EntityTypes.ITEM_FRAME).findFirst().ifPresent(e ->
+            a.send(new ServerboundInteractPacket(e.getId(), InteractionHand.MAIN_HAND, new Vec3(0, 0, 0), false)));
+        a.expect("The map hangs in the frame", () -> a.inventory[36].isEmpty() && marks(a, framed).contains("frame"));
+        var b = join(host, port, "Guest", 8);
+        enter(b);
+        b.expect("Someone else sees the same picture", () -> Arrays.equals(picture(b, framed), picture(a, framed)) && marks(b, framed).equals(Set.of("frame")));
+
+        // Loot shows its destination in the hand, a cartographer only sells finished maps.
+        a.command("clear");
+        a.command("give @s buried_treasure_map");
+        a.await(() -> !a.inventory[36].isEmpty(), 2000);
+        if (!a.await(() -> map(a.inventory[36]) >= 0, 20000)) problem("The treasure map stays blank");
+        var goals = a.inventory[36].get(DataComponents.MAP_DECORATIONS);
+        int treasure = map(a.inventory[36]);
+        a.await(() -> false, 400);
+        check(goals != null && goals.decorations().size() == 1 && marks(a, treasure).contains("red_x") && drawn(a, treasure) > 0, "Treasure map: " + goals + " " + marks(a, treasure) + ", " + drawn(a, treasure) + " pixels");
+
+        a.command("setblock " + spot.getX() + " " + spot.getY() + " " + spot.getZ() + " cartography_table");
+        a.command("summon villager ~1 ~ ~1");
+        a.command("give @s paper 64");
+        a.command("give @s paper 64");
+        a.command("give @s paper 64");
+        a.command("give @s compass 2");
+        a.command("give @s emerald 64");
+        a.await(() -> false, 4000);
+        Runnable talk = () -> a.entities.values().stream().filter(e -> e.getType() == EntityTypes.VILLAGER).findFirst().ifPresent(e ->
+            a.send(new ServerboundInteractPacket(e.getId(), InteractionHand.MAIN_HAND, new Vec3(0, 1, 0), false)));
+        for (int round = 0; round < 3; round++) {
+            a.menu = null;
+            talk.run();
+            a.await(() -> a.menu == MenuType.MERCHANT, 2000);
+            var list = a.last(ClientboundMerchantOffersPacket.class, p -> true);
+            int paper = 0;
+            for (int i = 0; list != null && i < list.getOffers().size(); i++) if (list.getOffers().get(i).getCostA().is(Items.PAPER)) paper = i;
+            for (int i = 0; i < 3; i++) {
+                a.send(new ServerboundSelectTradePacket(paper));
+                a.await(() -> !a.window.get(2).isEmpty(), 600);
+                a.click(2, 0, ContainerInput.QUICK_MOVE, Map.of());
+                Thread.sleep(150);
+            }
+            a.send(new ServerboundContainerClosePacket(a.windowId));
+            a.await(() -> false, 2500);
+        }
+        a.await(() -> false, 6000);
+        a.menu = null;
+        talk.run();
+        a.await(() -> a.menu == MenuType.MERCHANT, 2000);
+        var goods = a.last(ClientboundMerchantOffersPacket.class, p -> true);
+        check(goods != null && goods.getVillagerLevel() >= 2, "The cartographer has reached level " + (goods == null ? 0 : goods.getVillagerLevel()));
+        if (goods != null) {
+            boolean ready = true;
+            int pick = -1;
+            for (int i = 0; i < goods.getOffers().size(); i++) {
+                var offer = goods.getOffers().get(i);
+                OUT.println("  " + offer.getCostA() + " + " + offer.getCostB() + " -> " + offer.getResult() + (offer.isOutOfStock() ? " (sold out)" : ""));
+                boolean chart = offer.getResult().getItem().toString().endsWith("_map") && !offer.getResult().is(Items.MAP);
+                ready &= !chart || map(offer.getResult()) >= 0;
+                if (chart) pick = i;
+            }
+            check(ready, "Every explorer map on offer knows its destination");
+            if (pick >= 0) {
+                int wanted = map(goods.getOffers().get(pick).getResult());
+                a.send(new ServerboundSelectTradePacket(pick));
+                a.await(() -> !a.window.get(2).isEmpty(), 1500);
+                OUT.println("  In the cells: " + a.window.subList(0, 3) + ", inventory " + a.window.stream().skip(3).filter(s -> !s.isEmpty()).toList());
+                a.click(2, 0, ContainerInput.QUICK_MOVE, Map.of());
+                a.expect("The explorer map changes hands", () -> a.window.stream().skip(3).anyMatch(s -> map(s) == wanted));
+            }
+        }
+        summary(a, b);
+    }
+
     static void zoo(String host, int port) throws Exception {
         OUT.println("Zoo");
         var a = join(host, port, "Keeper", 6);

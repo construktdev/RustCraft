@@ -8,6 +8,7 @@ use std::path::Path;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use rc_data::GameData;
+use rc_server::benches::{Bench, Work};
 use rc_server::folk::Offer;
 use rc_server::inventory::{ARMOR, Board, Drag, Kind, MAIN, OFFHAND, SLOTS};
 use rc_server::recipes::Recipes;
@@ -42,6 +43,8 @@ fn board<'a>(data: &'static GameData, recipes: &'a Recipes, kind: Kind) -> Board
         dropped: Vec::new(),
         smelted: 0,
         deal: Default::default(),
+        bench: Bench::new(),
+        work: Work::default(),
     }
 }
 
@@ -70,13 +73,20 @@ fn clicks_never_create_or_destroy_items() {
         Kind::Dispenser,
         Kind::Hopper,
         Kind::Shulker,
+        Kind::Stonecutter,
+        Kind::Smithing,
+        Kind::Loom,
+        Kind::Cartography,
+        Kind::Enchanting,
+        Kind::Brewing,
+        Kind::Beacon,
     ];
     let mut clicks = 0;
     for round in 0..1600 {
         let kind = kinds[round % kinds.len()];
         let mut board = board(data, &recipes, kind);
-        let result = matches!(kind, Kind::Own | Kind::Crafting);
-        for slot in usize::from(result)..board.slots.len() {
+        // What lies in a result cell is always worked out from the others.
+        for slot in (0..board.slots.len()).filter(|slot| kind.result() != Some(*slot)) {
             if rng.random_range(0..3) > 0 && !(kind == Kind::Own && (ARMOR..ARMOR + 4).contains(&slot)) {
                 let mut item = stack(data, names[rng.random_range(0..names.len())], 1);
                 item.count = rng.random_range(1..=item.max_stack());

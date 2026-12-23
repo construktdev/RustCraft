@@ -412,6 +412,20 @@ impl World {
 
     // ---- Loading and unloading ----------------------------------------------------
 
+    /// Lets go of what has become entities and pending ticks after loading. When saving, it is
+    /// collected anew, and until then it would take more memory than the blocks.
+    pub fn unpack(&mut self, pos: ChunkPos) {
+        let Some(live) = self.live_mut(pos) else { return };
+        let packed = |key: &str| key == LOOSE || TICKS.iter().any(|(ticks, _)| *ticks == key);
+        if live.chunk.extra.as_ref().is_some_and(|extra| extra.0.iter().any(|(key, _)| packed(key))) {
+            let chunk = Arc::make_mut(&mut live.chunk);
+            let mut extra = chunk.extra.take().map_or_else(Default::default, Arc::unwrap_or_clone);
+            extra.0.retain(|(key, _)| !packed(key));
+            extra.0.shrink_to_fit();
+            chunk.extra = (!extra.0.is_empty()).then(|| Arc::new(extra));
+        }
+    }
+
     pub fn retain(&mut self, pos: ChunkPos) {
         let tick = self.tick;
         self.slots.entry(pos).or_insert_with(|| Slot::new(tick)).refs += 1;
@@ -837,6 +851,10 @@ impl World {
 
     pub fn is_simulated(&self, pos: ChunkPos) -> bool {
         self.slots.get(&pos).is_some_and(|slot| slot.active > 0 && matches!(slot.stage, Stage::Full(_)))
+    }
+
+    pub fn generator(&self) -> &Arc<Generator> {
+        &self.generator
     }
 
     pub fn find_spawn(&self) -> BlockPos {
