@@ -16,6 +16,12 @@ files from Mojang or PaperMC and is not affiliated with either.
 ## Quick start
 
 You need Rust, an installation of Minecraft 26.3 (started once from the launcher) and a JDK, version 25 or later.
+How to install them is described under [Building on macOS](#building-on-macos),
+[Linux](#building-on-linux) and [Windows](#building-on-windows-without-visual-studio).
+
+Finished programs for all three systems are attached to the
+[releases](https://github.com/construktdev/RustCraft/releases). With them you do not need Rust: replace
+`cargo run --release --` with `./rustcraft` (Windows: `.\rustcraft.exe`) in the commands below. See [Prebuilt programs](#prebuilt-programs).
 
 ```powershell
 cargo run --release -- setup
@@ -34,8 +40,8 @@ The server creates its settings and the world in the `run` folder and is then re
 firewall prompts you, your answer decides whether other devices on the network can join too. Type commands into the
 console without a slash, for example `op YourName`. `stop` shuts the server down cleanly.
 
-After building, the finished program is at `target/release/rustcraft.exe` and also runs without Rust and Java. It only
-needs the data file, either in a `data` folder next to it or via `--data FILE`.
+After building, the finished program is at `target/release/rustcraft` (Windows: `rustcraft.exe`) and also runs without
+Rust and Java. It only needs the data file, either in a `data` folder next to it or via `--data FILE`.
 
 If you open the server to others, the
 [Minecraft usage guidelines](https://www.minecraft.net/en-us/usage-guidelines) apply to you.
@@ -230,6 +236,73 @@ Two verification programs use the classes of the installed game: `tools/java/Cli
 that every packet passes through the real decoders. `tools/java/WorldCheck.java` creates worlds the way the game does and
 reads RustCraft's worlds back with the game's own loader.
 
+## Building on macOS
+
+1. Install Apple's command line tools, which contain the linker:
+
+   ```bash
+   xcode-select --install
+   ```
+
+2. Install Rust 1.90 or later and a JDK, for example with [Homebrew](https://brew.sh):
+
+   ```bash
+   brew install rust
+   brew install --cask temurin@25
+   ```
+
+   Rust from [rustup.rs](https://rustup.rs) works just as well.
+
+3. Build the server, then prepare the game data once and start it:
+
+   ```bash
+   cargo build --release
+   ./target/release/rustcraft setup
+   ./target/release/rustcraft --dir run
+   ```
+
+`setup` looks for the game in `~/Library/Application Support/minecraft` and for the JDK in `JAVA_HOME`, `PATH` and
+`/Library/Java/JavaVirtualMachines`. For other locations, use `--minecraft-dir FOLDER` and `--java FILE`.
+
+## Building on Linux
+
+1. Install a C compiler, `pkg-config`, the OpenSSL development files and a JDK:
+
+   ```bash
+   # Debian, Ubuntu
+   sudo apt install build-essential pkg-config libssl-dev openjdk-25-jdk
+   # Fedora
+   sudo dnf install gcc pkgconf-pkg-config openssl-devel java-25-openjdk-devel
+   # Arch
+   sudo pacman -S --needed base-devel openssl jdk-openjdk
+   ```
+
+   If your distribution does not have JDK 25 yet, get it from [Adoptium](https://adoptium.net).
+
+2. Install Rust 1.90 or later. The packages of many distributions are older, so [rustup](https://rustup.rs) is the
+   safe choice:
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+3. Open a new terminal and build the server, then prepare the game data once and start it:
+
+   ```bash
+   cargo build --release
+   ./target/release/rustcraft setup
+   ./target/release/rustcraft --dir run
+   ```
+
+`setup` looks for the game in `~/.minecraft` and for the JDK in `JAVA_HOME`, `PATH` and `/usr/lib/jvm`. For other
+locations, use `--minecraft-dir FOLDER` and `--java FILE`.
+
+On a machine without the game, such as a rented server, the official server JAR from Mojang is enough:
+
+```bash
+./target/release/rustcraft setup --server-jar server.jar
+```
+
 ## Building on Windows without Visual Studio
 
 This project is set up for the `x86_64-pc-windows-gnu` toolchain, which does not need Visual Studio. With it, Rust calls
@@ -241,8 +314,35 @@ rebuild it:
 rustc --edition 2024 -O tools/dlltool/main.rs -o .cargo/dlltool.exe
 ```
 
-Neither is needed with the MSVC toolchain, on Linux or on macOS. Linux requires the OpenSSL development packages for
-building. Only Windows 11 has been tested so far.
+Neither is needed with the MSVC toolchain, on Linux or on macOS.
+
+## Prebuilt programs
+
+GitHub Actions tests and builds every push to `master` and every pull request
+([`build.yml`](.github/workflows/build.yml)):
+
+| File | System |
+|---|---|
+| `rustcraft-windows-x86_64.zip` | Windows, 64-bit |
+| `rustcraft-macos-aarch64.tar.gz` | macOS, Apple silicon |
+| `rustcraft-macos-x86_64.tar.gz` | macOS, Intel |
+| `rustcraft-linux-x86_64.tar.gz` | Linux, 64-bit |
+| `rustcraft-linux-aarch64.tar.gz` | Linux, 64-bit ARM |
+
+The Linux programs need glibc 2.35 and OpenSSL 3 or later, as in Ubuntu 22.04 and Debian 12. The macOS programs are not
+notarized by Apple. If macOS blocks a download, allow it with `xattr -d com.apple.quarantine rustcraft`.
+
+The game data is not included because it must not be redistributed. Each user runs `rustcraft setup` once. For the same
+reason, the tests that need this data are skipped on GitHub, so run `cargo test --workspace` locally before a release.
+
+**Publishing a release:** set the new `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit both and
+push a matching tag. The release with all files and their checksums is then created automatically. Tags with a hyphen,
+such as `v0.2.0-beta.1`, become pre-releases.
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ## Limitations
 
