@@ -848,7 +848,7 @@ impl Server {
             }
             player.out.send(packets::experience(player.xp_progress, player.xp_level, player.xp_total));
             if !levels {
-                self.give_experience(*pid, amount);
+                self.add_experience(*pid, amount);
             }
         }
         let names = self.listed(&targets);

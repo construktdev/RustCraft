@@ -153,6 +153,8 @@ pub struct Player {
     pub pos: [f64; 3],
     /// Position in the previous tick
     pub before: [f64; 3],
+    /// Positions at the end of the last ticks, the latest first
+    pub trail: [[f64; 3]; 3],
     pub yaw: f32,
     pub pitch: f32,
     pub ground: bool,
@@ -208,6 +210,12 @@ pub struct Player {
     pub blocking: Option<(u64, bool)>,
     /// Bow drawn since this tick, `true` = in the off hand
     pub drawing: Option<(u64, bool)>,
+    /// Whom the lowered spear has touched, and until when it spares them
+    pub contacts: Vec<(i32, u64)>,
+    /// Block in which the boots last worked
+    pub trod: Option<BlockPos>,
+    /// Level of soul speed as long as it carries
+    pub soul: i32,
     /// Items on cooldown and until when
     pub cooldowns: Vec<(i32, u64)>,
     pub digging: Option<Digging>,
@@ -260,6 +268,7 @@ impl Player {
             joined: tick,
             pos: [0.0; 3],
             before: [0.0; 3],
+            trail: [[0.0; 3]; 3],
             yaw: 0.0,
             pitch: 0.0,
             ground: false,
@@ -302,6 +311,9 @@ impl Player {
             consuming: None,
             blocking: None,
             drawing: None,
+            contacts: Vec::new(),
+            trod: None,
+            soul: 0,
             cooldowns: Vec::new(),
             digging: None,
             ack: None,
@@ -355,6 +367,22 @@ impl Player {
 
     pub fn body(&self) -> Aabb {
         Aabb::standing(self.pos, WIDTH, self.pose.height())
+    }
+
+    /// Distance per tick. Packets do not arrive evenly, hence the average of several ticks.
+    pub fn motion(&self) -> [f64; 3] {
+        std::array::from_fn(|i| (self.pos[i] - self.trail[2][i]) / 3.0)
+    }
+
+    /// Total level of an enchantment on the armor
+    pub fn plated(&self, name: &str) -> i32 {
+        self.items[ARMOR..ARMOR + 4].iter().map(|item| self.enchantment(item, name)).sum()
+    }
+
+    /// Sets the player on fire, fire protection shortens it.
+    pub fn ignite(&mut self, ticks: i32) {
+        let share = (1.0 - 0.15 * f64::from(self.plated("fire_protection"))).max(0.0);
+        self.fire = self.fire.max((f64::from(ticks) * share) as i32);
     }
 
     /// View direction as a unit vector.

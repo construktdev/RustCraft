@@ -9,12 +9,14 @@ use crate::effects::Effects;
 use crate::entity::Kind;
 use crate::flight::Soar;
 use crate::inventory::{ARMOR, OFFHAND};
+use crate::missiles::level_of;
 use crate::mobs::Foe;
 use crate::motion::Aabb;
 use crate::packets::{self, sound};
 use crate::play::Aim;
 use crate::player::{GameMode, MAX_HEALTH, Player};
 use crate::server::Server;
+use crate::spears::sharpness;
 use crate::world::Pid;
 
 /// Bonus on the reach of attacks, since both players keep moving
@@ -23,6 +25,13 @@ const REACH_TOLERANCE: f64 = 1.5;
 const PROTECTED: u64 = 10;
 /// An attacker still counts as a contributor for this long, in ticks
 const BLAME: u64 = 100;
+/// Fall height from which a mace smashes, and from which it does so heavily
+const SMASH: f64 = 1.5;
+const HEAVY: f64 = 5.0;
+/// Radius around the victim of a mace in which everyone is pushed away
+const TREMOR: f64 = 3.5;
+/// Attacks that hurt whoever leads them at thorns
+const PRICKED: [&str; 7] = ["player_attack", "mob_attack", "mace_smash", "spear", "arrow", "trident", "sting"];
 
 /// Who is hit: a player or another creature
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,13 +72,18 @@ impl Server {
             },
         };
         let me = &self.players[pid];
-        let (body, cell, foul) = match victim {
+        if !me.hand(false).is_empty() && self.data.item(me.hand(false).id).spear.is_some() {
+            // Spears only stab, see `stab`.
+            return;
+        }
+        let foul = self.foul(me.hand(false), victim);
+        let (body, cell) = match victim {
             Mark::Player(victim) => {
                 let them = &self.players[victim];
                 if !them.alive() || !(self.config.pvp && self.level.rules.pvp) {
                     return;
                 }
-                (them.body(), them.cell, 0.0)
+                (them.body(), them.cell)
             }
             Mark::Mob(index) => {
                 let Some(entity) = self.entities.get(index) else { return };
@@ -86,11 +100,7 @@ impl Server {
                 if !mob.alive() {
                     return;
                 }
-                // Bane of arthropods
-                let weapon = me.hand(false);
-                let smite = if mob.species.undead { me.enchantment(weapon, "smite") } else { 0 };
-                let bane = if mob.species.arthropod { me.enchantment(weapon, "bane_of_arthropods") } else { 0 };
-                (entity.body(), Some(entity.cell), 2.5 * (smite + bane) as f32)
+                (entity.body(), Some(entity.cell))
             }
         };
         let reach = if me.mode == GameMode::Creative { 5.0 } else { 3.0 } + REACH_TOLERANCE;
@@ -115,9 +125,7 @@ impl Server {
         let force = me.affected("attack_damage", f64::from(1.0 + extra)).max(0.0) as f32;
         let delay = 20.0 / (me.affected("attack_speed", f64::from(4.0 + speed)) as f32).max(0.1);
         let charge = (((tick - me.last_attack.min(tick)) as f32 + 0.5) / delay).clamp(0.0, 1.0);
-        let sharpness = me.enchantment(&weapon, "sharpness");
-        let bonus = if sharpness > 0 { 0.5 * sharpness as f32 + 0.5 } else { 0.0 };
-        let bonus = (bonus + foul) * charge;
+        let bonus = (sharpness(&weapon) + foul) * charge;
         let mut damage = force * (0.2 + charge * charge * 0.8);
         let strong = charge > 0.9;
         let feet = self.world.block(me.block());
@@ -126,6 +134,11 @@ impl Server {
         let blind = me.effects.level("blindness") > 0;
         let critical = strong && !me.sprinting && !me.ground && me.fall > 0.0 && !floating && !blind;
         let sweeping = strong && !charged && !critical && me.ground && name.ends_with("_sword");
+        let height = me.fall;
+        let smash = name == "mace" && height > SMASH && me.soar.gliding == 0;
+        if smash {
+            damage += plunge(height, me.enchantment(&weapon, "density"));
+        }
         if critical {
             damage *= 1.5;
         }
@@ -138,38 +151,22 @@ impl Server {
             damage = boss::softened(damage, target == entity.id + 1);
         }
         let knock = me.enchantment(&weapon, "knockback") + i32::from(charged);
-        let flame = me.enchantment(&weapon, "fire_aspect");
         let edge = me.enchantment(&weapon, "sweeping_edge");
         let (pos, yaw) = (me.pos, f64::from(me.yaw).to_radians());
         let forward = [-yaw.sin(), yaw.cos()];
 
         self.players[pid].last_attack = tick;
         self.players[pid].exhaust(0.1);
-        if !self.strike(victim, "player_attack", damage, pid) {
+        if !self.strike(victim, if smash { "mace_smash" } else { "player_attack" }, damage, pid) {
             self.sound("entity.player.attack.nodamage", sound::PLAYERS, pos, 1.0, 1.0);
             return;
         }
-        let shove = f64::from(knock) * 0.5;
-        match victim {
-            Mark::Player(victim) => {
-                if knock > 0 {
-                    self.push(victim, forward, shove);
-                }
-                if flame > 0
-                    && self.level.rules.fire_damage
-                    && let Some(them) = self.players.get_mut(victim)
-                {
-                    them.fire = them.fire.max(flame * 80);
-                }
-            }
-            Mark::Mob(index) => {
-                if knock > 0 {
-                    self.push_mob(index, forward, shove);
-                }
-                if flame > 0 {
-                    self.ignite_mob(index, flame * 80);
-                }
-            }
+        if knock > 0 {
+            self.repel(victim, forward, f64::from(knock) * 0.5);
+        }
+        self.aftermath(&weapon, victim);
+        if smash {
+            self.smash(pid, victim, height, level_of(&weapon, "wind_burst"));
         }
         let effect = match () {
             () if charged => "knockback",
@@ -202,9 +199,147 @@ impl Server {
         }
         if self.players.get(pid).is_some() {
             // Weapons wear by 1, misused tools by 2.
-            let made_for_it = name.ends_with("_sword") || name.ends_with("_spear") || info.tool.is_none();
+            let made_for_it = name.ends_with("_sword") || matches!(name, "mace" | "trident") || info.tool.is_none();
             self.wear_hand(pid, false, if made_for_it { 1 } else { 2 });
         }
+    }
+
+    /// Additional damage of a weapon made for this kind of victim
+    pub fn foul(&self, weapon: &ItemStack, victim: Mark) -> f32 {
+        let Mark::Mob(index) = victim else { return 0.0 };
+        let Some(Kind::Mob(mob)) = self.entities.get(index).map(|e| &e.kind) else { return 0.0 };
+        let aquatic = self.data.tag("minecraft:entity_type", "minecraft:sensitive_to_impaling");
+        let level = |applies: bool, name: &str| if applies { level_of(weapon, name) } else { 0 };
+        let levels = level(mob.species.undead, "smite")
+            + level(mob.species.arthropod, "bane_of_arthropods")
+            + level(aquatic.contains(&mob.species.kind), "impaling");
+        2.5 * levels as f32
+    }
+
+    /// What enchantments do to a victim beyond the damage
+    pub fn aftermath(&mut self, weapon: &ItemStack, victim: Mark) {
+        let flame = level_of(weapon, "fire_aspect") * 80;
+        let bane = level_of(weapon, "bane_of_arthropods");
+        match victim {
+            Mark::Player(victim) => {
+                if flame > 0
+                    && self.level.rules.fire_damage
+                    && let Some(them) = self.players.get_mut(victim)
+                {
+                    them.ignite(flame);
+                }
+            }
+            Mark::Mob(index) => {
+                if flame > 0 {
+                    self.ignite_mob(index, flame);
+                }
+                if bane > 0
+                    && let Some(Kind::Mob(mob)) = self.entities.get_mut(index).map(|e| &mut e.kind)
+                    && mob.species.arthropod
+                {
+                    mob.lame = mob.lame.max(30 + self.rng.below(10 * bane as u32) as i32);
+                }
+            }
+        }
+    }
+
+    /// Pushes whoever was hit.
+    pub fn repel(&mut self, victim: Mark, direction: [f64; 2], strength: f64) {
+        match victim {
+            Mark::Player(victim) => self.push(victim, direction, strength),
+            Mark::Mob(index) => self.push_mob(index, direction, strength),
+        }
+    }
+
+    /// Share of the armor that the weapon of this attacker ignores
+    pub fn breach(&self, attacker: Option<Pid>) -> f32 {
+        let attacker = attacker.and_then(|pid| self.players.get(pid));
+        attacker.map_or(0.0, |a| 0.15 * level_of(a.hand(false), "breach") as f32)
+    }
+
+    /// A mace came down from above: it catches the fall of its owner and shakes everyone around.
+    fn smash(&mut self, pid: Pid, victim: Mark, height: f64, gale: i32) {
+        let target = match victim {
+            Mark::Player(victim) => self.players.get(victim).map(|p| (p.pos, p.ground, p.entity)),
+            Mark::Mob(index) => self.entities.get(index).map(|e| (e.pos, e.ground, e.id)),
+        };
+        let tick = self.world.tick;
+        let Some(player) = self.players.get_mut(pid) else { return };
+        let (own, at) = (player.entity, player.pos);
+        let [x, _, z] = player.motion();
+        // Falling further only counts from here.
+        (player.fall, player.airborne, player.impulse) = (0.0, 0, None);
+        player.soar.gust = Some((at[1], tick));
+        player.out.send(packets::motion(own, [x, 0.01, z]));
+        let name = match target {
+            Some((_, true, _)) if height > HEAVY => "item.mace.smash_ground_heavy",
+            Some((_, true, _)) => "item.mace.smash_ground",
+            _ => "item.mace.smash_air",
+        };
+        self.sound(name, sound::PLAYERS, at, 1.0, 1.0);
+        if let Some((center, true, target)) = target {
+            self.shake(pid, center, target, if height > HEAVY { 2.0 } else { 1.0 });
+        }
+        if gale > 0 {
+            let force = match gale {
+                1 => 1.2,
+                2 => 1.75,
+                3 => 2.2,
+                level => 1.5 + 0.35 * f64::from(level - 1),
+            };
+            self.whirl(at, Some(pid), (TREMOR as f32, force));
+        }
+    }
+
+    /// Lifts everyone around the victim of a mace off their feet.
+    fn shake(&mut self, pid: Pid, center: [f64; 3], target: i32, weight: f64) {
+        let ground =
+            BlockPos::new(center[0].floor() as i32, (center[1] - 0.2).floor() as i32, center[2].floor() as i32);
+        self.tracker.emit(ChunkPos::of(ground), &packets::level_event(2013, ground, 750));
+        let area = Aabb { min: center.map(|v| v - TREMOR), max: center.map(|v| v + TREMOR) };
+        let lift = |pos: [f64; 3], steady: f64| {
+            let away: [f64; 3] = std::array::from_fn(|i| pos[i] - center[i]);
+            let distance = away.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let strength = (TREMOR - distance) * 0.7 * weight * (1.0 - steady).max(0.0);
+            (strength > 0.0).then(|| {
+                let length = distance.max(1e-6);
+                [away[0] / length * strength, 0.7, away[2] / length * strength]
+            })
+        };
+        for index in self.mobs_near(area) {
+            let Some(entity) = self.entities.get(index).filter(|e| e.id != target) else { continue };
+            let Kind::Mob(mob) = &entity.kind else { continue };
+            if self.owned_by(mob, pid) {
+                continue;
+            }
+            let Some(push) = lift(entity.pos, mob.species.steady) else { continue };
+            let Some(entity) = self.entities.get_mut(index) else { continue };
+            entity.velocity = std::array::from_fn(|i| entity.velocity[i] + push[i]);
+            entity.set_resting(false);
+            let packet = packets::motion(entity.id, entity.velocity);
+            self.tracker.emit(entity.cell, &packet);
+        }
+        if !(self.config.pvp && self.level.rules.pvp) {
+            return;
+        }
+        for other in self.players_near(area) {
+            let player = &self.players[other];
+            if other == pid || player.entity == target || player.flying {
+                continue;
+            }
+            let Some(push) = lift(player.pos, self.steadiness(player)) else { continue };
+            let player = &mut self.players[other];
+            let old = player.impulse.unwrap_or_default();
+            player.impulse = Some(std::array::from_fn(|i| old[i] + push[i]));
+        }
+    }
+
+    /// Netherite armor makes it harder to push someone.
+    fn steadiness(&self, player: &Player) -> f64 {
+        let armor = player.items[ARMOR..ARMOR + 4].iter();
+        let heavy =
+            armor.filter(|i| !i.is_empty() && self.data.item(i.id).short_name().starts_with("netherite")).count();
+        heavy as f64 * 0.1
     }
 
     /// Living players whose body touches this area.
@@ -225,11 +360,9 @@ impl Server {
 
     /// Pushes a player in a horizontal direction. It is sent at the end of the tick.
     pub fn push(&mut self, pid: Pid, direction: [f64; 2], strength: f64) {
-        let Some(player) = self.players.get_mut(pid) else { return };
-        let armor = player.items[ARMOR..ARMOR + 4].iter();
-        let heavy =
-            armor.filter(|i| !i.is_empty() && self.data.item(i.id).short_name().starts_with("netherite")).count();
-        let strength = strength * (1.0 - heavy as f64 * 0.1);
+        let Some(player) = self.players.get(pid) else { return };
+        let strength = strength * (1.0 - self.steadiness(player));
+        let player = &mut self.players[pid];
         let length = direction[0].hypot(direction[1]);
         if strength <= 0.0 || length < 1e-6 {
             return;
@@ -282,6 +415,9 @@ impl Server {
         if fire && player.effects.level("fire_resistance") > 0 {
             return false;
         }
+        if is("burn_from_stepping") && player.enchantment(&player.items[ARMOR + 3], "frost_walker") > 0 {
+            return false;
+        }
         let recent = tick < player.last_hurt + PROTECTED;
         if recent && amount <= player.last_damage && !absolute {
             return false;
@@ -303,13 +439,15 @@ impl Server {
 
         let resistible = !absolute && !is("bypasses_effects") && !is("bypasses_resistance");
         let enchanted = !absolute && !is("bypasses_effects") && !is("bypasses_enchantments");
+        let breach = if is("is_player_attack") { self.breach(attacker) } else { 0.0 };
+        let steady = is("no_knockback");
         let player = &mut self.players[pid];
         let mut damage = if recent { amount - player.last_damage } else { amount };
         if !piercing {
             let (armor, toughness) = player.armor_points(self.data);
             let effective = (armor - damage / (2.0 + toughness / 4.0)).clamp(armor * 0.2, 20.0);
             let wear = (damage / 4.0).max(1.0) as i32;
-            damage *= 1.0 - effective / 25.0;
+            damage *= 1.0 - (effective / 25.0 - breach).clamp(0.0, 1.0);
             for slot in ARMOR..ARMOR + 4 {
                 let unbreaking = player.enchantment(&player.items[slot], "unbreaking").max(0) as f32;
                 // Armor benefits less from unbreaking than tools.
@@ -361,9 +499,14 @@ impl Server {
                 let cause = source.as_ref().map(|(_, entity, _)| *entity);
                 self.tracker.emit(cell, &packets::damage(entity, id, cause));
             }
-            if let Some(direction) = direction {
+            if let Some(direction) = direction.filter(|_| !steady) {
                 self.push(pid, direction, 0.4);
             }
+        }
+        if let Some((_, enemy, _)) = &source
+            && PRICKED.contains(&kind)
+        {
+            self.prick(pid, *enemy);
         }
         // Not even a totem helps against the void.
         if fatal
@@ -378,6 +521,38 @@ impl Server {
             self.rally(pid, enemy);
         }
         true
+    }
+
+    /// Every piece of armor with thorns may hurt the attacker, which wears it down.
+    fn prick(&mut self, pid: Pid, enemy: i32) {
+        let player = &mut self.players[pid];
+        for slot in ARMOR..ARMOR + 4 {
+            let thorns = player.enchantment(&player.items[slot], "thorns");
+            if thorns <= 0 || self.rng.f32() >= 0.15 * thorns as f32 {
+                continue;
+            }
+            // The attacker may be in the middle of its own turn, so it only feels this afterwards.
+            self.stings.push((enemy, player.entity, 1.0 + self.rng.f32() * 4.0));
+            let unbreaking = player.enchantment(&player.items[slot], "unbreaking").max(0) as f32;
+            let chance = 0.6 + 0.4 / (unbreaking + 1.0);
+            let wear = (0..2).filter(|_| self.rng.f32() < chance).count() as i32;
+            if player.items[slot].wear(self.data, wear)
+                && let Some(cell) = player.cell
+            {
+                self.tracker.emit(cell, &packets::entity_event(player.entity, 49 + (slot - ARMOR) as u8));
+            }
+        }
+    }
+
+    /// Lets the thorns of this tick prick.
+    pub fn settle_stings(&mut self) {
+        for (enemy, wearer, harm) in std::mem::take(&mut self.stings) {
+            if let Some(pid) = self.players.by_entity(enemy) {
+                self.hurt(pid, "thorns", harm, self.players.by_entity(wearer));
+            } else if let Some(index) = self.entities.by_id(enemy) {
+                self.hurt_mob(index, "thorns", harm, Some(wearer));
+            }
+        }
     }
 
     fn death_message(&self, pid: Pid, kind: &str, attacker: Option<Pid>, foe: Option<Foe>) -> Text {
@@ -501,7 +676,30 @@ impl Server {
 
     // ---- Experience ------------------------------------------------------------------
 
+    /// Experience someone earned. Mending uses it up first.
     pub fn give_experience(&mut self, pid: Pid, amount: i32) {
+        let rest = self.mend(pid, amount);
+        self.add_experience(pid, rest);
+    }
+
+    /// Repairs worn or held items with mending and returns the experience that is left.
+    fn mend(&mut self, pid: Pid, mut amount: i32) -> i32 {
+        let Some(player) = self.players.get_mut(pid) else { return 0 };
+        let slots = [crate::inventory::HOTBAR + player.held, OFFHAND].into_iter().chain(ARMOR..ARMOR + 4);
+        let mut worn: Vec<usize> = slots
+            .filter(|slot| player.items[*slot].damage() > 0 && level_of(&player.items[*slot], "mending") > 0)
+            .collect();
+        while amount > 0 && !worn.is_empty() {
+            let slot = worn.swap_remove(self.rng.below(worn.len() as u32) as usize);
+            let damage = player.items[slot].damage();
+            let fixed = damage.min(amount.saturating_mul(2));
+            player.items[slot].set_damage(damage - fixed);
+            amount -= fixed / 2;
+        }
+        amount
+    }
+
+    pub fn add_experience(&mut self, pid: Pid, amount: i32) {
         let Some(player) = self.players.get_mut(pid) else { return };
         if amount <= 0 {
             return;
@@ -662,6 +860,7 @@ impl Server {
             let away: [f64; 3] = std::array::from_fn(|i| eyes[i] - center[i]);
             let length = away.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
             let flying = player.flying;
+            let force = force * (1.0 - 0.15 * f64::from(player.plated("blast_protection"))).max(0.0);
             let kind = if owner.is_some() || foe.is_some() { "player_explosion" } else { "explosion" };
             // Whoever blows themselves up was not killed "by" an attacker.
             let other = blame.filter(|b| *b != pid);
@@ -691,6 +890,12 @@ impl Server {
     }
 }
 
+/// Additional damage of a mace after a fall: the first blocks count the most.
+fn plunge(height: f64, density: i32) -> f32 {
+    let bonus = 4.0 * height.min(3.0) + 2.0 * (height - 3.0).clamp(0.0, 5.0) + (height - 8.0).max(0.0);
+    (bonus + 0.5 * f64::from(density) * height) as f32
+}
+
 /// Points a level needs to reach the next.
 fn level_cost(level: i32) -> i32 {
     match level {
@@ -703,6 +908,12 @@ fn level_cost(level: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maces_hit_harder_from_greater_heights() {
+        assert_eq!([2.0, 3.0, 8.0, 20.0].map(|height| plunge(height, 0)), [8.0, 12.0, 22.0, 34.0]);
+        assert_eq!(plunge(20.0, 5), 84.0);
+    }
 
     #[test]
     fn experience_costs_match_the_known_totals() {

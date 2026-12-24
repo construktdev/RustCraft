@@ -53,6 +53,10 @@ impl Server {
             self.tick_glide(pid);
             self.tick_spin(pid);
         }
+        if self.is_alive(pid) {
+            self.tick_spear(pid);
+            self.tick_boots(pid);
+        }
         self.update_pose(pid);
         if self.is_alive(pid) {
             self.pick_up(pid);
@@ -70,6 +74,9 @@ impl Server {
         }
         self.consult_maps(pid);
         self.sync_vitals(pid);
+        if let Some(player) = self.players.get_mut(pid) {
+            player.trail = [player.pos, player.trail[0], player.trail[1]];
+        }
     }
 
     /// Determines the pose. If it does not fit the space, the next smaller one.
@@ -142,13 +149,13 @@ impl Server {
         let (ground, sneaking, block) = (player.ground, player.sneaking, player.block());
 
         if lava && rules.0 {
-            self.players[pid].fire = 300;
+            self.players[pid].ignite(300);
             self.hurt(pid, "lava", 4.0, None);
         }
         match danger {
             Hazard::Fire if rules.0 => {
                 let player = &mut self.players[pid];
-                player.fire = player.fire.max(160);
+                player.ignite(160);
                 self.hurt(pid, "in_fire", 1.0, None);
             }
             Hazard::Cactus => _ = self.hurt(pid, "cactus", 1.0, None),
@@ -322,6 +329,7 @@ impl Server {
             ("mining_efficiency", 0.0, mining),
             ("submerged_mining_speed", 0.2, if level(0, "aqua_affinity") > 0.0 { 0.8 } else { 0.0 }),
             ("water_movement_efficiency", 0.0, level(3, "depth_strider") / 3.0),
+            ("movement_efficiency", 0.0, if player.soul > 0 { 1.0 } else { 0.0 }),
             ("sneaking_speed", 0.3, (0.15 * level(2, "swift_sneak")).min(0.7)),
         ];
         self.send_attributes(pid, &values);

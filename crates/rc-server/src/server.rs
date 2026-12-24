@@ -237,6 +237,8 @@ pub struct Server {
     simulated: Vec<ChunkPos>,
     next_entity: i32,
     pub tree: Vec<Buf>,
+    /// Thorns that prick at the end of the tick: attacker, wearer, damage
+    pub stings: Vec<(i32, i32, f32)>,
     pub maps: Maps,
 }
 
@@ -266,6 +268,7 @@ impl Server {
             ids: Ids::new(parts.data)?,
             tables: Tables::new(parts.data),
             recipes: Recipes::new(parts.data),
+            stings: Vec::new(),
             maps: Maps::new(parts.data, parts.storage.clone()),
             data: parts.data,
             config: parts.config,
@@ -433,6 +436,7 @@ impl Server {
         self.tick_saga();
         self.routes = MAX_ROUTES;
         self.tick_entities();
+        self.settle_stings();
         self.apply_effects();
         self.tick_time();
         self.stats.lap(5, &mut mark);

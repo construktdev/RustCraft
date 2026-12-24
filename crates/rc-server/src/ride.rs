@@ -3,6 +3,7 @@
 use rc_protocol::BlockPos;
 use rc_world::ItemStack;
 
+use crate::combat::Mark;
 use crate::entity::{Entity, Kind};
 use crate::mobs::{Mob, block_at, distance};
 use crate::motion::Aabb;
@@ -197,6 +198,20 @@ impl Server {
         let place = place.map(|entity| (entity.pos, entity.size(), entity.yaw));
         let spot = place.map_or(pos, |(at, size, facing)| self.spot_beside(at, size, facing));
         self.teleport(pid, spot, yaw, pitch);
+    }
+
+    /// Throws someone out of the saddle.
+    pub fn unhorse(&mut self, rider: Mark) {
+        match rider {
+            Mark::Player(pid) => self.get_off(pid),
+            Mark::Mob(index) => {
+                let Some(entity) = self.entities.get_mut(index) else { return };
+                let id = entity.id;
+                if let Some(vehicle) = entity.vehicle.take() {
+                    self.vacate(vehicle, id);
+                }
+            }
+        }
     }
 
     /// Everyone gets off an entity that is currently being worked on.

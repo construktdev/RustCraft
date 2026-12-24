@@ -474,7 +474,7 @@ impl Server {
         if let Some(player) = self.players.get_mut(victim)
             && arrow.fire
         {
-            player.fire = player.fire.max(100);
+            player.ignite(100);
         }
         // Tipped arrows last an eighth as long as the potion.
         for (id, ticks, level) in missile.item.potion().into_iter().flat_map(|p| p.doses) {

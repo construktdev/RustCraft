@@ -268,10 +268,12 @@ impl Server {
     }
 
     /// Attributes that depend only on effects.
-    fn update_abilities(&mut self, pid: Pid) {
+    pub fn update_abilities(&mut self, pid: Pid) {
         let health = f64::from(crate::player::MAX_HEALTH);
+        let soul = self.players[pid].soul;
+        let haste = if soul > 0 { 0.0405 + 0.0105 * f64::from(soul - 1) } else { 0.0 };
         let values = [
-            ("movement_speed", 0.1, 0.0),
+            ("movement_speed", 0.1, haste),
             ("max_health", health, 0.0),
             ("max_absorption", 0.0, 0.0),
             ("safe_fall_distance", 3.0, 0.0),

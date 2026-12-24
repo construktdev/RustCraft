@@ -318,6 +318,37 @@ fn consumed(context: &Context<'_>, value: &Value) -> Option<Consumed> {
     })
 }
 
+/// Everything that stabs and charges alike is a spear.
+fn spear(components: &Value) -> Option<Spear> {
+    let get = |key: &str| &components[format!("minecraft:{key}")];
+    let (jab, charge, reach) = (get("piercing_weapon"), get("kinetic_weapon"), get("attack_range"));
+    if !jab.is_object() || !charge.is_object() {
+        return None;
+    }
+    let number = |value: &Value, default: f32| value.as_f64().map_or(default, |v| v as f32);
+    let limit = |name: &str| {
+        let limit = &charge[format!("{name}_conditions")];
+        let speed = number(&limit["min_speed"], 0.0).max(number(&limit["min_relative_speed"], 0.0));
+        (limit["max_duration_ticks"].as_u64().unwrap_or(0) as u32, speed)
+    };
+    let sound = |value: &Value| value.as_str().map(|name| short(name).to_owned()).unwrap_or_default();
+    Some(Spear {
+        reach: [
+            number(&reach["min_reach"], 0.0),
+            number(&reach["max_reach"], 3.0),
+            number(&reach["max_creative_reach"], 5.0),
+        ],
+        margin: number(&reach["hitbox_margin"], 0.3),
+        delay: charge["delay_ticks"].as_u64().unwrap_or(0) as u32,
+        factor: number(&charge["damage_multiplier"], 1.0),
+        harm: limit("damage"),
+        push: limit("knockback"),
+        unhorse: limit("dismount"),
+        swing: get("attack_animation")["duration"].as_i64().unwrap_or(6) as i32,
+        sounds: [sound(&jab["sound"]), sound(&charge["sound"]), sound(&jab["hit_sound"])],
+    })
+}
+
 /// Dyes by ID
 const COLORS: [&str; 16] = [
     "white",
@@ -363,6 +394,7 @@ fn import_items(out: &mut RawData, context: &Context<'_>, dir: &Path) -> Result<
                 .as_str()
                 .and_then(|n| context.id("minecraft:trim_material", n)),
             patterns: context.tagged("minecraft:banner_pattern", tags, get("provides_banner_patterns")),
+            spear: spear(c),
             ..RawItem::default()
         };
         if let Some(food) = get("food").as_object() {

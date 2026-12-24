@@ -104,6 +104,8 @@ pub struct Mob {
     pub trailing: bool,
     /// Ticks of weakness left, the first half of a cure
     pub weak: i32,
+    /// Ticks for which bane of arthropods slows it down
+    pub lame: i32,
     /// Profession, offers and acquaintances of villagers and traders
     pub folk: Option<Box<Folk>>,
     /// Membership in a patrol or a raid
@@ -209,6 +211,7 @@ impl Mob {
             name: None,
             trailing: false,
             weak: 0,
+            lame: 0,
             folk: Folk::new(species),
             band: None,
             craft: Craft::default(),
@@ -271,7 +274,7 @@ impl Mob {
         };
         // Small zombies run.
         let quick = self.baby() && self.species.monster();
-        base * self.pace * if quick { 1.5 } else { 1.0 }
+        base * self.pace * if quick { 1.5 } else { 1.0 } * if self.lame > 0 { 0.4 } else { 1.0 }
     }
 
     pub fn walker(&self) -> Walker {
@@ -676,6 +679,7 @@ impl Server {
             mob.dirty |= mob.bond.leaping == 0;
         }
         mob.weak = (mob.weak - 1).max(0);
+        mob.lame = (mob.lame - 1).max(0);
         if mob.folk.is_some() && !self.grow_old(entity, mob) {
             return false;
         }
@@ -1243,7 +1247,7 @@ impl Server {
             damage = 7.5 + self.rng.below(15) as f32;
             self.tracker.emit(entity.cell, &packets::entity_event(entity.id, 4));
         } else {
-            self.tracker.emit(entity.cell, &packets::swing(entity.id, false));
+            self.tracker.emit(entity.cell, &packets::swing(entity.id, false, None));
         }
         let culprit = Foe { id: entity.id, pos: entity.pos, name: species.name };
         let hit = match (foe.player, foe.index) {
@@ -1272,7 +1276,7 @@ impl Server {
             && mob.fire > 0
             && mob.held.is_empty()
         {
-            player.fire = player.fire.max(80);
+            player.ignite(80);
         }
         if species.name == "bee" {
             // The stinger stays in, the bee dies soon afterwards.
@@ -1777,7 +1781,12 @@ impl Server {
             }
             let armor = species.armor + mob.plating();
             let effective = (armor - damage / (2.0 + species.toughness / 4.0)).clamp(armor * 0.2, 20.0);
-            damage *= 1.0 - effective / 25.0;
+            let breach = if is("is_player_attack") {
+                self.breach(source.and_then(|id| self.players.by_entity(id)))
+            } else {
+                0.0
+            };
+            damage *= 1.0 - (effective / 25.0 - breach).clamp(0.0, 1.0);
         }
         mob.last_damage = amount;
         mob.health -= damage;
@@ -1791,7 +1800,9 @@ impl Server {
         if !recent {
             mob.hurt_at = Some(entity.age);
             self.tracker.emit(entity.cell, &packets::damage(entity.id, id, source));
-            if let Some(attacker) = attacker {
+            if let Some(attacker) = attacker
+                && !is("no_knockback")
+            {
                 let away = [entity.pos[0] - attacker.pos[0], entity.pos[2] - attacker.pos[2]];
                 self.shove(entity, mob, away, 0.4);
             }
@@ -1953,7 +1964,8 @@ impl Server {
                 self.scatter([x, y + 0.2, z], ItemStack::from_drop(&drop));
             }
         }
-        if winner.is_some() && !mob.held.is_empty() && self.rng.f32() < 0.085 {
+        let looting = winner.map_or(0, |pid| self.players[pid].enchantment(self.players[pid].hand(false), "looting"));
+        if winner.is_some() && !mob.held.is_empty() && self.rng.f32() < 0.085 + 0.01 * looting as f32 {
             let mut held = mob.held.clone();
             let max = self.data.item(held.id).max_damage;
             held.set_damage(self.rng.below(max.max(1) as u32) as i32);

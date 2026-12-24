@@ -71,6 +71,11 @@ fn tools_and_items() {
     let torch = item("torch");
     assert_eq!((torch.block, torch.wall_block), (Some(block("torch")), Some(block("wall_torch"))));
     assert_eq!(item("wheat_seeds").block, Some(block("wheat")));
+    let spear = item("iron_spear").spear.as_ref().unwrap();
+    assert_eq!((spear.reach, spear.delay, spear.factor), ([2.0, 4.5, 6.5], 12, 0.95));
+    assert_eq!((spear.harm, spear.push, spear.unhorse), ((225, 4.6), (135, 5.1), (50, 11.0)));
+    assert_eq!(spear.sounds, ["item.spear.attack", "item.spear.use", "item.spear.hit"]);
+    assert!(item("trident").spear.is_none() && item("mace").spear.is_none());
 }
 
 #[test]

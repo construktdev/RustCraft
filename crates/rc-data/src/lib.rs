@@ -21,7 +21,7 @@ use flate2::write::GzEncoder;
 
 use crate::ids::Packets;
 use crate::raw::{
-    Consumed, Dose, LootTable, RawData, RawEffect, RawEnchantment, RawEntity, RawRecipe, RawSmelting, Worldgen,
+    Consumed, Dose, LootTable, RawData, RawEffect, RawEnchantment, RawEntity, RawRecipe, RawSmelting, Spear, Worldgen,
 };
 
 pub mod state_flags {
@@ -183,6 +183,7 @@ pub struct Item {
     pub trim_material: Option<i32>,
     /// Patterns this offers in a loom
     pub patterns: Vec<i32>,
+    pub spear: Option<Spear>,
     /// Block this item places
     pub block: Option<u16>,
     /// Wall variant of the block (torches, signs, banners)
@@ -317,7 +318,7 @@ impl GameData {
     pub fn build(raw: RawData) -> Result<Self, String> {
         if raw.format != raw::FORMAT {
             return Err(format!(
-                "Data format {} does not match {}. Please run `rustcraft setup` again.",
+                "Data format {} does not match {}. Please create it again with `rustcraft setup`.",
                 raw.format,
                 raw::FORMAT
             ));
@@ -421,6 +422,7 @@ impl GameData {
                 dye: item.dye,
                 trim_material: item.trim_material,
                 patterns: item.patterns,
+                spear: item.spear,
                 name: item.name.into(),
                 block,
                 wall_block,
@@ -695,6 +697,18 @@ pub fn load(path: &Path) -> Result<RawData, String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_reader(BufReader::new(GzDecoder::new(BufReader::new(file))))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Game version of a data file that an older RustCraft has written, `None` for all other files.
+pub fn outdated(path: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        format: u32,
+        version: String,
+    }
+    let file = BufReader::new(File::open(path).ok()?);
+    let header: Header = serde_json::from_reader(BufReader::new(GzDecoder::new(file))).ok()?;
+    (header.format < raw::FORMAT).then_some(header.version)
 }
 
 /// Writes to a side file first, so that an abort does not leave half a file behind.

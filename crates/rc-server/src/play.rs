@@ -135,7 +135,9 @@ impl Server {
             Inbound::Book { slot, pages, title } => self.edit_book(pid, slot, &pages, title.as_deref()),
             Inbound::Swing => {
                 player.last_attack = tick;
-                let packet = packets::swing(player.entity, false);
+                let hand = player.hand(false);
+                let spear = self.data.item(hand.id).spear.as_ref().filter(|_| !hand.is_empty());
+                let packet = packets::swing(player.entity, false, spear.map(|spear| spear.swing));
                 self.tracker.emit_from(&mut self.players, pid, &packet);
             }
             Inbound::Action { act, pos, sequence } => self.action(pid, act, pos, sequence),
@@ -301,7 +303,10 @@ impl Server {
     fn fall(&mut self, pid: Pid, rise: f64, ground: bool) {
         let tick = self.world.tick;
         let player = &mut self.players[pid];
-        if player.mode.may_fly() || player.effects.level("levitation") + player.effects.level("slow_falling") > 0 {
+        if player.flying
+            || player.mode == GameMode::Spectator
+            || player.effects.level("levitation") + player.effects.level("slow_falling") > 0
+        {
             player.fall = 0.0;
             return;
         }
@@ -335,7 +340,8 @@ impl Server {
             return;
         }
         self.players[pid].fall = 0.0;
-        if height <= safe {
+        // In creative mode falls only count for the mace.
+        if height <= safe || !self.players[pid].mode.mortal() {
             return;
         }
         let block = BlockPos::new(pos[0].floor() as i32, (pos[1] - 0.2).floor() as i32, pos[2].floor() as i32);
@@ -371,6 +377,7 @@ impl Server {
         (player.pos, player.yaw, player.pitch) = (pos, yaw, pitch);
         (player.fall, player.airborne) = (0.0, 0);
         player.budget = MAX_STEP;
+        player.trail = [pos; 3];
         let packet = packets::position(player.teleports, pos, yaw, pitch);
         player.out.send(packet);
     }
@@ -453,7 +460,7 @@ impl Server {
                 }
                 self.stop_consuming(pid);
             }
-            Act::Stab => {}
+            Act::Stab => self.stab(pid),
         }
     }
 
@@ -601,7 +608,7 @@ impl Server {
         if creative {
             self.remove_partner(pos, state);
         }
-        let melts = self.data.block(state).short_name() == "ice"
+        let melts = matches!(self.data.block(state).short_name(), "ice" | "frosted_ice")
             && !creative
             && self.players[pid].enchantment(&tool, "silk_touch") == 0
             && !self.data.is_air(self.world.block(pos.offset(0, -1, 0)));
@@ -1096,7 +1103,7 @@ impl Server {
     }
 
     /// Is someone standing where the block should go?
-    fn occupied(&self, pos: BlockPos, state: u16) -> bool {
+    pub fn occupied(&self, pos: BlockPos, state: u16) -> bool {
         let corner = [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)];
         let boxes: Vec<Aabb> = self
             .data
@@ -1182,6 +1189,7 @@ impl Server {
         match name {
             "crossbow" => return self.use_crossbow(pid, offhand),
             "trident" => return self.raise_trident(pid, offhand),
+            _ if info.spear.is_some() => return self.lower_spear(pid, offhand),
             "firework_rocket" => return self.ignite_rocket(pid, offhand, None),
             "fishing_rod" => return self.use_rod(pid, offhand),
             _ if crate::boats::is_boat(name) => return self.launch_boat(pid, offhand, name),

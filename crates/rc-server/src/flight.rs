@@ -249,13 +249,18 @@ impl Server {
             Some(Mark::Mob(index)) => _ = self.hurt_mob(index, "wind_charge", 1.0, Some(owner)),
             _ => {}
         }
+        self.whirl(at, thrower, GUST);
+    }
+
+    /// Wind that starts at a point. Whoever caused it only falls from where it caught them.
+    pub fn whirl(&mut self, at: [f64; 3], cause: Option<Pid>, (power, force): (f32, f64)) {
         let mut done = Vec::new();
-        for pos in self.blast_area(at, GUST.0) {
+        for pos in self.blast_area(at, power) {
             self.sway(pos, &mut done);
         }
-        self.blow(at, GUST.0, GUST.1);
-        if let Some(player) = thrower.and_then(|pid| self.players.get_mut(pid))
-            && distance(player.pos, at) < f64::from(GUST.0) * 2.0
+        self.blow(at, power, force);
+        if let Some(player) = cause.and_then(|pid| self.players.get_mut(pid))
+            && distance(player.pos, at) < f64::from(power) * 2.0
         {
             player.soar.gust = Some((player.pos[1], self.world.tick));
         }

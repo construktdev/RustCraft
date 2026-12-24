@@ -30,7 +30,7 @@ impl World {
                 // Wait at the edge of what is loaded until it becomes clear where it can flow.
                 TickKind::Fluid if !self.surrounded(pos) => self.schedule(pos, 40, kind),
                 TickKind::Fluid => self.tick_fluid(tables, pos, rng),
-                TickKind::Block => self.tick_block(tables, pos),
+                TickKind::Block => self.tick_block(tables, pos, rng),
             }
         }
         for _ in 0..MAX_UPDATES {
@@ -112,7 +112,7 @@ impl World {
         }
     }
 
-    fn tick_block(&mut self, tables: &Tables, pos: BlockPos) {
+    fn tick_block(&mut self, tables: &Tables, pos: BlockPos, rng: &mut Rng) {
         let state = self.block(pos);
         let data = self.data;
         if tables.of(data, state).falls && self.can_fall_into(pos.offset(0, -1, 0)) {
@@ -124,7 +124,28 @@ impl World {
         } else if data.block(state).short_name() == "composter" && data.prop(state, "level") == Some("7") {
             self.place(pos, data.with(state, "level", "8"));
             self.effects.push(Effect::Sound(pos, "block.composter.ready", 1.0, 1.0));
+        } else if data.block(state).short_name() == "frosted_ice" {
+            self.thaw(pos, state, rng);
         }
+    }
+
+    fn frosted(&self, pos: BlockPos) -> bool {
+        self.data.block(self.block(pos)).short_name() == "frosted_ice"
+    }
+
+    /// Ice from frost walker breaks up, faster at the edge than in the middle.
+    fn thaw(&mut self, pos: BlockPos, state: u16, rng: &mut Rng) {
+        let age = |state: u16| self.data.prop(state, "age").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let edge = around(pos).iter().filter(|p| self.frosted(**p)).count() < 4;
+        let due = (edge || rng.below(3) == 0) && i32::from(self.light_above(pos)) > 11 - age(state);
+        if due && age(state) >= 3 {
+            self.place(pos, self.data.known.water);
+            return;
+        }
+        if due {
+            self.place(pos, self.data.with(state, "age", &(age(state) + 1).to_string()));
+        }
+        self.schedule(pos, 20 + u64::from(rng.below(20)), TickKind::Block);
     }
 
     pub fn can_fall_into(&self, pos: BlockPos) -> bool {

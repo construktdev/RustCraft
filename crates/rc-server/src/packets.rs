@@ -319,12 +319,13 @@ pub fn mount_screen(window: i32, columns: i32, entity: i32) -> Buf {
     out
 }
 
-pub fn swing(entity: i32, offhand: bool) -> Buf {
+/// `stab` is the duration of a thrust, otherwise the hand just swings.
+pub fn swing(entity: i32, offhand: bool, stab: Option<i32>) -> Buf {
     let mut out = begin(ids().swing_animation);
     out.varint(entity);
     out.varint(i32::from(offhand));
-    out.varint(1);
-    out.varint(6);
+    out.varint(if stab.is_some() { 2 } else { 1 });
+    out.varint(stab.unwrap_or(6));
     out
 }
 

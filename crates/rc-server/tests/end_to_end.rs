@@ -1229,3 +1229,260 @@ async fn rods_crossbows_and_fireworks_work() {
     check(run.await);
     server.stop();
 }
+
+/// Turns the head.
+async fn look(client: &mut Client, yaw: f32, pitch: f32) -> Outcome {
+    let body = |out: &mut Vec<u8>| {
+        out.extend_from_slice(&yaw.to_be_bytes());
+        out.extend_from_slice(&pitch.to_be_bytes());
+        out.push(1);
+    };
+    client.send(PlayIn::MovePlayerRot, body).await
+}
+
+/// Uses the attack key with a spear in the hand.
+async fn jab(client: &mut Client) -> Outcome {
+    let body = |out: &mut Vec<u8>| {
+        out.varint(8);
+        out.position(BlockPos::new(0, 0, 0));
+        out.push(0);
+        out.varint(0);
+    };
+    client.send(PlayIn::PlayerAction, body).await
+}
+
+/// Who was hurt, if the last packet reports damage of this kind.
+fn hurt(client: &Client, id: i32, kind: &str) -> Option<i32> {
+    let mut r = Reader::new(client.body());
+    let wanted = client.data.registry_id("minecraft:damage_type", &format!("minecraft:{kind}"));
+    let victim = (id == client.data.packets.play_out.damage_event).then(|| r.varint().ok())??;
+    (r.varint().ok() == wanted).then_some(victim)
+}
+
+/// New velocity of the client itself, if the last packet sets it.
+fn pushed(client: &Client, id: i32) -> Option<[f64; 3]> {
+    let mut r = Reader::new(client.body());
+    let own = id == client.data.packets.play_out.set_entity_motion && r.varint() == Ok(client.entity);
+    own.then(|| r.low_precision_vec().ok())?
+}
+
+fn enchant(server: &mut Running, name: &str, all: &[(&str, i32)]) {
+    all.iter().for_each(|(magic, level)| server.say(&format!("enchant {name} {magic} {level}")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maces_smash_and_catch_the_fall() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "mace", "difficulty=peaceful", "");
+    server.say("gamerule spawn_mobs false");
+    let ids = &data.packets.play_out;
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default();
+        hold(&mut server, &mut anna, "mace", 1).await?;
+        enchant(&mut server, "Anna", &[("density", 5), ("wind_burst", 1)]);
+        server.say(&format!("summon iron_golem {x} {y} {z}"));
+        let (golem, _) = meets(&mut anna, "iron_golem").await?;
+        server.say(&format!("tp Anna {x} {} {z}", y + 22.0));
+        anna.until("height", |c, _| c.pos.is_some_and(|pos| pos[1] > y + 21.0)).await?;
+        rest(&mut anna, 1800).await;
+        for step in 1..=18 {
+            anna.walk_to([x, y + 22.0 - f64::from(step), z], 0.0, false)?;
+        }
+        anna.flush().await?;
+        // Without the fall and density it would take more than ten hits.
+        anna.send(PlayIn::Attack, |out| out.varint(golem)).await?;
+        let mut seen = [false; 4];
+        anna.until("smash", |c, id| {
+            let caught = pushed(c, id).is_some_and(|[_, rise, _]| rise.abs() < 0.05);
+            let mut r = Reader::new(c.body());
+            seen[0] |= hurt(c, id, "mace_smash") == Some(golem);
+            seen[1] |= id == ids.entity_event && r.i32() == Ok(golem) && r.u8() == Ok(3);
+            seen[2] |= caught;
+            // The wind lifts, and only after the fall was caught.
+            seen[3] |= seen[2] && id == ids.explode;
+            seen == [true; 4]
+        })
+        .await
+        .map_err(|e| format!("{e}, seen: {seen:?}"))?;
+        // From here it is only a short way down, too short to get hurt.
+        let mut health = None;
+        for step in 1..=20 {
+            anna.walk_to([x, (y + 4.0 - f64::from(step) / 5.0).max(y), z], 0.0, step == 20)?;
+        }
+        anna.flush().await?;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            anna.until("nothing", |c, id| {
+                if id == ids.set_health {
+                    health = Reader::new(c.body()).f32().ok();
+                }
+                false
+            }),
+        )
+        .await;
+        assert!(health.is_none_or(|health| health > 18.0), "The fall was not caught: {health:?}");
+        Ok(())
+    };
+    check(run.await);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spears_stab_lunge_and_charge() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "spear", "difficulty=peaceful", "");
+    server.say("gamerule spawn_mobs false");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default();
+        hold(&mut server, &mut anna, "iron_spear", 1).await?;
+        enchant(&mut server, "Anna", &[("lunge", 3)]);
+        look(&mut anna, 0.0, 12.0).await?;
+        rest(&mut anna, 1500).await;
+        // One jab goes through both and carries its owner along.
+        let mut cows = Vec::new();
+        for away in [2.8, 4.2] {
+            server.say(&format!("summon cow {x} {y} {}", z + away));
+            cows.push(meets(&mut anna, "cow").await?.0);
+        }
+        jab(&mut anna).await?;
+        let mut leap = None;
+        anna.until("jab", |c, id| {
+            if let Some(victim) = hurt(c, id, "spear") {
+                cows.retain(|cow| *cow != victim);
+            }
+            leap = leap.or(pushed(c, id));
+            cows.is_empty() && leap.is_some()
+        })
+        .await
+        .map_err(|e| format!("{e}, left: {cows:?}, leap: {leap:?}"))?;
+        let [side, rise, ahead] = leap.unwrap_or_default();
+        assert!(side.abs() < 0.01 && rise.abs() < 0.01 && (ahead - 1.344).abs() < 0.01, "{leap:?}");
+
+        // Standing still a lowered spear is harmless, running it is not.
+        let start = [x + 30.0, y, z];
+        server.say(&format!("tp Anna {} {y} {z}", start[0]));
+        anna.until("new place", |c, _| c.pos == Some(start)).await?;
+        // The golem must not wander off, and the spear passes over a fence.
+        let [px, py, pz] = [start[0], y, z + 3.0].map(|v| v.floor() as i32);
+        for [x1, z1, x2, z2] in [[-2, -2, 2, -2], [-2, 2, 2, 2], [-2, -1, -2, 1], [2, -1, 2, 1]] {
+            server.say(&format!("fill {} {py} {} {} {py} {} oak_fence", px + x1, pz + z1, px + x2, pz + z2));
+        }
+        server.say(&format!("summon iron_golem {} {y} {}", start[0], z + 3.0));
+        let (golem, _) = meets(&mut anna, "iron_golem").await?;
+        cast(&mut anna, 0.0, 0.0).await?;
+        let mut early = false;
+        let quiet = anna.until("nothing", |c, id| {
+            early |= hurt(c, id, "spear") == Some(golem);
+            false
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(900), quiet).await;
+        assert!(!early, "A resting spear must not injure");
+        release(&mut anna).await?;
+        server.say(&format!("tp Anna {} {y} {}", start[0], z - 8.0));
+        anna.until("run-up", |c, _| c.pos.is_some_and(|pos| pos[2] < z - 7.0)).await?;
+        cast(&mut anna, 0.0, 0.0).await?;
+        rest(&mut anna, 700).await;
+        let mut hit = false;
+        for step in 1..=24 {
+            anna.walk_to([start[0], y, z - 8.0 + 0.4 * f64::from(step)], 0.0, true)?;
+            anna.flush().await?;
+            let watch = anna.until("nothing", |c, id| {
+                hit |= hurt(c, id, "spear") == Some(golem);
+                false
+            });
+            let _ = tokio::time::timeout(Duration::from_millis(50), watch).await;
+            if hit {
+                return Ok(());
+            }
+        }
+        Err("The charge hit nobody".to_owned())
+    };
+    check(run.await);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enchantments_guard_repair_and_carry() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "magic", "difficulty=normal", "");
+    server.say("gamerule spawn_mobs false");
+    server.say("gamerule random_tick_speed 0");
+    let ids = &data.packets.play_out;
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let mut ben = server.join(data, "Ben").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default();
+        // Breach goes through armor, thorns strike back.
+        hold(&mut server, &mut anna, "diamond_chestplate", 1).await?;
+        enchant(&mut server, "Anna", &[("thorns", 7)]);
+        rest(&mut anna, 200).await;
+        cast(&mut anna, 0.0, 0.0).await?;
+        hold(&mut server, &mut ben, "mace", 1).await?;
+        enchant(&mut server, "Ben", &[("breach", 4)]);
+        server.say("tp Ben Anna");
+        rest(&mut ben, 2500).await;
+        ben.send(PlayIn::Attack, |out| out.varint(anna.entity)).await?;
+        let me = ben.entity;
+        ben.until("thorns", |c, id| hurt(c, id, "thorns") == Some(me)).await?;
+        anna.until("6 damage", |c, id| id == ids.set_health && Reader::new(c.body()).f32() == Ok(14.0)).await?;
+        server.say(&format!("tp Ben {} {y} {z}", x + 40.0));
+
+        // Frost walker freezes water, and the ice thaws.
+        let [bx, by, bz] = [x, y, z].map(|v| v.floor() as i32);
+        let pond = BlockPos::new(bx + 3, by - 1, bz);
+        server.say(&format!("fill {} {} {} {} {} {} water", bx + 2, by - 1, bz - 1, bx + 4, by - 1, bz + 1));
+        sees(&mut anna, pond, "water").await?;
+        hold(&mut server, &mut anna, "iron_boots", 1).await?;
+        enchant(&mut server, "Anna", &[("frost_walker", 2), ("soul_speed", 3)]);
+        rest(&mut anna, 200).await;
+        cast(&mut anna, 0.0, 0.0).await?;
+        rest(&mut anna, 100).await;
+        anna.walk_to([x + 0.7, y, z], 0.0, true)?;
+        anna.walk_to([x + 1.2, y, z], 0.0, true)?;
+        anna.flush().await?;
+        sees(&mut anna, pond, "frosted_ice").await?;
+        sees(&mut anna, pond, "frosted_ice[age=1]").await?;
+
+        // Soul speed makes faster on soul sand.
+        server.say(&format!("setblock {} {} {bz} soul_soil", (x + 1.2).floor(), by - 1));
+        let haste = (0.0405f64 + 0.0105 * 2.0).to_be_bytes();
+        anna.until("haste", |c, id| id == ids.update_attributes && c.body().windows(8).any(|w| w == haste)).await?;
+
+        // Beef would end up in the hand meant for the bottle.
+        server.say("gamerule mob_drops false");
+        // Mending turns experience into durability: the second component is the damage.
+        hold(&mut server, &mut anna, "iron_sword", 1).await?;
+        enchant(&mut server, "Anna", &[("mending", 1), ("sharpness", 50)]);
+        rest(&mut anna, 1000).await;
+        let components = |c: &Client, id: i32| {
+            let mut r = Reader::new(c.body());
+            let slot = (id == ids.container_set_slot)
+                .then(|| Some((r.varint().ok()?, r.varint().ok()?, r.i16().ok()?, r.varint().ok()?, r.varint().ok()?)));
+            let (.., item) = slot??;
+            (Some(item) == data.item_id("iron_sword")).then(|| r.varint().ok())?
+        };
+        let near = anna.pos.unwrap_or_default();
+        server.say(&format!("summon cow {} {y} {}", near[0], near[2] + 1.5));
+        let (cow, _) = meets(&mut anna, "cow").await?;
+        anna.send(PlayIn::Attack, |out| out.varint(cow)).await?;
+        anna.until("worn", |c, id| components(c, id) == Some(2)).await?;
+        // The sword moves to the off hand, a bottle bursts at the feet.
+        anna.send(PlayIn::PlayerAction, |out| {
+            out.varint(7);
+            out.position(BlockPos::new(0, 0, 0));
+            out.push(0);
+            out.varint(0);
+        })
+        .await?;
+        anna.until("swapped", |c, id| components(c, id) == Some(2)).await?;
+        server.say("give Anna experience_bottle 1");
+        rest(&mut anna, 300).await;
+        cast(&mut anna, 0.0, 90.0).await?;
+        anna.until("mended", |c, id| components(c, id) == Some(1)).await?;
+        Ok(())
+    };
+    check(run.await);
+    server.stop();
+}

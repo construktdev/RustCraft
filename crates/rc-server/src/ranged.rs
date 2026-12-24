@@ -274,7 +274,7 @@ impl Server {
         for pid in self.players_near(area) {
             self.hurt(pid, "lightning_bolt", 5.0, None);
             if let Some(player) = self.players.get_mut(pid).filter(|p| p.mode.mortal()) {
-                player.fire = player.fire.max(160);
+                player.ignite(160);
             }
         }
     }

@@ -24,17 +24,14 @@ Finished programs for all three systems are attached to the
 `cargo run --release --` with `./rustcraft` (Windows: `.\rustcraft.exe`) in the commands below. See [Prebuilt programs](#prebuilt-programs).
 
 ```powershell
-cargo run --release -- setup
-```
-
-This is a one-time step that reads identifiers, recipes, loot tables, block properties, world generation settings and
-structure templates from your own game installation and stores them in `data/26.3.rcdata`. It takes a little over a
-minute. After an update of RustCraft, repeat it if the server asks for it. The file is derived from the game and is
-meant for you only, so do not redistribute it (`.gitignore` excludes it).
-
-```powershell
 cargo run --release -- --dir run
 ```
+
+On the first start, the server reads identifiers, recipes, loot tables, block properties, world generation settings and
+structure templates from your own game installation and stores them in `data/26.3.rcdata`. This takes a little over a
+minute and happens only once, and again by itself when an update of RustCraft needs new data. The file is derived from
+the game and is meant for you only, so do not redistribute it (`.gitignore` excludes it). `rustcraft setup` does only
+this step, without starting the server.
 
 The server creates its settings and the world in the `run` folder and is then reachable at `localhost`. If the Windows
 firewall prompts you, your answer decides whether other devices on the network can join too. Type commands into the
@@ -57,7 +54,7 @@ If you open the server to others, the
 | **Survival** | Mining with tools and enchantments, loot tables, hunger, healing, fall damage, drowning, fire, lava, beds, death and respawning, experience |
 | **Crafting** | 1185 crafting recipes and all with rules of their own, such as dyeing, repairing, fireworks, tipped arrows and copying banners or books; crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes |
 | **Workstations** | Stonecutter, smithing table with armor trims, loom, anvil, grindstone, enchanting table with bookshelves, brewing stand, beacon, lectern with books, cauldron; each one gives a villager its profession |
-| **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, crossbows, tridents with all their enchantments, snowballs, ender pearls, wind charges, splash and lingering potions, totem of undying, TNT |
+| **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, crossbows, tridents with all their enchantments, maces with smash attacks, spears with jab, charge and lunge, snowballs, ender pearls, wind charges, splash and lingering potions, totem of undying, TNT |
 | **Flying and fishing** | Elytra with firework rockets, colorful fireworks, fishing rods with the catch of the game including treasure in open water |
 | **Effects** | Status effects from food, potions, arrows and `/effect`, including their modifiers |
 | **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, time of day, weather |
@@ -253,16 +250,16 @@ reads RustCraft's worlds back with the game's own loader.
 
    Rust from [rustup.rs](https://rustup.rs) works just as well.
 
-3. Build the server, then prepare the game data once and start it:
+3. Build the server, then start it:
 
    ```bash
    cargo build --release
-   ./target/release/rustcraft setup
    ./target/release/rustcraft --dir run
    ```
 
-`setup` looks for the game in `~/Library/Application Support/minecraft` and for the JDK in `JAVA_HOME`, `PATH` and
-`/Library/Java/JavaVirtualMachines`. For other locations, use `--minecraft-dir FOLDER` and `--java FILE`.
+The first start looks for the game in `~/Library/Application Support/minecraft` and for the JDK in `JAVA_HOME`, `PATH`,
+`/Library/Java/JavaVirtualMachines` and `~/Library/Java/JavaVirtualMachines`. For other locations, use
+`--minecraft-dir FOLDER` and `--java FILE`.
 
 ## Building on Linux
 
@@ -286,21 +283,21 @@ reads RustCraft's worlds back with the game's own loader.
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
 
-3. Open a new terminal and build the server, then prepare the game data once and start it:
+3. Open a new terminal and build the server, then start it:
 
    ```bash
    cargo build --release
-   ./target/release/rustcraft setup
    ./target/release/rustcraft --dir run
    ```
 
-`setup` looks for the game in `~/.minecraft` and for the JDK in `JAVA_HOME`, `PATH` and `/usr/lib/jvm`. For other
+The first start looks for the game in `~/.minecraft` and for the JDK in `JAVA_HOME`, `PATH` and `/usr/lib/jvm`. For other
 locations, use `--minecraft-dir FOLDER` and `--java FILE`.
 
-On a machine without the game, such as a rented server, the official server JAR from Mojang is enough:
+On a machine without the game, such as a rented server, the official server JAR from Mojang is enough. It is only
+needed on the first start:
 
 ```bash
-./target/release/rustcraft setup --server-jar server.jar
+./target/release/rustcraft --dir run --server-jar server.jar
 ```
 
 ## Building on Windows without Visual Studio
@@ -332,8 +329,9 @@ GitHub Actions tests and builds every push to `master` and every pull request
 The Linux programs need glibc 2.35 and OpenSSL 3 or later, as in Ubuntu 22.04 and Debian 12. The macOS programs are not
 notarized by Apple. If macOS blocks a download, allow it with `xattr -d com.apple.quarantine rustcraft`.
 
-The game data is not included because it must not be redistributed. Each user runs `rustcraft setup` once. For the same
-reason, the tests that need this data are skipped on GitHub, so run `cargo test --workspace` locally before a release.
+The game data is not included because it must not be redistributed. The server creates it on each user's first start.
+For the same reason, the tests that need this data are skipped on GitHub, so run `cargo test --workspace` locally before
+a release.
 
 **Publishing a release:** set the new `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit both and
 push a matching tag. The release with all files and their checksums is then created automatically. Tags with a hyphen,
@@ -360,6 +358,7 @@ git push origin v0.1.0
 - **Boats** cannot be leashed and ignore bubble columns.
 - **Lightning** only comes from tridents and `/summon`, not from thunderstorms. It hurts and ignites creatures, but sets
   no blocks on fire and transforms nobody.
+- **Spears** are only wielded by players, monsters do not carry them.
 - **Simplified:** experience goes directly to players instead of through orbs, copper does not age, and advancements and
   statistics are not tracked.
 - **Chat without signatures.** On joining, the game points out that messages cannot be verified.

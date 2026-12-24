@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Increase on every incompatible change to these structures.
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 10;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct RawData {
@@ -202,6 +202,29 @@ pub struct RawItem {
     pub trim_material: Option<i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spear: Option<Spear>,
+}
+
+/// How an item stabs and charges. Limits are the last tick of a charge and the least speed in
+/// blocks per second.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Spear {
+    /// Closest and farthest victim, the latter also in creative mode
+    pub reach: [f32; 3],
+    /// Bonus on the hitbox of victims
+    pub margin: f32,
+    /// Ticks until a lowered spear is ready
+    pub delay: u32,
+    /// Damage per speed
+    pub factor: f32,
+    pub harm: (u32, f32),
+    pub push: (u32, f32),
+    pub unhorse: (u32, f32),
+    /// Ticks the motion of a jab takes
+    pub swing: i32,
+    /// Jab, charge and hit
+    pub sounds: [String; 3],
 }
 
 #[derive(Serialize, Deserialize)]
