@@ -702,7 +702,7 @@ impl Server {
     }
 
     /// The bell of a village: raiders nearby start to glow.
-    pub fn ring(&mut self, _pid: Pid, pos: BlockPos, state: u16) {
+    pub fn ring(&mut self, pos: BlockPos, state: u16) {
         let center = [f64::from(pos.x) + 0.5, f64::from(pos.y) + 0.5, f64::from(pos.z) + 0.5];
         self.sound("block.bell.use", sound::BLOCKS, center, 2.0, 1.0);
         let face = self

@@ -291,6 +291,10 @@ pub struct GameData {
     pub entities: Vec<RawEntity>,
     fields: BTreeMap<String, (u8, i32)>,
     pub enchantments: Vec<RawEnchantment>,
+    /// Flower, effect and duration of suspicious stews
+    pub stews: Vec<(i32, i32, i32)>,
+    /// Width and height of the paintings by ID
+    pub paintings: Vec<(u8, u8)>,
     /// Status effects by ID
     pub effects: Vec<RawEffect>,
     /// Effects per potion type by ID
@@ -472,6 +476,8 @@ impl GameData {
             entities: raw.entities,
             fields: raw.fields,
             enchantments: raw.enchantments,
+            stews: raw.stews,
+            paintings: raw.paintings,
             effects: raw.effects,
             potions: raw.potions,
             damage: raw.damage,

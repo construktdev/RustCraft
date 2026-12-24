@@ -125,6 +125,8 @@ impl Server {
             Inbound::Interact { target, offhand, height } => self.interact(pid, target, offhand, height),
             Inbound::MoveVehicle { pos, yaw, pitch, ground } => self.move_vehicle(pid, pos, [yaw, pitch], ground),
             Inbound::Leap(force) => self.leap(pid, force),
+            Inbound::Glide => self.spread_wings(pid),
+            Inbound::Paddle(oars) => self.paddle(pid, oars),
             Inbound::MountWindow => self.open_mount(pid),
             Inbound::SelectTrade(index) => self.select_trade(pid, index),
             Inbound::Button { window, button } => self.press(pid, window, button),
@@ -141,8 +143,11 @@ impl Server {
                 self.acknowledge(pid, sequence);
                 self.use_on(pid, offhand, pos, usize::from(face), cursor);
             }
-            Inbound::Use { offhand, sequence } => {
+            Inbound::Use { offhand, sequence, look } => {
                 self.acknowledge(pid, sequence);
+                // What is thrown flies to where the player looks right now.
+                let player = &mut self.players[pid];
+                (player.yaw, player.pitch) = (look[0].rem_euclid(360.0), look[1].clamp(-90.0, 90.0));
                 self.use_item(pid, offhand);
             }
             Inbound::Click(click) => self.click(pid, &click),
@@ -235,8 +240,11 @@ impl Server {
         if delta[1] > 0.33 && !ground && player.airborne == 0 {
             player.exhaust(if player.sprinting { 0.2 } else { 0.05 });
         }
+        if self.players[pid].soar.gliding > 0 {
+            self.crash(pid, [delta[0], delta[2]]);
+        }
         self.check_floating(pid, delta[1]);
-        if self.players.get(pid).is_some() {
+        if self.is_alive(pid) {
             self.fall(pid, delta[1], ground);
         }
     }
@@ -270,16 +278,18 @@ impl Server {
             return;
         }
         let lifted = player.effects.level("levitation") + player.effects.level("slow_falling") > 0;
+        let lifted = lifted || player.soar.gliding > 0 || player.soar.spin.is_some();
         if player.mode.may_fly() || self.config.allow_flight || rise < -0.03125 || lifted {
             player.airborne = player.airborne.min(1);
             return;
         }
         let around = player.body().grown([0.0625, 0.0625, 0.0625]);
         let around = Aabb { min: [around.min[0], around.min[1] - 0.55, around.min[2]], max: around.max };
-        if around.blocks().any(|pos| !self.data.is_air(self.world.block(pos))) {
-            player.airborne = 1;
+        if around.blocks().any(|pos| !self.data.is_air(self.world.block(pos))) || self.boat_at(around) {
+            self.players[pid].airborne = 1;
             return;
         }
+        let player = &mut self.players[pid];
         player.airborne += 1;
         if player.airborne > 80 {
             info!("{} was disconnected for flying", player.name());
@@ -289,6 +299,7 @@ impl Server {
 
     /// Tracks the fall height and settles the damage on landing.
     fn fall(&mut self, pid: Pid, rise: f64, ground: bool) {
+        let tick = self.world.tick;
         let player = &mut self.players[pid];
         if player.mode.may_fly() || player.effects.level("levitation") + player.effects.level("slow_falling") > 0 {
             player.fall = 0.0;
@@ -296,10 +307,15 @@ impl Server {
         }
         let safe = player.affected("safe_fall_distance", 3.0);
         player.fall = (player.fall - rise.min(0.0)).max(0.0);
+        // Whoever glides gently does not fall.
+        if player.soar.gliding > 0 && rise > -0.5 {
+            player.fall = player.fall.min(1.0);
+        }
+        let height = player.soar.depth(player.fall, player.pos[1], ground, tick);
         if player.fall <= 0.0 {
             return;
         }
-        let (pos, height) = (player.pos, player.fall);
+        let pos = player.pos;
         let feet = self.world.block(player.block());
         let soft = self.data.fluid[usize::from(feet)] == 1
             || self.world.waterlogged(feet)
@@ -310,11 +326,12 @@ impl Server {
             return;
         }
         // The server only believes the client's claim if there really is ground.
-        if !ground && height <= safe {
+        if !ground && player.fall <= safe {
             return;
         }
+        let deep = player.fall > 0.5;
         let under = Aabb::standing([pos[0], pos[1] - 0.06, pos[2]], WIDTH, 0.1);
-        if height > 0.5 && !self.world.collides(under) {
+        if deep && !self.world.collides(under) {
             return;
         }
         self.players[pid].fall = 0.0;
@@ -426,7 +443,7 @@ impl Server {
                 self.throw(pid, item);
             }
             Act::ReleaseItem => {
-                self.release_bow(pid);
+                self.release(pid);
                 self.stop_consuming(pid);
             }
             Act::SwapHands => {
@@ -673,6 +690,17 @@ impl Server {
         }
     }
 
+    /// Like [`Self::sound_for_others`], without a player for everyone.
+    pub fn click_sound(&mut self, by: Option<Pid>, name: &str, pos: BlockPos, volume: f32, pitch: f32) {
+        match by {
+            Some(pid) => self.sound_for_others(pid, name, pos, volume, pitch),
+            None => {
+                let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
+                self.sound(name, sound::BLOCKS, at, volume, pitch);
+            }
+        }
+    }
+
     fn use_on(&mut self, pid: Pid, offhand: bool, pos: BlockPos, face: usize, cursor: [f32; 3]) {
         if !self.players[pid].present() || !self.reaches(pid, pos) {
             return;
@@ -706,25 +734,12 @@ impl Server {
     fn use_block(&mut self, pid: Pid, pos: BlockPos) -> bool {
         let data = self.data;
         let state = self.world.block(pos);
-        let name = data.block(state).short_name();
         match self.tables.of(data, state).usage {
             Usage::None => return false,
-            Usage::Toggle => self.toggle(pid, pos, state),
-            Usage::Lever => {
-                let on = data.prop(state, "powered") != Some("true");
-                self.world.place(pos, data.with(state, "powered", if on { "true" } else { "false" }));
-                self.sound_for_others(pid, "block.lever.click", pos, 0.3, if on { 0.6 } else { 0.5 });
-            }
-            Usage::Button => {
-                if data.prop(state, "powered") == Some("true") {
-                    return true;
-                }
-                let stone = name.contains("stone");
-                self.world.place(pos, data.with(state, "powered", "true"));
-                self.world.schedule(pos, if stone { 20 } else { 30 }, TickKind::Block);
-                let click = if stone { "block.stone_button.click_on" } else { "block.wooden_button.click_on" };
-                self.sound_for_others(pid, click, pos, 0.3, 0.6);
-            }
+            Usage::Toggle => self.toggle(Some(pid), pos, state),
+            Usage::Lever => self.pull_lever(Some(pid), pos, state),
+            Usage::Button if data.prop(state, "powered") != Some("true") => self.press_button(Some(pid), pos, state),
+            Usage::Button => {}
             Usage::Crafting | Usage::Container | Usage::Furnace | Usage::EnderChest => self.open_block(pid, pos, state),
             Usage::Bed => self.sleep(pid, pos, state),
             Usage::Sign => {
@@ -753,7 +768,7 @@ impl Server {
                 self.sound_for_others(pid, "block.candle.extinguish", pos, 1.0, 1.0);
             }
             Usage::Composter => return self.use_composter(pid, pos, state),
-            Usage::Bell => self.ring(pid, pos, state),
+            Usage::Bell => self.ring(pos, state),
             Usage::Bench(_) => self.open_block(pid, pos, state),
             Usage::Lectern => return self.use_lectern(pid, pos, state),
             Usage::Cauldron => return self.use_cauldron(pid, pos, state),
@@ -809,15 +824,32 @@ impl Server {
         dx * front[0] + dz * front[1] < 0.0
     }
 
-    fn toggle(&mut self, pid: Pid, pos: BlockPos, state: u16) {
+    pub fn pull_lever(&mut self, by: Option<Pid>, pos: BlockPos, state: u16) {
+        let on = self.data.prop(state, "powered") != Some("true");
+        self.world.place(pos, self.data.with(state, "powered", if on { "true" } else { "false" }));
+        self.click_sound(by, "block.lever.click", pos, 0.3, if on { 0.6 } else { 0.5 });
+    }
+
+    pub fn press_button(&mut self, by: Option<Pid>, pos: BlockPos, state: u16) {
+        let stone = self.data.block(state).short_name().contains("stone");
+        self.world.place(pos, self.data.with(state, "powered", "true"));
+        self.world.schedule(pos, if stone { 20 } else { 30 }, TickKind::Block);
+        let click = if stone { "block.stone_button.click_on" } else { "block.wooden_button.click_on" };
+        self.click_sound(by, click, pos, 0.3, 0.6);
+    }
+
+    /// Opens or closes doors, trapdoors and gates. Without a player it was the wind.
+    pub fn toggle(&mut self, by: Option<Pid>, pos: BlockPos, state: u16) {
         let data = self.data;
         let name = data.block(state).short_name();
         let open = data.prop(state, "open") != Some("true");
         let mut next = data.with(state, "open", if open { "true" } else { "false" });
         let kind = if name.ends_with("fence_gate") {
             // Gates swing away from the player.
-            let look = crate::blocks::horizontal(self.players[pid].yaw);
-            if open && data.prop(state, "facing") == Some(crate::blocks::FACES[opposite(look)]) {
+            if open
+                && let Some(look) = by.map(|pid| crate::blocks::horizontal(self.players[pid].yaw))
+                && data.prop(state, "facing") == Some(crate::blocks::FACES[opposite(look)])
+            {
                 next = data.with(next, "facing", crate::blocks::FACES[look]);
             }
             "fence_gate"
@@ -843,7 +875,7 @@ impl Server {
             _ => "wooden_",
         };
         let action = if open { "open" } else { "close" };
-        self.sound_for_others(pid, &format!("block.{wood}{kind}.{action}"), pos, 1.0, 1.0);
+        self.click_sound(by, &format!("block.{wood}{kind}.{action}"), pos, 1.0, 1.0);
     }
 
     /// Transforms a block including its second half (doors, double chests) and keeps the content.
@@ -926,6 +958,14 @@ impl Server {
             return true;
         }
         match name {
+            "firework_rocket" => {
+                let away = step(BlockPos::new(0, 0, 0), placing.face);
+                let away = [away.x, away.y, away.z].map(|v| f64::from(v) * 0.15);
+                let corner = [pos.x, pos.y, pos.z].map(f64::from);
+                let spot = std::array::from_fn(|i| corner[i] + f64::from(placing.cursor[i]) + away[i]);
+                self.ignite_rocket(pid, offhand, Some(spot));
+                true
+            }
             "honeycomb" => {
                 let Some(next) = self.tables.waxed[usize::from(block)] else { return false };
                 if self.may_edit(pid, pos) {
@@ -1018,6 +1058,9 @@ impl Server {
         }
         for (pos, state) in &parts {
             self.world.place(*pos, *state);
+        }
+        if let Some(imprint) = item.imprint() {
+            self.world.set_entity(pos, BlockEntity::Other(imprint));
         }
         self.world.join_rails(pos);
         self.awaken(pos);
@@ -1130,11 +1173,19 @@ impl Server {
             return;
         }
         if name == "bow" {
-            if player.mode == GameMode::Creative || self.ammunition(pid).is_some() {
+            if player.mode == GameMode::Creative || self.ammunition(pid, false).is_some() {
                 self.players[pid].drawing = Some((tick, offhand));
                 self.show_consuming(pid);
             }
             return;
+        }
+        match name {
+            "crossbow" => return self.use_crossbow(pid, offhand),
+            "trident" => return self.raise_trident(pid, offhand),
+            "firework_rocket" => return self.ignite_rocket(pid, offhand, None),
+            "fishing_rod" => return self.use_rod(pid, offhand),
+            _ if crate::boats::is_boat(name) => return self.launch_boat(pid, offhand, name),
+            _ => {}
         }
         if info.consume_seconds > 0.0 {
             let hungry = player.food < 20 || !player.mode.mortal();
@@ -1176,13 +1227,10 @@ impl Server {
         }
     }
 
-    /// Shows others the eating motion. Bit 0 = active, bit 1 = off hand
-    fn show_consuming(&mut self, pid: Pid) {
+    /// Shows others the eating motion.
+    pub fn show_consuming(&mut self, pid: Pid) {
         let player = &self.players[pid];
-        let held = player.blocking.or(player.drawing).map(|(_, offhand)| offhand);
-        let hand = player.consuming.map(|c| c.offhand).or(held);
-        let flags = hand.map_or(0, |offhand| 1 | u8::from(offhand) << 1);
-        let packet = packets::Meta::new(player.entity).byte(8, flags).finish();
+        let packet = packets::Meta::new(player.entity).byte(8, player.hand_flags()).finish();
         self.tracker.emit_from(&mut self.players, pid, &packet);
     }
 
@@ -1194,6 +1242,7 @@ impl Server {
     }
 
     pub fn tick_consuming(&mut self, pid: Pid) {
+        self.tick_crossbow(pid);
         let tick = self.world.tick;
         let Some(consuming) = self.players[pid].consuming else { return };
         let item = self.players[pid].hand(consuming.offhand).clone();

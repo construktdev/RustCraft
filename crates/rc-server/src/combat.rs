@@ -7,6 +7,7 @@ use rustc_hash::FxHashSet;
 use crate::boss;
 use crate::effects::Effects;
 use crate::entity::Kind;
+use crate::flight::Soar;
 use crate::inventory::{ARMOR, OFFHAND};
 use crate::mobs::Foe;
 use crate::motion::Aabb;
@@ -349,7 +350,8 @@ impl Server {
         let soaked = damage.min(player.absorption);
         player.absorption -= soaked;
         player.health = (player.health - (damage - soaked)).max(0.0);
-        let (entity, pos, yaw, dying) = (player.entity, player.pos, player.yaw, player.health <= 0.0);
+        let (entity, pos, yaw) = (player.entity, player.pos, player.yaw);
+        let fatal = player.health <= 0.0;
         if !recent {
             player.last_hurt = tick;
             let direction = source.as_ref().map(|(from, ..)| [pos[0] - from[0], pos[2] - from[2]]);
@@ -363,7 +365,11 @@ impl Server {
                 self.push(pid, direction, 0.4);
             }
         }
-        if dying {
+        // Not even a totem helps against the void.
+        if fatal
+            && (self.data.tag("minecraft:damage_type", "minecraft:bypasses_invulnerability").contains(&id)
+                || !self.defy_death(pid))
+        {
             self.die(pid, kind, attacker, foe);
         } else if self.players[pid].sleeping.is_some() {
             self.wake(pid);
@@ -404,6 +410,7 @@ impl Server {
         player.dead = Some(self.world.tick);
         player.health = 0.0;
         (player.fire, player.fall, player.impulse) = (0, 0.0, None);
+        player.soar = Soar::default();
         (player.effects, player.absorption) = (Effects::default(), 0.0);
         self.wake(pid);
         self.unseat(pid);
@@ -526,7 +533,7 @@ impl Server {
         for i in (1..blocks.len()).rev() {
             blocks.swap(i, self.rng.below(i as u32 + 1) as usize);
         }
-        self.hit_by_blast(center, power, owner.as_deref(), foe);
+        self.hit_by_blast(center, power, owner.as_deref(), foe, None);
         for pos in blocks {
             let state = self.world.block(pos);
             if self.data.block(state).short_name() == "tnt" {
@@ -542,7 +549,7 @@ impl Server {
     }
 
     /// Follows rays outward from the center until their power is used up.
-    fn blast_area(&mut self, center: [f64; 3], power: f32) -> Vec<BlockPos> {
+    pub fn blast_area(&mut self, center: [f64; 3], power: f32) -> Vec<BlockPos> {
         const EDGE: i32 = 16;
         let mut found = FxHashSet::default();
         for i in 0..EDGE * EDGE * EDGE {
@@ -596,7 +603,13 @@ impl Server {
         f64::from(open) / f64::from(total)
     }
 
-    fn hit_by_blast(&mut self, center: [f64; 3], power: f32, owner: Option<&str>, foe: Option<Foe>) {
+    /// A gust of wind: it pushes everyone away but hurts nobody.
+    pub fn blow(&mut self, center: [f64; 3], power: f32, force: f64) {
+        self.hit_by_blast(center, power, None, None, Some(force));
+    }
+
+    fn hit_by_blast(&mut self, center: [f64; 3], power: f32, owner: Option<&str>, foe: Option<Foe>, wind: Option<f64>) {
+        let force = wind.unwrap_or(1.0);
         let reach = f64::from(power) * 2.0;
         let impact = |body: Aabb, pos: [f64; 3], server: &Self| -> f64 {
             let distance = (0..3).map(|i| (pos[i] - center[i]).powi(2)).sum::<f64>().sqrt() / reach;
@@ -615,24 +628,27 @@ impl Server {
             if strength <= 0.0 {
                 continue;
             }
-            if matches!(entity.kind, Kind::Item { .. }) {
+            if matches!(entity.kind, Kind::Item { .. }) && wind.is_none() {
                 if damage(strength) >= 5.0 {
                     self.remove_entity(index);
                 }
                 continue;
             }
             if matches!(entity.kind, Kind::Prop(_)) {
-                self.hit_prop(index, None, damage(strength));
+                if wind.is_none() {
+                    self.hit_prop(index, None, damage(strength));
+                }
                 continue;
             }
-            if matches!(entity.kind, Kind::Mob(_)) {
+            if matches!(entity.kind, Kind::Mob(_)) && wind.is_none() {
                 let source = blame.map(|pid| self.players[pid].entity).or(foe.map(|foe| foe.id));
                 self.hurt_mob(index, "explosion", damage(strength), source);
             }
             if let Some(entity) = self.entities.get_mut(index) {
                 let away: [f64; 3] = std::array::from_fn(|i| entity.pos[i] - center[i]);
                 let length = away.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
-                (0..3).for_each(|i| entity.velocity[i] += away[i] / length * strength);
+                (0..3).for_each(|i| entity.velocity[i] += away[i] / length * strength * force);
+                entity.set_resting(false);
             }
         }
         let mut pushed: Vec<(Pid, [f64; 3])> = Vec::new();
@@ -651,14 +667,16 @@ impl Server {
             let other = blame.filter(|b| *b != pid);
             let harm = damage(strength);
             let harm = if foe.is_some() { self.scaled(harm) } else { harm };
-            self.hurt_by(pid, kind, harm, None, foe);
+            if wind.is_none() {
+                self.hurt_by(pid, kind, harm, None, foe);
+            }
             if let Some(name) = other.and_then(|o| self.players.get(o)).map(|p| p.name().to_owned())
                 && let Some(player) = self.players.get_mut(pid)
             {
                 player.last_attacker = Some((name, self.world.tick));
             }
             if !flying {
-                pushed.push((pid, away.map(|v| v / length * strength)));
+                pushed.push((pid, away.map(|v| v / length * strength * force)));
             }
         }
         let far = 64.0 * 64.0;
@@ -668,7 +686,7 @@ impl Server {
             if let Some(knock) = knock {
                 player.budget += 20.0 * knock.iter().map(|v| v.abs()).sum::<f64>();
             }
-            player.out.send(packets::explosion(center, power, knock));
+            player.out.send(packets::explosion(center, power, knock, wind.is_some()));
         }
     }
 }

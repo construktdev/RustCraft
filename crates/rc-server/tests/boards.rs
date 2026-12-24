@@ -85,6 +85,13 @@ fn clicks_never_create_or_destroy_items() {
     for round in 0..1600 {
         let kind = kinds[round % kinds.len()];
         let mut board = board(data, &recipes, kind);
+        // Two worn items of a kind would be repaired in a crafting grid.
+        let names = names.map(|name| match name {
+            "diamond_sword" if board.grid().is_some() => "saddle",
+            "diamond_helmet" if board.grid().is_some() => "carved_pumpkin",
+            "shield" if board.grid().is_some() => "totem_of_undying",
+            name => name,
+        });
         // What lies in a result cell is always worked out from the others.
         for slot in (0..board.slots.len()).filter(|slot| kind.result() != Some(*slot)) {
             if rng.random_range(0..3) > 0 && !(kind == Kind::Own && (ARMOR..ARMOR + 4).contains(&slot)) {

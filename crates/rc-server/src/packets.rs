@@ -38,10 +38,12 @@ pub mod game {
 }
 
 pub mod sound {
+    pub const WEATHER: i32 = 3;
     pub const BLOCKS: i32 = 4;
     pub const HOSTILE: i32 = 5;
     pub const NEUTRAL: i32 = 6;
     pub const PLAYERS: i32 = 7;
+    pub const AMBIENT: i32 = 8;
 }
 
 pub fn game_event(kind: u8, value: f32) -> Buf {
@@ -201,6 +203,19 @@ pub fn block_event(pos: BlockPos, action: u8, param: u8, block: u16) -> Buf {
     out
 }
 
+/// Simple particles without data of their own
+pub fn particles(kind: i32, at: [f64; 3], count: i32, spread: [f32; 3], speed: f32) -> Buf {
+    let mut out = begin(ids().level_particles);
+    out.varint(kind);
+    // Neither beyond the limit of the client nor at any distance
+    out.extend_from_slice(&[0, 0]);
+    at.iter().for_each(|v| out.put_f64(*v));
+    spread.iter().chain(&[speed; 3]).for_each(|v| out.put_f32(*v));
+    out.varint(count);
+    out.varint(0);
+    out
+}
+
 pub fn level_event(kind: i32, pos: BlockPos, value: i32) -> Buf {
     let mut out = begin(ids().level_event);
     out.put_i32(kind);
@@ -314,7 +329,7 @@ pub fn swing(entity: i32, offhand: bool) -> Buf {
 }
 
 /// Shock wave including sound and particles, `knock` pushes the recipient away.
-pub fn explosion(center: [f64; 3], power: f32, knock: Option<[f64; 3]>) -> Buf {
+pub fn explosion(center: [f64; 3], power: f32, knock: Option<[f64; 3]>, wind: bool) -> Buf {
     let mut out = begin(ids().explode);
     center.iter().for_each(|v| out.put_f64(*v));
     out.put_f32(power);
@@ -322,8 +337,13 @@ pub fn explosion(center: [f64; 3], power: f32, knock: Option<[f64; 3]>) -> Buf {
     out.boolean(knock.is_some());
     knock.iter().flatten().for_each(|v| out.put_f64(*v));
     let id = |registry: &str, name: &str| data().registry_id(registry, name).unwrap_or(0);
-    out.varint(id("minecraft:particle_type", "minecraft:explosion_emitter"));
-    out.varint(id("minecraft:sound_event", "minecraft:entity.generic.explode") + 1);
+    let (cloud, bang) = if wind {
+        ("minecraft:gust_emitter_small", "minecraft:entity.wind_charge.wind_burst")
+    } else {
+        ("minecraft:explosion_emitter", "minecraft:entity.generic.explode")
+    };
+    out.varint(id("minecraft:particle_type", cloud));
+    out.varint(id("minecraft:sound_event", bang) + 1);
     // No particles for individual blocks, but with a bang
     out.varint(0);
     out.boolean(true);
@@ -726,7 +746,6 @@ impl Meta {
         out
     }
 
-    /// Number with a serializer of its own, such as an entry of a registry
     /// Particles of the dragon's breath at normal strength
     pub fn breath(self, index: u8) -> Self {
         let Some(kind) = data().registry_id("minecraft:particle_type", "minecraft:dragon_breath") else { return self };
@@ -736,6 +755,16 @@ impl Meta {
         out
     }
 
+    /// Particles of a potion in its color
+    pub fn vapor(self, index: u8, color: i32) -> Self {
+        let Some(kind) = data().registry_id("minecraft:particle_type", "minecraft:entity_effect") else { return self };
+        let mut out = self.entry(index, 16);
+        out.0.varint(kind);
+        out.0.put_i32(color | 0xFF << 24);
+        out
+    }
+
+    /// Number with a serializer of its own, such as an entry of a registry
     pub fn raw(self, index: u8, form: i32, value: i32) -> Self {
         let mut out = self.entry(index, form);
         out.0.varint(value);

@@ -1,5 +1,5 @@
-//! Entities without a life of their own: minecarts, armor stands, item frames, cushions, leash
-//! knots, end crystals and the fangs of an evoker.
+//! Entities without a life of their own: minecarts, boats, armor stands, item frames, paintings,
+//! cushions, leash knots, end crystals and the fangs of an evoker.
 
 use rc_protocol::{BlockPos, Compound, Nbt};
 use rc_world::ItemStack;
@@ -7,6 +7,8 @@ use rc_world::chunk::MIN_Y;
 use rc_world::item::{fill_container, items_from_nbt, items_to_nbt};
 
 use crate::blocks::{Placing, step};
+use crate::boats::Boat;
+use crate::clouds::Cloud;
 use crate::entity::{Entity, Kind};
 use crate::mobs::{Foe, block_at};
 use crate::motion::Aabb;
@@ -17,24 +19,7 @@ use crate::server::Server;
 use crate::world::Pid;
 
 /// Names of the colors in the order of their numbers
-pub const COLORS: [&str; 16] = [
-    "white",
-    "orange",
-    "magenta",
-    "light_blue",
-    "yellow",
-    "lime",
-    "pink",
-    "gray",
-    "light_gray",
-    "cyan",
-    "purple",
-    "blue",
-    "brown",
-    "green",
-    "red",
-    "black",
-];
+pub use rc_world::item::DYE_NAMES as COLORS;
 
 pub fn color_of(name: &str) -> Option<i32> {
     COLORS.iter().position(|color| *color == name).map(|color| color as i32)
@@ -99,9 +84,40 @@ pub struct Frame {
     pub fixed: bool,
 }
 
+/// Side of the wall a painting hangs on, and what it shows
+#[derive(Clone, Copy, Debug)]
+pub struct Painting {
+    pub variant: i32,
+    pub face: usize,
+}
+
+impl Painting {
+    /// Width and height in blocks
+    fn blocks(&self) -> (f64, f64) {
+        let size = rc_data::data().paintings.get(self.variant as usize).copied().unwrap_or((1, 1));
+        (f64::from(size.0), f64::from(size.1))
+    }
+
+    /// Position is the center of the block on the wall it was placed in. Paintings with an even number
+    /// of blocks extend further to the left and up from there.
+    fn body(&self, pos: [f64; 3]) -> Aabb {
+        let (width, height) = self.blocks();
+        let shift = |size: f64| if size % 2.0 == 0.0 { 0.5 } else { 0.0 };
+        let left = [[0.0; 2], [0.0; 2], [-1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, -1.0]][self.face];
+        let middle = [pos[0] + left[0] * shift(width), pos[1] + shift(height), pos[2] + left[1] * shift(width)];
+        let flat = 1.0 / 32.0;
+        let half = if self.face < 4 { [width / 2.0, height / 2.0, flat] } else { [flat, height / 2.0, width / 2.0] };
+        Aabb { min: std::array::from_fn(|i| middle[i] - half[i]), max: std::array::from_fn(|i| middle[i] + half[i]) }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Prop {
     Cart(Cart),
+    Boat(Boat),
+    Painting(Painting),
+    /// The flash itself, what it does happens on impact.
+    Lightning,
     Stand(Stand),
     Frame(Frame),
     /// Color of a cushion
@@ -110,12 +126,7 @@ pub enum Prop {
     Knot,
     /// End crystal with the target of its beam
     Crystal(Option<BlockPos>),
-    /// Lingering dragon breath: radius, remaining ticks and who exhaled it
-    Cloud {
-        radius: f32,
-        left: i32,
-        owner: i32,
-    },
+    Cloud(Cloud),
     Fangs {
         warmup: i32,
         owner: i32,
@@ -139,6 +150,25 @@ impl Cart {
             fuse: -1,
             fuel: 0,
             push: [0.0; 2],
+        }
+    }
+
+    /// Contents or the loot table they come from
+    fn cargo(&self, tag: Compound) -> Compound {
+        if let Some((table, seed)) = &self.loot {
+            tag.with("LootTable", table.as_str()).with("LootTableSeed", *seed)
+        } else if !self.items.is_empty() {
+            tag.with("Items", items_to_nbt(&self.items))
+        } else {
+            tag
+        }
+    }
+
+    fn restore_cargo(&mut self, tag: &Compound) {
+        if let Some(table) = tag.string("LootTable") {
+            self.loot = Some((table.to_owned(), tag.int("LootTableSeed").unwrap_or(0)));
+        } else if let Some(items) = tag.list("Items") {
+            self.items = items_from_nbt(items, self.items.len());
         }
     }
 
@@ -174,16 +204,36 @@ pub fn field(name: &str, form: i32) -> Option<u8> {
 }
 
 impl Prop {
+    /// Damage and cargo of a vehicle
+    pub fn hull(&self) -> Option<&Cart> {
+        match self {
+            Self::Cart(cart) => Some(cart),
+            Self::Boat(boat) => Some(&boat.hull),
+            _ => None,
+        }
+    }
+
+    pub fn hull_mut(&mut self) -> Option<&mut Cart> {
+        match self {
+            Self::Cart(cart) => Some(cart),
+            Self::Boat(boat) => Some(&mut boat.hull),
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Cart(cart) => cart.name(),
+            Self::Boat(boat) => boat.name(),
+            Self::Painting(_) => "painting",
+            Self::Lightning => "lightning_bolt",
             Self::Stand(_) => "armor_stand",
             Self::Frame(frame) if frame.glow => "glow_item_frame",
             Self::Frame(_) => "item_frame",
             Self::Cushion(_) => "cushion",
             Self::Knot => "leash_knot",
             Self::Crystal(_) => "end_crystal",
-            Self::Cloud { .. } => "area_effect_cloud",
+            Self::Cloud(_) => "area_effect_cloud",
             Self::Fangs { .. } => "evoker_fangs",
         }
     }
@@ -207,13 +257,19 @@ impl Prop {
             })),
             "cushion" => Some(Self::Cushion(0)),
             "end_crystal" => Some(Self::Crystal(None)),
-            _ => None,
+            "area_effect_cloud" => Some(Self::Cloud(Cloud::default())),
+            "painting" => Some(Self::Painting(Painting { variant: 0, face: 3 })),
+            "lightning_bolt" => Some(Self::Lightning),
+            name => Boat::by_name(name).map(Self::Boat),
         }
     }
 
     pub fn size(&self) -> (f64, f64) {
         match self {
             Self::Cart(_) => (0.98, 0.7),
+            Self::Boat(_) => crate::boats::SIZE,
+            Self::Painting(painting) => painting.blocks(),
+            Self::Lightning => (0.0, 0.0),
             Self::Stand(stand) if stand.marker => (0.0, 0.0),
             Self::Stand(stand) if stand.small => (0.25, 0.9875),
             Self::Stand(_) => (0.5, 1.975),
@@ -221,7 +277,7 @@ impl Prop {
             Self::Cushion(_) => (1.0, 0.25),
             Self::Knot => (0.375, 0.5),
             Self::Crystal(_) => (2.0, 2.0),
-            Self::Cloud { radius, .. } => (f64::from(*radius) * 2.0, 0.5),
+            Self::Cloud(cloud) => (f64::from(cloud.radius) * 2.0, 0.5),
             Self::Fangs { .. } => (0.5, 0.8),
         }
     }
@@ -235,28 +291,50 @@ impl Prop {
                 half[[1, 1, 2, 2, 0, 0][frame.face]] = 1.0 / 32.0;
                 Aabb { min: std::array::from_fn(|i| pos[i] - half[i]), max: std::array::from_fn(|i| pos[i] + half[i]) }
             }
+            Self::Painting(painting) => painting.body(pos),
             _ => Aabb::standing(pos, width, height),
         }
     }
 
     /// Number in the packet that lets the entity appear
     pub fn spawn_data(&self) -> i32 {
-        if let Self::Frame(frame) = self { frame.face as i32 } else { 0 }
+        match self {
+            Self::Frame(frame) => frame.face as i32,
+            Self::Painting(painting) => painting.face as i32,
+            _ => 0,
+        }
     }
 
     pub fn metadata(&self, id: i32) -> Buf {
         let mut meta = Meta::new(id);
+        if let Some(hull) = self.hull() {
+            if let Some(index) = field("VehicleEntity.DATA_ID_HURT", 1) {
+                meta = meta.varint(index, hull.hurt);
+            }
+            if let Some(index) = field("VehicleEntity.DATA_ID_HURTDIR", 1) {
+                meta = meta.varint(index, hull.side);
+            }
+            if let Some(index) = field("VehicleEntity.DATA_ID_DAMAGE", 3) {
+                meta = meta.float(index, hull.damage);
+            }
+        }
         match self {
+            Self::Boat(boat) => {
+                for (side, moves) in ["LEFT", "RIGHT"].iter().zip(boat.oars) {
+                    if let Some(index) = field(&format!("AbstractBoat.DATA_ID_PADDLE_{side}"), 8) {
+                        meta = meta.boolean(index, moves);
+                    }
+                }
+            }
+            Self::Painting(painting) => {
+                if let Some(index) = field("HangingEntity.DATA_DIRECTION", 12) {
+                    meta = meta.raw(index, 12, painting.face as i32);
+                }
+                if let Some(index) = field("Painting.DATA_PAINTING_VARIANT_ID", 34) {
+                    meta = meta.raw(index, 34, painting.variant + 1);
+                }
+            }
             Self::Cart(cart) => {
-                if let Some(index) = field("VehicleEntity.DATA_ID_HURT", 1) {
-                    meta = meta.varint(index, cart.hurt);
-                }
-                if let Some(index) = field("VehicleEntity.DATA_ID_HURTDIR", 1) {
-                    meta = meta.varint(index, cart.side);
-                }
-                if let Some(index) = field("VehicleEntity.DATA_ID_DAMAGE", 3) {
-                    meta = meta.float(index, cart.damage);
-                }
                 if let Some(index) = field("MinecartFurnace.DATA_ID_FUEL", 8)
                     && cart.load == Load::Furnace
                 {
@@ -300,15 +378,21 @@ impl Prop {
                     meta = meta.optional_position(index, *beam);
                 }
             }
-            Self::Cloud { radius, .. } => {
+            Self::Cloud(cloud) => {
                 if let Some(index) = field("AreaEffectCloud.DATA_RADIUS", 3) {
-                    meta = meta.float(index, *radius);
+                    meta = meta.float(index, cloud.radius);
+                }
+                if let Some(index) = field("AreaEffectCloud.DATA_WAITING", 8) {
+                    meta = meta.boolean(index, cloud.waits);
                 }
                 if let Some(index) = field("AreaEffectCloud.DATA_PARTICLE", 16) {
-                    meta = meta.breath(index);
+                    meta = match &cloud.flask {
+                        Some(flask) => meta.vapor(index, crate::missiles::blend(&flask.potion().unwrap_or_default())),
+                        None => meta.breath(index),
+                    };
                 }
             }
-            Self::Knot | Self::Fangs { .. } => {}
+            Self::Knot | Self::Fangs { .. } | Self::Lightning => {}
         }
         meta.finish()
     }
@@ -326,14 +410,15 @@ impl Prop {
         let own = block_at(pos);
         let hangs = |tag: Compound| tag.with("block_pos", Nbt::IntArray(vec![own.x, own.y, own.z]));
         Some(match self {
-            Self::Knot | Self::Fangs { .. } | Self::Cloud { .. } => return None,
+            Self::Knot | Self::Fangs { .. } | Self::Lightning => return None,
+            Self::Cloud(cloud) => cloud.store(tag)?,
+            Self::Boat(boat) => boat.hull.cargo(tag),
+            Self::Painting(painting) => {
+                let name = rc_data::data().registry_name("minecraft:painting_variant", painting.variant)?;
+                hangs(tag).with("facing", FACING[painting.face]).with("variant", name)
+            }
             Self::Cart(cart) => {
-                let mut tag = tag;
-                if let Some((table, seed)) = &cart.loot {
-                    tag = tag.with("LootTable", table.as_str()).with("LootTableSeed", *seed);
-                } else if !cart.items.is_empty() {
-                    tag = tag.with("Items", items_to_nbt(&cart.items));
-                }
+                let tag = cart.cargo(tag);
                 match cart.load {
                     Load::Tnt => tag.with("fuse", cart.fuse),
                     Load::Furnace => {
@@ -379,12 +464,18 @@ impl Prop {
         let mut prop = Self::by_name(tag.string("id")?)?;
         let on = |key: &str| tag.int(key).unwrap_or(0) != 0;
         match &mut prop {
+            Self::Lightning => return None,
+            Self::Boat(boat) => boat.hull.restore_cargo(tag),
+            Self::Cloud(cloud) => *cloud = Cloud::restore(tag)?,
+            Self::Painting(painting) => {
+                let name = tag.string("variant").or_else(|| tag.string("Motive")).unwrap_or_default();
+                let name = format!("minecraft:{}", rc_data::short(name));
+                painting.variant = rc_data::data().registry_id("minecraft:painting_variant", &name)?;
+                let facing = tag.int("facing").unwrap_or(0) as i8;
+                painting.face = FACING.iter().position(|known| *known == facing).unwrap_or(3);
+            }
             Self::Cart(cart) => {
-                if let Some(table) = tag.string("LootTable") {
-                    cart.loot = Some((table.to_owned(), tag.int("LootTableSeed").unwrap_or(0)));
-                } else if let Some(items) = tag.list("Items") {
-                    cart.items = items_from_nbt(items, cart.items.len());
-                }
+                cart.restore_cargo(tag);
                 cart.fuse = tag.int("fuse").unwrap_or(-1) as i32;
                 cart.fuel = tag.int("Fuel").unwrap_or(0) as i32;
                 cart.push = ["PushX", "PushZ"].map(|key| tag.double(key).unwrap_or(0.0));
@@ -420,6 +511,9 @@ impl Prop {
     }
 }
 
+/// Numbers of the horizontal faces in files, others never occur.
+const FACING: [i8; 6] = [-1, -1, 2, 0, 1, 3];
+
 /// Center of a frame on this side of the block it hangs in.
 pub fn hang_at(block: BlockPos, face: usize) -> [f64; 3] {
     let away = step(BlockPos::new(0, 0, 0), face);
@@ -446,6 +540,17 @@ impl Server {
         let Kind::Prop(prop) = &mut entity.kind else { return false };
         match &mut **prop {
             Prop::Cart(_) => self.tick_cart(index, entity),
+            Prop::Boat(_) => self.tick_boat(index, entity),
+            Prop::Lightning => entity.age < 10,
+            Prop::Painting(painting) => {
+                let painting = *painting;
+                entity.set_resting(true);
+                let holds = self.holds(&painting, entity.pos);
+                if !holds {
+                    self.drop_prop(entity, true);
+                }
+                holds
+            }
             Prop::Stand(stand) => {
                 if !stand.marker {
                     let before = entity.pos;
@@ -491,7 +596,7 @@ impl Server {
                 entity.set_resting(false);
                 true
             }
-            Prop::Cloud { .. } => self.smolder(entity),
+            Prop::Cloud(_) => self.smolder(entity),
             Prop::Fangs { warmup, owner } => {
                 let owner = *owner;
                 *warmup -= 1;
@@ -532,13 +637,14 @@ impl Server {
         let Kind::Prop(prop) = &mut entity.kind else { return };
         let mut name = prop.name().to_owned();
         match &mut **prop {
-            Prop::Cart(_) => {
+            Prop::Cart(_) | Prop::Boat(_) => {
                 self.unpack(entity);
                 let Kind::Prop(prop) = &mut entity.kind else { return };
-                if let Prop::Cart(cart) = &mut **prop {
-                    out.append(&mut cart.items);
+                if let Some(hull) = prop.hull_mut() {
+                    out.append(&mut hull.items);
                 }
             }
+            Prop::Painting(_) => {}
             Prop::Stand(stand) => out.extend(stand.items.iter_mut().map(std::mem::take)),
             Prop::Frame(frame) => {
                 self.unhang(&frame.item, block_at(pos));
@@ -546,7 +652,7 @@ impl Server {
             }
             Prop::Cushion(color) => name = format!("{}_cushion", COLORS[*color as usize & 15]),
             Prop::Knot => name = String::new(),
-            Prop::Crystal(_) | Prop::Fangs { .. } | Prop::Cloud { .. } => return,
+            Prop::Crystal(_) | Prop::Fangs { .. } | Prop::Cloud(_) | Prop::Lightning => return,
         }
         if whole && let Some(id) = self.data.item_id(&name) {
             out.push(ItemStack::new(id, 1));
@@ -556,6 +662,7 @@ impl Server {
         }
         match name.as_str() {
             "armor_stand" => self.sound("entity.armor_stand.break", sound::BLOCKS, pos, 1.0, 1.0),
+            "painting" => self.sound("entity.painting.break", sound::BLOCKS, pos, 1.0, 1.0),
             "item_frame" => self.sound("entity.item_frame.break", sound::BLOCKS, pos, 1.0, 1.0),
             "glow_item_frame" => self.sound("entity.glow_item_frame.break", sound::BLOCKS, pos, 1.0, 1.0),
             name if name.ends_with("cushion") => self.sound("entity.cushion.break", sound::BLOCKS, pos, 1.0, 1.0),
@@ -563,11 +670,46 @@ impl Server {
         }
     }
 
+    /// Does a painting still hang on a complete wall with nothing in front of it?
+    fn holds(&self, painting: &Painting, pos: [f64; 3]) -> bool {
+        let body = painting.body(pos);
+        let wall = step(BlockPos::new(0, 0, 0), painting.face ^ 1);
+        let wall = body.shifted([wall.x, wall.y, wall.z].map(|v| f64::from(v) * 0.5));
+        !self.world.collides(body.grown([-1e-6; 3]))
+            && wall.grown([-1e-6; 3]).blocks().all(|pos| !self.data.collision(self.world.block(pos)).is_empty())
+    }
+
+    /// Hangs up a painting. The largest that fits is chosen, unless the item already is a certain one.
+    fn hang_painting(&mut self, pos: [f64; 3], face: usize, wanted: Option<i32>) -> Option<Painting> {
+        let free = |painting: &Painting| {
+            let body = painting.body(pos);
+            let taken = self.props_near(body).any(|i| {
+                let kind = self.entities.get(i).map(|e| &e.kind);
+                matches!(kind, Some(Kind::Prop(prop)) if match &**prop {
+                    Prop::Painting(_) => true,
+                    Prop::Frame(frame) => frame.face == face,
+                    _ => false,
+                })
+            });
+            !taken && self.holds(painting, pos)
+        };
+        if let Some(variant) = wanted {
+            return Some(Painting { variant, face }).filter(free);
+        }
+        let choices = self.data.tag("minecraft:painting_variant", "minecraft:placeable");
+        let mut fitting: Vec<Painting> =
+            choices.iter().map(|variant| Painting { variant: *variant, face }).filter(free).collect();
+        let area = |painting: &Painting| painting.blocks().0 * painting.blocks().1;
+        let most = fitting.iter().map(area).fold(0.0, f64::max);
+        fitting.retain(|painting| area(painting) == most);
+        (!fitting.is_empty()).then(|| fitting[self.rng.below(fitting.len() as u32) as usize])
+    }
+
     /// Fills a minecart from a structure as soon as its content matters.
     pub fn unpack(&mut self, entity: &mut Entity) {
         let biome = self.biome_name(block_at(entity.pos));
         let Kind::Prop(prop) = &mut entity.kind else { return };
-        if let Prop::Cart(cart) = &mut **prop
+        if let Some(cart) = prop.hull_mut()
             && let Some((table, seed)) = cart.loot.take()
         {
             let seed = if seed == 0 { self.rng.next_u64() as i64 } else { seed };
@@ -615,7 +757,13 @@ impl Server {
                         gone = true;
                     }
                 }
-                Prop::Cushion(_) | Prop::Knot => gone = true,
+                Prop::Boat(boat) => {
+                    boat.hull.hurt = 10;
+                    boat.hull.side = -boat.hull.side;
+                    boat.hull.damage += amount * 10.0;
+                    gone = creative || boat.hull.damage > 40.0;
+                }
+                Prop::Cushion(_) | Prop::Knot | Prop::Painting(_) => gone = true,
                 Prop::Crystal(_) => {
                     gone = true;
                     blast = Some(pos);
@@ -675,6 +823,15 @@ impl Server {
                 }
                 _ => {}
             },
+            Prop::Boat(boat) => {
+                let chest = boat.hull.load == Load::Chest;
+                let full = boat.sunk() || entity.riders.len() >= boat.seats();
+                if !sneaking && !full {
+                    self.mount(self.players[pid].entity, id);
+                } else if chest {
+                    self.open_entity(pid, id);
+                }
+            }
             Prop::Cushion(_) if empty && !sneaking => {
                 if self.mount(self.players[pid].entity, id) {
                     self.sound("entity.cushion.sit", sound::BLOCKS, pos, 1.0, 1.0);
@@ -779,6 +936,14 @@ impl Server {
                     if name == "item_frame" { "entity.item_frame.place" } else { "entity.glow_item_frame.place" };
                 (prop, at, hang_yaw(placing.face), Some(sound))
             }
+            "painting" => {
+                if placing.face < 2 {
+                    return true;
+                }
+                let at = hang_at(next, placing.face);
+                let Some(painting) = self.hang_painting(at, placing.face, item.painting()) else { return true };
+                (Some(Prop::Painting(painting)), at, hang_yaw(placing.face), Some("entity.painting.place"))
+            }
             _ if name.ends_with("_cushion") => {
                 let color = color_of(name.trim_end_matches("_cushion")).unwrap_or(0);
                 if placing.face != 1 {
@@ -838,7 +1003,10 @@ impl Server {
         }
         let packet = self.sync_packet(entity.id, entity.pos, entity.yaw, entity.pitch, entity.ground);
         self.tracker.emit(entity.cell, &packet);
-        self.tracker.emit(entity.cell, &packets::motion(entity.id, entity.velocity));
+        // Whoever rows would be braked by it.
+        if self.rower(entity).is_none() {
+            self.tracker.emit(entity.cell, &packets::motion(entity.id, entity.velocity));
+        }
         entity.relay = next;
     }
 }
@@ -897,6 +1065,17 @@ mod tests {
         let Prop::Frame(back) = copy(&Prop::Frame(frame)) else { panic!("not a frame") };
         assert_eq!((back.glow, back.turn, back.face, back.item.count), (true, 5, 4, 1));
         assert!(matches!(copy(&Prop::Cushion(11)), Prop::Cushion(11)));
+
+        let mut boat = Boat::by_name("cherry_chest_boat").unwrap();
+        boat.hull.items[26] = item("emerald");
+        let Prop::Boat(back) = copy(&Prop::Boat(boat)) else { panic!("not a boat") };
+        assert_eq!((back.name(), back.hull.items[26].count), ("cherry_chest_boat", 1));
+        for face in 2..6 {
+            let Prop::Painting(back) = copy(&Prop::Painting(Painting { variant: 7, face })) else {
+                panic!("not a painting")
+            };
+            assert_eq!((back.variant, back.face), (7, face));
+        }
     }
 
     #[test]
@@ -905,6 +1084,21 @@ mod tests {
         let body = frame.body(hang_at(BlockPos::new(0, 0, 0), 3));
         assert!(body.min[2].abs() < 1e-9 && (body.max[2] - 0.0625).abs() < 1e-9, "{body:?}");
         assert_eq!((body.min[0], body.max[0]), (0.125, 0.875));
+    }
+
+    #[test]
+    fn paintings_cover_whole_blocks() {
+        if !known() {
+            return;
+        }
+        let sizes = &rc_data::data().paintings;
+        for (variant, (width, height)) in (0..).zip(sizes) {
+            for face in 2..6 {
+                let painting = Painting { variant, face };
+                let body = painting.body(hang_at(BlockPos::new(10, 20, 30), face)).grown([-1e-6; 3]);
+                assert_eq!(body.blocks().count(), usize::from(*width) * usize::from(*height));
+            }
+        }
     }
 
     #[test]

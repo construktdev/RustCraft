@@ -1077,3 +1077,155 @@ async fn maps_survive_a_restart() {
     let mut anna = server.join(data, "Anna").await.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(picture(&mut anna, 0).await.as_deref(), Ok(&*drawn));
 }
+
+/// Uses the item in the main hand while looking in this direction.
+async fn cast(client: &mut Client, yaw: f32, pitch: f32) -> Outcome {
+    client.sequence += 1;
+    let sequence = client.sequence;
+    let body = |out: &mut Vec<u8>| {
+        out.varint(0);
+        out.varint(sequence);
+        out.extend_from_slice(&yaw.to_be_bytes());
+        out.extend_from_slice(&pitch.to_be_bytes());
+    };
+    client.send(PlayIn::UseItem, body).await
+}
+
+/// Lets go of a drawn weapon.
+async fn release(client: &mut Client) -> Outcome {
+    let body = |out: &mut Vec<u8>| {
+        out.varint(6);
+        out.position(BlockPos::new(0, 0, 0));
+        out.push(0);
+        out.varint(0);
+    };
+    client.send(PlayIn::PlayerAction, body).await
+}
+
+/// Keeps answering while time passes.
+async fn rest(client: &mut Client, millis: u64) {
+    let _ = tokio::time::timeout(Duration::from_millis(millis), client.until("nothing", |_, _| false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boats_paintings_and_tridents_survive_a_restart() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "gear", "difficulty=peaceful", "");
+    let ids = &data.packets.play_out;
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default().map(|v| v.floor() as i32);
+
+        // Paintings only hang on whole walls.
+        let wall = BlockPos::new(x + 2, y, z);
+        server.say(&format!("fill {} {y} {} {} {} {} stone", x + 2, z - 1, x + 2, y + 1, z));
+        sees(&mut anna, wall, "stone").await?;
+        hold(&mut server, &mut anna, "painting", 1).await?;
+        anna.use_side(wall, 4)?;
+        anna.flush().await?;
+        meets(&mut anna, "painting").await?;
+
+        // Boats with a chest open for whoever sneaks.
+        server.say(&format!("summon spruce_chest_boat {x} {y} {}", z + 2));
+        let (boat, _) = meets(&mut anna, "spruce_chest_boat").await?;
+        touch(&mut anna, boat).await?;
+        let me = anna.entity;
+        seated(&mut anna, boat, &[me]).await?;
+        anna.send(PlayIn::PlayerInput, |out| out.push(0x20)).await?;
+        seated(&mut anna, boat, &[]).await?;
+        touch(&mut anna, boat).await?;
+        anna.until("window", |_, id| id == ids.open_screen).await?;
+        anna.send(PlayIn::PlayerInput, |out| out.push(0)).await?;
+
+        // A thrown trident sticks in the ground.
+        hold(&mut server, &mut anna, "trident", 1).await?;
+        cast(&mut anna, 180.0, 10.0).await?;
+        rest(&mut anna, 700).await;
+        release(&mut anna).await?;
+        meets(&mut anna, "trident").await?;
+        rest(&mut anna, 1500).await;
+        Ok(())
+    };
+    check(run.await);
+    let mut server = server.restart();
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let mut missing = vec!["painting", "spruce_chest_boat", "trident"];
+        let found = anna.until("everything", |c, id| {
+            missing.retain(|kind| appeared(c, id, kind).is_none());
+            missing.is_empty()
+        });
+        found.await.map_err(|e| format!("{e}, missing: {missing:?}"))?;
+
+        // The totem holds off death once.
+        hold(&mut server, &mut anna, "totem_of_undying", 1).await?;
+        let me = anna.entity;
+        server.say("effect give Anna instant_damage 1 10");
+        event(&mut anna, me, 35).await?;
+        // Until the short immunity after a hit is over
+        rest(&mut anna, 1000).await;
+        server.say("effect give Anna instant_damage 1 10");
+        anna.until("death", |_, id| id == ids.player_combat_kill).await
+    };
+    check(run.await);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rods_crossbows_and_fireworks_work() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "shots", "difficulty=peaceful", "");
+    let ids = &data.packets.play_out;
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default().map(|v| v.floor() as i32);
+
+        // Reeling in removes the bobber.
+        hold(&mut server, &mut anna, "fishing_rod", 1).await?;
+        cast(&mut anna, 0.0, 0.0).await?;
+        let (bobber, _) = meets(&mut anna, "fishing_bobber").await?;
+        rest(&mut anna, 300).await;
+        cast(&mut anna, 0.0, 0.0).await?;
+        anna.until("no bobber", |c, id| {
+            let mut r = Reader::new(c.body());
+            id == ids.remove_entities && r.varint().is_ok_and(|n| (0..n).any(|_| r.varint() == Ok(bobber)))
+        })
+        .await?;
+
+        hold(&mut server, &mut anna, "crossbow", 1).await?;
+        server.say("give Anna arrow 1");
+        rest(&mut anna, 200).await;
+        cast(&mut anna, 0.0, -20.0).await?;
+        rest(&mut anna, 1500).await;
+        release(&mut anna).await?;
+        cast(&mut anna, 0.0, -20.0).await?;
+        meets(&mut anna, "arrow").await?;
+
+        hold(&mut server, &mut anna, "firework_rocket", 1).await?;
+        anna.use_on(BlockPos::new(x + 1, y - 1, z))?;
+        anna.flush().await?;
+        let (rocket, _) = meets(&mut anna, "firework_rocket").await?;
+        event(&mut anna, rocket, 17).await?;
+
+        // Wind opens doors, but breaks nothing.
+        server.say(&format!("setblock {} {} {z} oak_trapdoor[half=top]", x, y - 1));
+        hold(&mut server, &mut anna, "wind_charge", 1).await?;
+        cast(&mut anna, 0.0, 90.0).await?;
+        sees(&mut anna, BlockPos::new(x, y - 1, z), "oak_trapdoor[half=top,open=true]").await?;
+
+        // Channeling needs a thunderstorm and something to hit.
+        server.say("weather thunder");
+        server.say(&format!("setblock {x} {y} {} lightning_rod", z + 4));
+        rest(&mut anna, 5500).await;
+        hold(&mut server, &mut anna, "trident", 1).await?;
+        server.say("enchant Anna channeling");
+        rest(&mut anna, 200).await;
+        cast(&mut anna, 0.0, 14.0).await?;
+        rest(&mut anna, 700).await;
+        release(&mut anna).await?;
+        meets(&mut anna, "lightning_bolt").await?;
+        Ok(())
+    };
+    check(run.await);
+    server.stop();
+}

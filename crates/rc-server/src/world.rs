@@ -964,7 +964,16 @@ fn block_updates(data: &GameData, chunk: &Chunk, keys: &[u32], out: &mut Vec<Vec
 
 fn entity_updates(data: &GameData, chunk: &Chunk, keys: &[u32], out: &mut Vec<Vec<u8>>) {
     for key in keys {
-        let Some(entity @ BlockEntity::Sign(_)) = chunk.block_entities.get(key) else { continue };
+        let Some(entity) = chunk.block_entities.get(key) else { continue };
+        // Whoever opens a container sees its content, the rest does not show.
+        let visible = match entity {
+            BlockEntity::Sign(_) => true,
+            BlockEntity::Other(tag) => tag.get("sherds").or(tag.get("patterns")).is_some(),
+            _ => false,
+        };
+        if !visible {
+            continue;
+        }
         let pos = chunk.entity_pos(*key);
         let mut packet = Vec::new();
         packet.varint(data.packets.play_out.block_entity_data);

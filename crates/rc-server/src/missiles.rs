@@ -3,7 +3,7 @@
 //! The clients compute the trajectory themselves. The server flies the same trajectory along and
 //! decides what is hit.
 
-use rc_protocol::BlockPos;
+use rc_protocol::{BlockPos, Compound};
 use rc_world::chunk::MIN_Y;
 use rc_world::item::Potion;
 use rc_world::{ChunkPos, ItemStack};
@@ -19,7 +19,9 @@ use crate::packets::{self, sound};
 use crate::play::Aim;
 use crate::player::{GameMode, Relay};
 use crate::props::Prop;
+use crate::ranged::{PRONGS, Trident};
 use crate::server::Server;
+use crate::tame::uuid_from;
 use crate::world::Pid;
 
 /// Stuck arrows disappear after this time, in ticks
@@ -40,7 +42,7 @@ pub struct Missile {
     pub bolt: Option<Bolt>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Arrow {
     pub damage: f64,
     pub punch: i32,
@@ -50,13 +52,40 @@ pub struct Arrow {
     pub keep: bool,
     /// Block it is stuck in, and since when
     pub stuck: Option<(BlockPos, u32)>,
+    /// How many creatures it flies through, and which ones it already went through
+    pub pierce: u8,
+    pub passed: Vec<i32>,
+    pub crossbow: bool,
+    pub trident: Option<Trident>,
+}
+
+impl Missile {
+    /// A trident that was saved with its chunk
+    pub fn restore(tag: &Compound) -> Option<Self> {
+        let item = ItemStack::from_nbt(tag.compound("item")?);
+        let kind = rc_data::data().registry_id("minecraft:entity_type", "minecraft:trident")?;
+        let trident = Trident {
+            owner: uuid_from(tag.get("Owner"))?,
+            loyalty: level_of(&item, "loyalty").clamp(0, 127) as u8,
+            spent: tag.int("DealtDamage").unwrap_or(0) != 0,
+            returning: false,
+        };
+        let keep = tag.int("pickup").unwrap_or(1) == 1;
+        let arrow = Arrow { damage: PRONGS, keep, trident: Some(trident), ..Arrow::default() };
+        (!item.is_empty()).then_some(Self { owner: -1, kind, item, arrow: Some(arrow), bolt: None })
+    }
+}
+
+/// Level of an enchantment on an item
+pub fn level_of(item: &ItemStack, name: &str) -> i32 {
+    item.enchantments().iter().find(|(n, _)| rc_data::short(n) == name).map_or(0, |(_, level)| *level)
 }
 
 impl Missile {
     fn gravity(&self, name: &str) -> f64 {
         match name {
             _ if self.arrow.is_some() => 0.05,
-            "splash_potion" => 0.05,
+            "splash_potion" | "lingering_potion" => 0.05,
             "experience_bottle" => 0.07,
             _ => 0.03,
         }
@@ -69,8 +98,16 @@ pub fn heading(velocity: [f64; 3]) -> (f32, f32) {
     (x.atan2(z).to_degrees() as f32, y.atan2(x.hypot(z)).to_degrees() as f32)
 }
 
+/// Lets an arrow fly on through its victim. `false` if it does not get through.
+fn pierce(entity: &mut Entity, victim: i32) -> bool {
+    let Kind::Missile(missile) = &mut entity.kind else { return false };
+    let Some(arrow) = missile.arrow.as_mut().filter(|arrow| arrow.pierce > 0) else { return false };
+    arrow.passed.push(victim);
+    arrow.passed.len() <= usize::from(arrow.pierce)
+}
+
 /// Average color of all effects, stronger ones count more.
-fn blend(potion: &Potion) -> i32 {
+pub fn blend(potion: &Potion) -> i32 {
     if let Some(color) = potion.color {
         return color;
     }
@@ -94,28 +131,36 @@ impl Server {
             "snowball" => ("snowball", 1.5, 0.0),
             "egg" | "blue_egg" | "brown_egg" => ("egg", 1.5, 0.0),
             "ender_pearl" => ("ender_pearl", 1.5, 0.0),
+            "wind_charge" => ("wind_charge", 1.5, 0.0),
             "splash_potion" => ("splash_potion", 0.5, -20.0),
+            "lingering_potion" => ("lingering_potion", 0.5, -20.0),
             "experience_bottle" => ("experience_bottle", 0.7, -20.0),
             _ => return false,
         };
         let item = self.players[pid].hand(offhand).with_count(1);
         let (pos, pitch) = (self.players[pid].pos, 0.4 / (self.rng.f32() * 0.4 + 0.8));
         self.sound(&format!("entity.{kind}.throw"), sound::PLAYERS, pos, 0.5, pitch);
-        self.launch(pid, kind, item, (speed, lift), None);
+        let bolt = (name == "wind_charge").then_some(Bolt::Gust);
+        self.launch(pid, kind, item, (speed, lift), None, bolt);
         self.consume(pid, offhand);
         true
     }
 
-    /// Slot of the arrow a bow shoots next.
-    pub fn ammunition(&self, pid: Pid) -> Option<usize> {
+    /// Slot of the arrow a bow shoots next. Crossbows also shoot rockets held in a hand.
+    pub fn ammunition(&self, pid: Pid, rockets: bool) -> Option<usize> {
         let player = &self.players[pid];
         let held = HOTBAR + player.held;
+        let rocket = |slot: &usize| {
+            let item = &player.items[*slot];
+            !item.is_empty() && self.data.item(item.id).short_name() == "firework_rocket"
+        };
         let slots = [OFFHAND, held].into_iter().chain(HOTBAR..HOTBAR + 9).chain(MAIN..HOTBAR);
         let fits = |slot: &usize| {
             let item = &player.items[*slot];
             !item.is_empty() && self.data.item(item.id).short_name().ends_with("arrow")
         };
-        slots.into_iter().find(fits)
+        let hands = [OFFHAND, held].into_iter().filter(|_| rockets).find(|slot| fits(slot) || rocket(slot));
+        hands.or_else(|| slots.into_iter().find(fits))
     }
 
     /// Releases the drawn bowstring.
@@ -128,7 +173,7 @@ impl Server {
         let drawn = (self.world.tick - since) as f64 / 20.0;
         let power = ((drawn * drawn + drawn * 2.0) / 3.0).min(1.0);
         let creative = self.players[pid].mode == GameMode::Creative;
-        let slot = self.ammunition(pid);
+        let slot = self.ammunition(pid, false);
         if power < 0.1 || slot.is_none() && !creative {
             return;
         }
@@ -143,10 +188,10 @@ impl Server {
             fire: level("flame") > 0,
             critical: power >= 1.0,
             keep: !free,
-            stuck: None,
+            ..Arrow::default()
         };
         let kind = if self.data.item(item.id).short_name() == "spectral_arrow" { "spectral_arrow" } else { "arrow" };
-        self.launch(pid, kind, item, (power * 3.0, 0.0), Some(arrow));
+        self.launch(pid, kind, item, (power * 3.0, 0.0), Some(arrow), None);
         if !free && let Some(slot) = slot {
             self.players[pid].items[slot].split(1);
         }
@@ -155,7 +200,15 @@ impl Server {
         self.sound("entity.arrow.shoot", sound::PLAYERS, pos, 1.0, pitch);
     }
 
-    fn launch(&mut self, pid: Pid, kind: &str, item: ItemStack, (speed, lift): (f64, f32), arrow: Option<Arrow>) {
+    pub fn launch(
+        &mut self,
+        pid: Pid,
+        kind: &str,
+        item: ItemStack,
+        (speed, lift): (f64, f32),
+        arrow: Option<Arrow>,
+        bolt: Option<Bolt>,
+    ) {
         let Some(kind) = self.data.registry_id("minecraft:entity_type", &format!("minecraft:{kind}")) else { return };
         let player = &self.players[pid];
         let (yaw, pitch) = (f64::from(player.yaw).to_radians(), f64::from(player.pitch).to_radians());
@@ -170,23 +223,30 @@ impl Server {
             let spread = 0.017_227_5 * (self.rng.f64() - self.rng.f64());
             (aim[i] / length + spread) * speed + own[i]
         });
-        self.spawn(
-            Kind::Missile(Box::new(Missile { owner, kind, item, arrow, bolt: None })),
-            [x, y - 0.1, z],
-            velocity,
-        );
+        let drop = if bolt.is_some() { 0.0 } else { 0.1 };
+        self.spawn(Kind::Missile(Box::new(Missile { owner, kind, item, arrow, bolt })), [x, y - drop, z], velocity);
     }
 
     /// Moves a projectile. `false` if it disappears.
     pub fn tick_missile(&mut self, index: usize, entity: &mut Entity) -> bool {
         let Kind::Missile(missile) = &mut entity.kind else { return false };
-        if let Some(bolt) = missile.bolt {
-            return self.tick_bolt(index, entity, bolt);
+        match missile.bolt {
+            Some(Bolt::Rocket { .. }) => return self.tick_rocket(index, entity),
+            Some(Bolt::Float(_)) => return self.tick_float(index, entity),
+            Some(bolt) => return self.tick_bolt(index, entity, bolt),
+            None => {}
         }
+        if missile.arrow.as_ref().is_some_and(|arrow| arrow.trident.is_some())
+            && let Some(keep) = self.recall(index, entity)
+        {
+            return keep;
+        }
+        let Kind::Missile(missile) = &mut entity.kind else { return false };
         if let Some(arrow) = &mut missile.arrow
             && let Some((block, since)) = arrow.stuck
         {
-            if entity.age > since + ARROW_LIFE {
+            let loyal = arrow.keep && arrow.trident.is_some_and(|trident| trident.loyalty > 0);
+            if entity.age > since + ARROW_LIFE && !loyal {
                 return false;
             }
             if self.world.get(block).is_none_or(|state| !self.data.collision(state).is_empty()) {
@@ -210,7 +270,10 @@ impl Server {
             let aim = velocity.map(|v| v / length);
             let block = self.world.raycast(from, aim, length, Aim::Solid);
             let reach = block.map_or(length, |hit| hit.distance);
-            if let Some((victim, distance)) = self.struck(from, aim, reach, missile.owner, entity.age) {
+            let spent = missile.arrow.as_ref().and_then(|arrow| arrow.trident).is_some_and(|trident| trident.spent);
+            let passed = missile.arrow.as_ref().map_or(&[][..], |arrow| &arrow.passed);
+            let struck = self.struck(from, aim, reach, missile.owner, entity.age, passed);
+            if let Some((victim, distance)) = struck.filter(|_| !spent) {
                 entity.pos = std::array::from_fn(|i| from[i] + aim[i] * distance);
                 return match victim {
                     Mark::Player(victim) => self.hit_player(entity, victim),
@@ -229,7 +292,9 @@ impl Server {
         let inside = entity.pos.map(|v| v.floor() as i32);
         let wet = self.data.fluid[usize::from(self.world.block(BlockPos::new(inside[0], inside[1], inside[2])))] == 1;
         let Kind::Missile(missile) = &entity.kind else { return false };
+        let trident = missile.arrow.as_ref().is_some_and(|arrow| arrow.trident.is_some());
         let drag = match (wet, missile.arrow.is_some()) {
+            _ if !wet || trident => 0.99,
             (false, _) => 0.99,
             (true, true) => 0.6,
             (true, false) => 0.8,
@@ -242,7 +307,16 @@ impl Server {
     }
 
     /// Who stands first on the path, and their distance.
-    pub fn struck(&self, from: [f64; 3], aim: [f64; 3], reach: f64, owner: i32, age: u32) -> Option<(Mark, f64)> {
+    /// The first five ticks the shooter is safe, whoever is in `passed` always is.
+    pub fn struck(
+        &self,
+        from: [f64; 3],
+        aim: [f64; 3],
+        reach: f64,
+        owner: i32,
+        age: u32,
+        passed: &[i32],
+    ) -> Option<(Mark, f64)> {
         let to: [f64; 3] = std::array::from_fn(|i| from[i] + aim[i] * reach);
         let path =
             Aabb { min: std::array::from_fn(|i| from[i].min(to[i])), max: std::array::from_fn(|i| from[i].max(to[i])) };
@@ -257,19 +331,23 @@ impl Server {
         let props = self.props_near(path.grown([0.3; 3])).filter_map(|index| {
             let entity = self.entities.get(index)?;
             let Kind::Prop(prop) = &entity.kind else { return None };
-            matches!(**prop, Prop::Cart(_) | Prop::Stand(_) | Prop::Frame(_) | Prop::Crystal(_))
+            let solid = matches!(**prop, Prop::Cart(_) | Prop::Stand(_) | Prop::Crystal(_) | Prop::Boat(_));
+            (solid || matches!(**prop, Prop::Frame(_) | Prop::Painting(_)))
                 .then(|| (Mark::Mob(index), entity.id, entity.body()))
         });
         players
             .chain(mobs)
             .chain(props)
-            .filter(|(_, id, _)| age > 5 || *id != owner)
+            .filter(|(_, id, _)| (age > 5 || *id != owner) && !passed.contains(id))
             .filter_map(|(mark, _, body)| Some((mark, body.grown([0.3; 3]).ray(from, aim, reach)?.0)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     /// Damage of an arrow by speed, bow and chance
     fn impact(&mut self, entity: &Entity, arrow: &Arrow) -> f32 {
+        if arrow.trident.is_some() {
+            return arrow.damage as f32;
+        }
         let speed = entity.velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
         let mut damage = (speed * arrow.damage).ceil() as i32;
         if arrow.critical {
@@ -286,7 +364,7 @@ impl Server {
                 self.shatter(entity, &missile);
             }
             self.hit_prop(victim, self.players.by_entity(missile.owner), 4.0);
-            return false;
+            return missile.arrow.is_some_and(|arrow| arrow.trident.is_some()) && self.bounce(entity);
         }
         let Some(arrow) = &missile.arrow else {
             // Snowballs and eggs only push.
@@ -295,24 +373,68 @@ impl Server {
             return false;
         };
         let mut damage = self.impact(entity, arrow);
+        if arrow.trident.is_some()
+            && let Some(Entity { kind: Kind::Mob(mob), .. }) = self.entities.get(victim)
+            && self.data.tag("minecraft:entity_type", "minecraft:sensitive_to_impaling").contains(&mob.species.kind)
+        {
+            damage += 2.5 * level_of(&missile.item, "impaling") as f32;
+        }
         if let Some(other) = self.entities.get(victim)
             && matches!(&other.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon")
         {
             damage = boss::softened(damage, distance(boss::head(other), entity.pos) < 3.0);
         }
-        if !self.hurt_mob(victim, "arrow", damage, Some(missile.owner)) {
-            entity.velocity = entity.velocity.map(|v| v * -0.1);
-            return entity.velocity.iter().any(|v| v.abs() > 0.02);
+        let kind = if arrow.trident.is_some() { "trident" } else { "arrow" };
+        let id = self.entities.get(victim).map_or(0, |other| other.id);
+        if !self.hurt_mob(victim, kind, damage, Some(missile.owner)) {
+            return self.bounce(entity);
         }
-        let pitch = 1.2 / (self.rng.f32() * 0.2 + 0.9);
-        self.sound("entity.arrow.hit", sound::PLAYERS, entity.pos, 1.0, pitch);
+        self.hit_sound(entity.pos, arrow);
+        if arrow.trident.is_some() {
+            self.channel(&missile.item, entity.pos);
+            return self.bounce(entity);
+        }
         if arrow.punch > 0 {
             self.push_mob(victim, [entity.velocity[0], entity.velocity[2]], f64::from(arrow.punch) * 0.6);
         }
         if arrow.fire {
             self.ignite_mob(victim, 100);
         }
-        false
+        pierce(entity, id)
+    }
+
+    /// An arrow bounces off, a trident drops to the ground and has done its work.
+    fn bounce(&mut self, entity: &mut Entity) -> bool {
+        let Kind::Missile(missile) = &mut entity.kind else { return false };
+        if let Some(trident) = missile.arrow.as_mut().and_then(|arrow| arrow.trident.as_mut()) {
+            trident.spent = true;
+            let [x, y, z] = entity.velocity;
+            entity.velocity = [x * -0.01, y * -0.1, z * -0.01];
+            self.tracker.emit(entity.cell, &packets::motion(entity.id, entity.velocity));
+            return true;
+        }
+        entity.velocity = entity.velocity.map(|v| v * -0.1);
+        entity.velocity.iter().any(|v| v.abs() > 0.02)
+    }
+
+    fn hit_sound(&mut self, pos: [f64; 3], arrow: &Arrow) {
+        let pitch = 1.2 / (self.rng.f32() * 0.2 + 0.9);
+        let (name, pitch) = match () {
+            () if arrow.trident.is_some() => ("item.trident.hit", 1.0),
+            () if arrow.crossbow => ("item.crossbow.hit", pitch),
+            () => ("entity.arrow.hit", pitch),
+        };
+        self.sound(name, sound::PLAYERS, pos, 1.0, pitch);
+    }
+
+    /// May a player injure another one with a projectile?
+    pub fn may_duel(&mut self, owner: Option<Pid>, victim: Pid) -> bool {
+        let Some(owner) = owner.filter(|owner| *owner != victim) else { return true };
+        let mut allowed = self.config.pvp && self.level.rules.pvp;
+        if allowed {
+            self.with_plugins(|plugin, server| allowed &= plugin.on_attack(server, owner, victim));
+        }
+        allowed && self.is_alive(victim)
     }
 
     fn hit_player(&mut self, entity: &mut Entity, victim: Pid) -> bool {
@@ -324,14 +446,7 @@ impl Server {
             return false;
         };
         let duel = owner.is_some_and(|owner| owner != victim);
-        let mut allowed = !duel || self.config.pvp && self.level.rules.pvp;
-        if allowed
-            && duel
-            && let Some(owner) = owner
-        {
-            self.with_plugins(|plugin, server| allowed &= plugin.on_attack(server, owner, victim));
-        }
-        if !allowed || !self.is_alive(victim) {
+        if !self.may_duel(owner, victim) || !self.is_alive(victim) {
             return false;
         }
         let mut damage = self.impact(entity, &arrow);
@@ -339,13 +454,17 @@ impl Server {
         if foe.is_some() {
             damage = self.scaled(damage);
         }
-        if !self.hurt_by(victim, "arrow", damage, owner, foe) {
+        let kind = if arrow.trident.is_some() { "trident" } else { "arrow" };
+        let id = self.players[victim].entity;
+        if !self.hurt_by(victim, kind, damage, owner, foe) {
             // Blocked by the shield or the grace period, it bounces off.
-            entity.velocity = entity.velocity.map(|v| v * -0.1);
-            return entity.velocity.iter().any(|v| v.abs() > 0.02);
+            return self.bounce(entity);
         }
-        let pitch = 1.2 / (self.rng.f32() * 0.2 + 0.9);
-        self.sound("entity.arrow.hit", sound::PLAYERS, entity.pos, 1.0, pitch);
+        self.hit_sound(entity.pos, &arrow);
+        if arrow.trident.is_some() {
+            self.channel(&missile.item, entity.pos);
+            return self.bounce(entity);
+        }
         if duel && let Some(owner) = owner.and_then(|pid| self.players.get_mut(pid)) {
             owner.out.send(packets::game_event(packets::game::ARROW_HIT, 0.0));
         }
@@ -366,7 +485,7 @@ impl Server {
         {
             self.add_effect(victim, Effect::new((id, 200, 0)), 1.0, owner);
         }
-        false
+        pierce(entity, id)
     }
 
     fn hit_block(&mut self, index: usize, entity: &mut Entity, block: BlockPos, face: usize) -> bool {
@@ -383,10 +502,13 @@ impl Server {
             return false;
         };
         arrow.stuck = Some((block, entity.age));
-        arrow.critical = false;
-        let fire = arrow.fire;
+        (arrow.critical, arrow.pierce) = (false, 0);
+        arrow.passed = Vec::new();
+        let (fire, trident, crossbow) = (arrow.fire, arrow.trident, arrow.crossbow);
+        let item = trident.map(|_| missile.item.clone());
         entity.velocity = [0.0; 3];
-        entity.set_resting(true);
+        // Loyal tridents set off again soon.
+        entity.set_resting(trident.is_none_or(|trident| trident.loyalty == 0));
         self.rehome(index, entity);
         entity.relay = Relay::new(entity.pos, entity.yaw, entity.pitch, false);
         let sync = self.sync_packet(entity.id, entity.pos, entity.yaw, entity.pitch, false);
@@ -394,7 +516,17 @@ impl Server {
             self.tracker.emit(entity.cell, &packet);
         }
         let pitch = 1.2 / (self.rng.f32() * 0.2 + 0.9);
-        self.sound("entity.arrow.hit", sound::PLAYERS, entity.pos, 1.0, pitch);
+        let (name, pitch) = match () {
+            () if trident.is_some() => ("item.trident.hit_ground", 1.0),
+            () if crossbow => ("item.crossbow.hit", pitch),
+            () => ("entity.arrow.hit", pitch),
+        };
+        self.sound(name, sound::PLAYERS, entity.pos, 1.0, pitch);
+        if let Some(item) = item
+            && self.data.block(self.world.block(block)).short_name().ends_with("lightning_rod")
+        {
+            self.channel(&item, [f64::from(block.x) + 0.5, f64::from(block.y) + 1.0, f64::from(block.z) + 0.5]);
+        }
         if fire && self.data.block(self.world.block(block)).short_name() == "tnt" {
             self.world.place(block, 0);
             let owner = self.players.by_entity(owner).map(|pid| self.players[pid].name().to_owned());
@@ -420,8 +552,18 @@ impl Server {
                     self.hurt(pid, "ender_pearl", 5.0, None);
                 }
             }
-            "splash_potion" => {
-                self.splash(entity.pos, &missile.item.potion().unwrap_or_default(), owner, missile.owner);
+            name @ ("splash_potion" | "lingering_potion") => {
+                let potion = missile.item.potion().unwrap_or_default();
+                let water = self.data.tag("minecraft:potion", "minecraft:douses_fire");
+                if missile.item.potion_kind().is_some_and(|kind| water.contains(&kind)) {
+                    self.douse(entity.pos);
+                }
+                if name == "splash_potion" {
+                    self.splash(entity.pos, &potion, owner, missile.owner);
+                } else {
+                    self.shards(entity.pos, &potion);
+                    self.linger(entity.pos, &missile.item, missile.owner);
+                }
             }
             "experience_bottle" => {
                 self.tracker.emit(entity.cell, &packets::level_event(2002, block, PLAIN));
@@ -439,12 +581,17 @@ impl Server {
         }
     }
 
-    /// Distributes the effects of a splash potion, weaker with growing distance.
-    fn splash(&mut self, center: [f64; 3], potion: &Potion, owner: Option<Pid>, thrower: i32) {
+    /// Sound and particles of a bottle that breaks
+    fn shards(&mut self, center: [f64; 3], potion: &Potion) {
         let instant = |id: i32| self.data.effects.get(id as usize).is_some_and(|e| e.instant);
         let event = if potion.doses.iter().any(|(id, ..)| instant(*id)) { 2007 } else { 2002 };
         let block = BlockPos::new(center[0].floor() as i32, center[1].floor() as i32, center[2].floor() as i32);
         self.tracker.emit(ChunkPos::at(center[0], center[2]), &packets::level_event(event, block, blend(potion)));
+    }
+
+    /// Distributes the effects of a splash potion, weaker with growing distance.
+    fn splash(&mut self, center: [f64; 3], potion: &Potion, owner: Option<Pid>, thrower: i32) {
+        self.shards(center, potion);
         let flask = Aabb::standing(center, 0.25, 0.25);
         for index in self.mobs_near(flask.grown([4.0, 2.0, 4.0])) {
             let Some(entity) = self.entities.get(index).filter(|e| e.id != thrower) else { continue };
@@ -474,8 +621,12 @@ impl Server {
     pub fn take_arrow(&mut self, pid: Pid, index: usize) -> bool {
         let Some(entity) = self.entities.get(index) else { return false };
         let Kind::Missile(missile) = &entity.kind else { return false };
-        let Some(Arrow { stuck: Some((_, since)), keep, .. }) = missile.arrow else { return false };
-        if entity.age < since + 7 {
+        let Some(Arrow { stuck, keep, trident, .. }) = missile.arrow else { return false };
+        // Tridents only obey their owner, on the way back they can be caught.
+        let returning = trident.is_some_and(|trident| trident.returning);
+        if trident.is_some_and(|trident| trident.owner != self.players[pid].profile.id)
+            || !returning && stuck.is_none_or(|(_, since)| entity.age < since + 7)
+        {
             return false;
         }
         let (id, cell, mut item) = (entity.id, entity.cell, missile.item.clone());

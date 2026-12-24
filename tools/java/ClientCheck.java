@@ -58,7 +58,7 @@ import net.minecraft.world.phys.*;
 /**
  * Checks a running server with the protocol classes of a locally installed game version.
  *
- * Usage: play HOST PORT WORLD_FOLDER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | zoo HOST PORT | benches HOST PORT | maps HOST PORT | holders HOST PORT | bosses HOST PORT | crypto HOST PORT
+ * Usage: play HOST PORT WORLD_FOLDER | life HOST PORT | duel HOST PORT | magic HOST PORT | tour HOST PORT CHUNKS | zoo HOST PORT | benches HOST PORT | maps HOST PORT | holders HOST PORT | bosses HOST PORT | crafts HOST PORT | gear HOST PORT | boats HOST PORT | crypto HOST PORT
  *
  * Original source code. It uses the classes of the installation only at runtime and contains nothing from them.
  */
@@ -544,6 +544,9 @@ public final class ClientCheck {
             case "maps" -> maps(args[1], Integer.parseInt(args[2]));
             case "holders" -> holders(args[1], Integer.parseInt(args[2]));
             case "bosses" -> bosses(args[1], Integer.parseInt(args[2]));
+            case "crafts" -> crafts(args[1], Integer.parseInt(args[2]));
+            case "gear" -> gear(args[1], Integer.parseInt(args[2]));
+            case "boats" -> boats(args[1], Integer.parseInt(args[2]));
             case "crypto" -> crypto(args[1], Integer.parseInt(args[2]));
             default -> throw new IllegalArgumentException(args[0]);
             }
@@ -1685,8 +1688,12 @@ public final class ClientCheck {
         a.command("summon villager ~2 ~ ~");
         a.await(() -> a.last(ClientboundEntityEventPacket.class, p -> true) != null, 500);
         a.await(() -> false, 8000);
-        a.entities.values().stream().filter(e -> e.getType() == EntityTypes.VILLAGER).forEach(e ->
-            a.send(new ServerboundInteractPacket(e.getId(), InteractionHand.MAIN_HAND, new Vec3(0, 1, 0), false)));
+        // It walks around and is sometimes out of reach.
+        for (int i = 0; i < 30 && !a.got(ClientboundMerchantOffersPacket.class); i++) {
+            a.entities.values().stream().filter(e -> e.getType() == EntityTypes.VILLAGER).forEach(e ->
+                a.send(new ServerboundInteractPacket(e.getId(), InteractionHand.MAIN_HAND, new Vec3(0, 1, 0), false)));
+            a.await(() -> a.got(ClientboundMerchantOffersPacket.class), 500);
+        }
         a.expect("A villager offers its goods", () -> a.got(ClientboundMerchantOffersPacket.class));
         var goods = a.last(ClientboundMerchantOffersPacket.class, p -> true);
         check(goods != null && goods.getOffers().size() == 2 && a.menu == MenuType.MERCHANT, "Two offers for a beginner");
@@ -1743,6 +1750,542 @@ public final class ClientCheck {
     }
 
     /** Encrypted login against a mock of the login service on port `port + 1000`. */
+    /** All crafting recipes of the installed game */
+    static List<net.minecraft.world.item.crafting.CraftingRecipe> recipes(Client a) throws Exception {
+        var out = new ArrayList<net.minecraft.world.item.crafting.CraftingRecipe>();
+        var ops = a.registries.createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE);
+        var source = Path.of(ItemStack.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        try (var jar = new java.util.zip.ZipFile(source.toFile())) {
+            for (var entry : Collections.list(jar.entries())) {
+                if (!entry.getName().startsWith("data/minecraft/recipe/") || !entry.getName().endsWith(".json")) continue;
+                var json = com.google.gson.JsonParser.parseString(new String(jar.getInputStream(entry).readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+                // Enlarging maps needs a world, and there are no maps in these grids.
+                if (!json.getAsJsonObject().get("type").getAsString().contains("crafting") || entry.getName().contains("map_extending")) continue;
+                var recipe = net.minecraft.world.item.crafting.Recipe.DIRECT_CODEC.parse(ops, json).getOrThrow();
+                if (recipe instanceof net.minecraft.world.item.crafting.CraftingRecipe crafting) out.add(crafting);
+            }
+        }
+        return out;
+    }
+
+    /** Random grids of matching ingredients. The recipes of the game say what has to come out and what remains. */
+    static void crafts(String host, int port) throws Exception {
+        OUT.println("Special recipes");
+        var a = join(host, port, "Keeper", 4);
+        enter(a);
+        a.command("gamerule spawn_mobs false");
+        a.command("gamemode creative");
+        a.expect("Creative mode", () -> a.mode == GameType.CREATIVE);
+        var recipes = recipes(a);
+        check(recipes.size() > 1000, recipes.size() + " recipes of the game");
+        var random = new Random(263);
+        var dyes = new ArrayList<ItemStack>();
+        var boxes = new ArrayList<ItemStack>();
+        for (var color : DyeColor.values()) {
+            dyes.add(stack(BuiltInRegistries.ITEM.getValue(Identifier.withDefaultNamespace(color.getName() + "_dye")), 1));
+            for (var kind : List.of("_shulker_box", "_bundle")) boxes.add(stack(BuiltInRegistries.ITEM.getValue(Identifier.withDefaultNamespace(color.getName() + kind)), 1));
+        }
+        var enchantments = a.registries.lookupOrThrow(Registries.ENCHANTMENT);
+        var worn = new ArrayList<ItemStack>();
+        for (var item : List.of(Items.IRON_PICKAXE, Items.ELYTRA, Items.SHIELD)) {
+            for (int i = 0; i < 2; i++) {
+                var tool = stack(item, 1);
+                tool.setDamageValue(tool.getMaxDamage() * (i + 2) / 4);
+                tool.enchant(enchantments.getOrThrow(i == 0 ? Enchantments.VANISHING_CURSE : Enchantments.UNBREAKING), i + 1);
+                worn.add(tool);
+            }
+        }
+        var leather = new ArrayList<ItemStack>();
+        for (var item : List.of(Items.LEATHER_BOOTS, Items.LEATHER_HELMET, Items.LEATHER_HORSE_ARMOR, Items.WOLF_ARMOR)) {
+            var tinted = stack(item, 1);
+            tinted.set(DataComponents.DYED_COLOR, new net.minecraft.world.item.component.DyedItemColor(0x123456 + leather.size() * 0x10203));
+            leather.addAll(List.of(stack(item, 1), tinted));
+        }
+        var patterns = a.registries.lookupOrThrow(Registries.BANNER_PATTERN);
+        var flags = new ArrayList<ItemStack>();
+        for (var color : List.of("red", "blue")) {
+            var banner = BuiltInRegistries.ITEM.getValue(Identifier.withDefaultNamespace(color + "_banner"));
+            for (int layers : new int[] {0, 0, 2, 6, 7}) {
+                var flag = stack(banner, 1);
+                var builder = new BannerPatternLayers.Builder();
+                for (int i = 0; i < layers; i++) builder.add(patterns.listElements().skip(i * 3 + 1).findFirst().get(), DyeColor.byId(i));
+                if (layers > 0) flag.set(DataComponents.BANNER_PATTERNS, builder.build());
+                flags.add(flag);
+            }
+        }
+        flags.addAll(List.of(stack(Items.SHIELD, 1), stack(Items.SHIELD, 1), stack(Items.SHIELD, 1)));
+        var books = new ArrayList<>(List.of(stack(Items.WRITABLE_BOOK, 1), stack(Items.WRITABLE_BOOK, 1), stack(Items.WRITABLE_BOOK, 1)));
+        for (int age = 0; age < 3; age++) {
+            var book = stack(Items.WRITTEN_BOOK, 1);
+            book.set(DataComponents.WRITTEN_BOOK_CONTENT, new net.minecraft.world.item.component.WrittenBookContent(
+                net.minecraft.server.network.Filterable.passThrough("Diary"), "Keeper", age, List.of(net.minecraft.server.network.Filterable.passThrough(Component.literal("Page"))), true));
+            books.add(book);
+        }
+        var star = stack(Items.FIREWORK_STAR, 1);
+        star.set(DataComponents.FIREWORK_EXPLOSION, new net.minecraft.world.item.component.FireworkExplosion(net.minecraft.world.item.component.FireworkExplosion.Shape.BURST,
+            it.unimi.dsi.fastutil.ints.IntList.of(0x123456, 0xABCDEF), it.unimi.dsi.fastutil.ints.IntList.of(0x777777), true, false));
+        var powder = stack(Items.GUNPOWDER, 1);
+        var sparks = new ArrayList<>(List.of(powder, powder, powder, powder, stack(Items.PAPER, 1), stack(Items.PAPER, 1), star, star));
+        var shells = new ArrayList<>(List.of(powder, powder, powder, stack(Items.FEATHER, 1), stack(Items.CREEPER_HEAD, 1), stack(Items.FIRE_CHARGE, 1),
+            stack(Items.GOLD_NUGGET, 1), stack(Items.DIAMOND, 1), stack(Items.GLOWSTONE_DUST, 1), star));
+        var stews = new ArrayList<>(List.of(stack(Items.BOWL, 1), stack(Items.RED_MUSHROOM, 1), stack(Items.BROWN_MUSHROOM, 1), stack(Items.WITHER_ROSE, 1)));
+        boxes.addAll(List.of(stack(Items.SHULKER_BOX, 1), stack(Items.BUNDLE, 1)));
+        var pools = List.of(worn, leather, flags, books, sparks, shells, stews, boxes);
+
+        int right = 0, made = 0, all = 0;
+        var kinds = new TreeMap<String, Integer>();
+        var wrong = new ArrayList<String>();
+        long end = System.nanoTime() + 48_000_000_000L;
+        while (System.nanoTime() < end && all < 160 && a.closed == null) {
+            var pool = pools.get(all % pools.size());
+            boolean dyed = pool == leather || pool == shells || pool == boxes;
+            var grid = new ArrayList<ItemStack>();
+            ItemStack expected = ItemStack.EMPTY;
+            List<ItemStack> rest = List.of();
+            // Most grids should result in something, so a few attempts are made.
+            for (int attempt = 0; attempt < 12 && expected.isEmpty(); attempt++) {
+                grid.clear();
+                int filled = 2 + random.nextInt(3);
+                if (pool == stews) grid.addAll(stews);
+                while (pool != stews && grid.size() < filled) {
+                    var from = dyed && !grid.isEmpty() && random.nextInt(3) > 0 ? dyes : pool;
+                    grid.add(from.get(random.nextInt(from.size())).copy());
+                }
+                while (grid.size() < 4) grid.add(ItemStack.EMPTY);
+                Collections.shuffle(grid, random);
+                var input = net.minecraft.world.item.crafting.CraftingInput.ofPositioned(2, 2, grid);
+                var match = recipes.stream().filter(recipe -> recipe.matches(input.input(), null)).findFirst();
+                if (match.isEmpty()) continue;
+                expected = match.get().assemble(input.input());
+                var left = match.get().getRemainingItems(input.input());
+                var cells = new ArrayList<>(Collections.nCopies(4, ItemStack.EMPTY));
+                for (int y = 0; y < input.input().height(); y++) for (int x = 0; x < input.input().width(); x++)
+                    cells.set(x + input.left() + (y + input.top()) * 2, left.get(x + y * input.input().width()));
+                rest = cells;
+                kinds.merge(match.get().getClass().getSimpleName(), 1, Integer::sum);
+            }
+            for (int i = 0; i < 4; i++) a.give(1 + i, grid.get(i).copy());
+            Thread.sleep(110);
+            all++;
+            var wanted = expected;
+            boolean same = a.await(() -> ItemStack.matches(a.inventory[0], wanted), 600);
+            if (!wanted.isEmpty() && same) {
+                made++;
+                a.windowId = 0;
+                a.click(0, 8, ContainerInput.SWAP, Map.of());
+                var left = rest;
+                same = a.await(() -> ItemStack.matches(a.inventory[44], wanted) && java.util.stream.IntStream.range(0, 4).allMatch(i -> ItemStack.matches(a.inventory[1 + i], left.get(i))), 1500);
+                a.give(44, ItemStack.EMPTY);
+            }
+            if (same) right++; else if (wrong.size() < 6) wrong.add(grid + " gives " + a.inventory[0] + " " + a.inventory[0].getComponentsPatch() + ", expected " + wanted + " " + wanted.getComponentsPatch() + ", remains " + rest);
+        }
+        check(right == all && made > 80, right + " of " + all + " grids like the game, " + made + " with a result " + kinds + " " + wrong);
+
+        // These two need the large grid.
+        var table = BlockPos.containing(a.pos).offset(2, 0, 0);
+        block(a, table, "crafting_table");
+        var flask = PotionContents.createItemStack(Items.LINGERING_POTION, Potions.LONG_POISON);
+        var brick = stack(Items.BRICK, 1);
+        var none = ItemStack.EMPTY;
+        var arrow = stack(Items.ARROW, 1);
+        for (var grid : List.of(List.of(arrow, arrow, arrow, arrow, flask, arrow, arrow, arrow, arrow),
+            List.of(none, stack(Items.ANGLER_POTTERY_SHERD, 1), none, brick, none, stack(Items.SKULL_POTTERY_SHERD, 1), none, brick, none))) {
+            for (int i = 0; i < 9; i++) a.give(36 + i, grid.get(i).copy());
+            a.hold(1);
+            a.send(new ServerboundPlayerInputPacket(Input.EMPTY));
+            a.use(table, Direction.UP);
+            a.await(() -> a.menu == MenuType.CRAFTING && !a.window.isEmpty(), 2000);
+            for (int i = 0; i < 9; i++) a.click(1 + i, i, ContainerInput.SWAP, Map.of());
+            var input = net.minecraft.world.item.crafting.CraftingInput.of(3, 3, grid);
+            var match = recipes.stream().filter(recipe -> recipe.matches(input, null)).findFirst();
+            var expected = match.isEmpty() ? none : match.get().assemble(input);
+            a.expect("Large grid: " + expected + " " + expected.getComponentsPatch(), () -> !expected.isEmpty() && ItemStack.matches(a.window.get(0), expected));
+            a.click(0, 0, ContainerInput.SWAP, Map.of());
+            a.await(() -> a.window.get(0).isEmpty(), 1500);
+            a.send(new ServerboundContainerClosePacket(a.windowId));
+            a.windowId = 0;
+            a.menu = null;
+            if (!expected.is(Items.DECORATED_POT)) continue;
+
+            // The pot keeps its sides as a block.
+            var spot = table.offset(0, 0, 2);
+            a.command("gamemode survival");
+            a.await(() -> a.mode == GameType.SURVIVAL && a.inventory[36].is(Items.DECORATED_POT), 2000);
+            a.hold(0);
+            a.use(spot.below(), Direction.UP);
+            a.expect("The pot stands", () -> a.is(spot, Blocks.DECORATED_POT));
+            a.expect("It shows its sherds", () -> a.last(ClientboundBlockEntityDataPacket.class, p -> p.getPos().equals(spot) && p.getTag().toString().contains("angler_pottery_sherd")) != null);
+            a.command("clear");
+            a.await(() -> a.inventory[36].isEmpty(), 1500);
+            a.action(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, spot);
+            int content = index("net.minecraft.world.entity.item.ItemEntity", "DATA_ITEM");
+            a.expect("Broken by hand, it keeps them", () -> { var e = find(a, EntityTypes.ITEM); return e != null && a.shown(e.getId(), content) instanceof ItemStack s && ItemStack.matches(s, expected); });
+        }
+        summary(a);
+    }
+
+    static ClientboundAddEntityPacket find(Client a, EntityType<?> type) {
+        return a.entities.values().stream().filter(e -> e.getType() == type).max(Comparator.comparingInt(ClientboundAddEntityPacket::getId)).orElse(null);
+    }
+
+    static ClientboundAddEntityPacket meet(Client a, EntityType<?> type, int millis) throws Exception {
+        a.await(() -> find(a, type) != null, millis);
+        return find(a, type);
+    }
+
+    static boolean heard(Client a, String sound) {
+        return a.last(ClientboundSoundPacket.class, p -> p.getSound().getRegisteredName().endsWith(sound)) != null
+            || a.last(ClientboundSoundEntityPacket.class, p -> p.getSound().getRegisteredName().endsWith(sound)) != null;
+    }
+
+    /** Everything that is thrown, shot, cast or worn. */
+    static void gear(String host, int port) throws Exception {
+        OUT.println("Gear");
+        var a = join(host, port, "Keeper", 6);
+        enter(a);
+        a.command("gamerule spawn_mobs false");
+        a.command("time set 6000");
+        a.command("gamemode survival");
+        a.expect("Survival mode", () -> a.mode == GameType.SURVIVAL);
+        var home = a.pos;
+        var at = BlockPos.containing(home);
+
+        // The angler needs patience, so the bait is in the water from the start.
+        a.command("fill " + (at.getX() - 12) + " " + (at.getY() - 3) + " " + (at.getZ() - 12) + " " + (at.getX() - 4) + " " + (at.getY() - 1) + " " + (at.getZ() - 4) + " water");
+        var b = join(host, port, "Angler", 6);
+        enter(b);
+        a.command("gamemode survival Angler");
+        a.command("clear Angler");
+        a.command("give Angler fishing_rod");
+        b.await(() -> b.inventory[36].is(Items.FISHING_ROD), 3000);
+        a.command("enchant Angler lure 3");
+        a.command("tp Angler " + (at.getX() - 3) + " " + at.getY() + " " + (at.getZ() - 8));
+        b.await(() -> b.pos.x < at.getX() - 2, 2000);
+        b.hold(0);
+        b.look(90, 20);
+        b.useItem();
+        var bobber = meet(b, EntityTypes.FISHING_BOBBER, 3000);
+        check(bobber != null && bobber.getData() == b.entityId, "The bobber belongs to its angler");
+
+        // Crossbow
+        a.command("clear");
+        a.command("give @s crossbow");
+        a.command("give @s arrow 5");
+        a.await(() -> !a.inventory[37].isEmpty(), 3000);
+        a.hold(0);
+        a.look(0, -20);
+        Runnable draw = () -> {
+            a.useItem();
+            try { Thread.sleep(1500); } catch (InterruptedException e) { throw new RuntimeException(e); }
+            a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
+        };
+        Predicate<ItemStack> loaded = s -> !s.getOrDefault(DataComponents.CHARGED_PROJECTILES, net.minecraft.world.item.component.ChargedProjectiles.EMPTY).isEmpty();
+        draw.run();
+        a.expect("The crossbow is loaded and one arrow is gone", () -> loaded.test(a.inventory[36]) && a.count(Items.ARROW) == 4);
+        check(heard(a, "item.crossbow.loading_start") && heard(a, "item.crossbow.loading_end"), "It sounds like it");
+        a.useItem();
+        var bolt = meet(a, EntityTypes.ARROW, 2000);
+        check(bolt != null && bolt.getMovement().length() > 2.5, "A fast arrow: " + (bolt == null ? null : bolt.getMovement()));
+        a.expect("The crossbow is empty again and worn", () -> !loaded.test(a.inventory[36]) && a.inventory[36].getDamageValue() == 1);
+        a.command("enchant @s multishot");
+        a.await(() -> a.inventory[36].isEnchanted(), 2000);
+        a.log.clear();
+        draw.run();
+        a.await(() -> loaded.test(a.inventory[36]), 2000);
+        a.useItem();
+        a.expect("Three arrows at once for one", () -> a.count(Items.ARROW) == 3 && a.log.stream().filter(p -> p instanceof ClientboundAddEntityPacket e && e.getType() == EntityTypes.ARROW).count() == 3);
+
+        // Trident
+        a.take("trident", Items.TRIDENT);
+        a.command("enchant @s loyalty 3");
+        a.await(() -> a.inventory[36].isEnchanted(), 2000);
+        a.look(0, -5);
+        a.useItem();
+        Thread.sleep(700);
+        a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
+        var spear = meet(a, EntityTypes.TRIDENT, 2000);
+        check(spear != null, "The trident flies");
+        check(a.await(() -> a.inventory[36].isEmpty(), 1000), "The hand is empty");
+        if (spear != null) check(Byte.valueOf((byte) 3).equals(a.shown(spear.getId(), index("net.minecraft.world.entity.projectile.arrow.ThrownTrident", "ID_LOYALTY"))), "It knows whom it belongs to");
+        check(a.await(() -> a.count(Items.TRIDENT) == 1, 9000), "It comes back by itself");
+
+        // Wind charge
+        a.take("wind_charge 2", Items.WIND_CHARGE);
+        a.log.clear();
+        a.look(0, 90);
+        a.useItem();
+        a.expect("Wind lifts whoever throws it at their feet", () -> a.last(ClientboundExplodePacket.class, p -> p.playerKnockback().isPresent() && p.playerKnockback().get().y > 0.3) != null);
+        check(a.health == 20 && !a.block(at.below()).isAir(), "Wind neither hurts nor digs");
+
+        // Lingering potion
+        a.take("lingering_potion[potion_contents=strong_swiftness]", Items.LINGERING_POTION);
+        a.look(0, 80);
+        a.useItem();
+        var cloud = meet(a, EntityTypes.AREA_EFFECT_CLOUD, 3000);
+        check(cloud != null, "A cloud lingers");
+        a.expect("A quarter of the time as effect", () -> { var e = a.effect(MobEffects.SPEED); return e != null && e.getEffectDurationTicks() == 450 && e.getEffectAmplifier() == 1; });
+        int width = index("net.minecraft.world.entity.AreaEffectCloud", "DATA_RADIUS");
+        if (cloud != null) a.expect("Every use makes it smaller", () -> a.shown(cloud.getId(), width) instanceof Float radius && radius < 2.6f);
+        a.command("tp @s ~12 ~ ~");
+        a.await(() -> a.pos.x > home.x + 11, 2000);
+
+        // Fireworks from a crossbow, on the ground and with an elytra
+        var burst = stack(Items.FIREWORK_ROCKET, 3);
+        burst.set(DataComponents.FIREWORKS, new net.minecraft.world.item.component.Fireworks(1, List.of(new net.minecraft.world.item.component.FireworkExplosion(
+            net.minecraft.world.item.component.FireworkExplosion.Shape.LARGE_BALL, it.unimi.dsi.fastutil.ints.IntList.of(0xFF0000), it.unimi.dsi.fastutil.ints.IntList.of(), true, true))));
+        a.command("gamemode creative");
+        a.await(() -> a.mode == GameType.CREATIVE, 2000);
+        a.command("clear");
+        a.await(() -> a.inventory[36].isEmpty(), 2000);
+        a.give(36, burst.copy());
+        a.give(6, stack(Items.ELYTRA, 1));
+        a.hold(0);
+        a.command("gamemode survival");
+        a.await(() -> a.mode == GameType.SURVIVAL, 2000);
+        a.log.clear();
+        a.use(BlockPos.containing(a.pos).offset(2, -1, 0), Direction.UP);
+        var rocket = meet(a, EntityTypes.FIREWORK_ROCKET, 2000);
+        check(rocket != null, "A rocket rises from the ground");
+        if (rocket != null) {
+            check(a.shown(rocket.getId(), index("net.minecraft.world.entity.projectile.FireworkRocketEntity", "DATA_ID_FIREWORKS_ITEM")) instanceof ItemStack s && s.get(DataComponents.FIREWORKS).explosions().size() == 1, "It carries its star");
+            check(a.await(() -> !a.entities.containsKey(rocket.getId()), 4000) && a.last(ClientboundEntityEventPacket.class, p -> true) != null, "It explodes and is gone");
+        }
+
+        a.command("tp @s ~ ~60 ~");
+        double from = a.pos.y;
+        a.await(() -> a.pos.y > from + 50, 2000);
+        a.pos = a.pos.add(0, -0.5, 0);
+        a.send(new ServerboundMovePlayerPacket.Pos(a.pos, false, false));
+        var glide = new RegistryFriendlyByteBuf(io.netty.buffer.Unpooled.buffer(), a.registries);
+        glide.writeVarInt(a.entityId);
+        glide.writeEnum(ServerboundPlayerCommandPacket.Action.START_FALL_FLYING);
+        glide.writeVarInt(0);
+        a.silent = true;
+        a.send(ServerboundPlayerCommandPacket.STREAM_CODEC.decode(glide));
+        b.expect("Others see the wings spread", () -> b.shown(a.entityId, 0) instanceof Byte flags && (flags & 128) != 0);
+        // One with a star would hurt whoever hangs on to it.
+        a.await(() -> a.inventory[36].getCount() == 2, 1000);
+        a.command("clear @s firework_rocket");
+        a.await(() -> a.inventory[36].isEmpty(), 1000);
+        a.command("give @s firework_rocket");
+        a.await(() -> !a.inventory[36].isEmpty(), 1000);
+        // Looking around as usual would claim to stand on the ground.
+        a.yaw = 0;
+        a.pitch = 30;
+        a.log.clear();
+        a.useItem();
+        var push = meet(a, EntityTypes.FIREWORK_ROCKET, 2000);
+        check(push != null, "A rocket pushes the glider");
+        if (push != null) check(a.shown(push.getId(), index("net.minecraft.world.entity.projectile.FireworkRocketEntity", "DATA_ATTACHED_TO_TARGET")) instanceof OptionalInt who && who.equals(OptionalInt.of(a.entityId)), "It is attached to them");
+        double floor = home.y;
+        while (a.pos.y > floor + 0.01) {
+            // Back and forth, so that the others do not lose sight
+            a.pos = new Vec3(a.pos.x, Math.max(floor, a.pos.y - 0.45), a.pos.z + (a.pos.y > floor + 30 ? 0.9 : -0.9));
+            a.send(new ServerboundMovePlayerPacket.PosRot(a.pos, 0, 30, a.pos.y <= floor, false));
+            Thread.sleep(50);
+        }
+        a.silent = false;
+        b.expect("On the ground they fold", () -> b.shown(a.entityId, 0) instanceof Byte flags && (flags & 128) == 0);
+        check(a.health == 20, "A gentle landing does not hurt: " + a.health);
+        a.expect("Gliding wears the wings", () -> a.inventory[6].getDamageValue() > 0);
+
+        // Totem
+        a.take("totem_of_undying", Items.TOTEM_OF_UNDYING);
+        a.log.clear();
+        a.command("effect give @s instant_damage 1 10");
+        a.expect("The totem saves its owner", () -> a.last(ClientboundEntityEventPacket.class, p -> true) != null && a.inventory[36].isEmpty() && a.health >= 1);
+        check(!a.got(ClientboundPlayerCombatKillPacket.class) && a.effect(MobEffects.REGENERATION) != null && a.effect(MobEffects.ABSORPTION) != null && a.effect(MobEffects.FIRE_RESISTANCE) != null, "They live on with three effects");
+
+        // A thunderstorm takes a few seconds to come up.
+        a.command("weather thunder");
+        a.command("summon lightning_bolt ~8 ~ ~8");
+        a.expect("Lightning flashes", () -> find(a, EntityTypes.LIGHTNING_BOLT) != null || a.last(ClientboundAddEntityPacket.class, p -> p.getType() == EntityTypes.LIGHTNING_BOLT) != null);
+        a.expect("and is gone right away", () -> find(a, EntityTypes.LIGHTNING_BOLT) == null);
+
+        // A crossbow also shoots rockets.
+        a.command("gamemode creative");
+        a.await(() -> a.mode == GameType.CREATIVE, 2000);
+        a.command("clear");
+        a.await(() -> a.inventory[6].isEmpty(), 2000);
+        a.give(36, stack(Items.CROSSBOW, 1));
+        a.give(45, burst.copy());
+        a.command("gamemode survival");
+        a.await(() -> a.mode == GameType.SURVIVAL, 2000);
+        a.look(0, -30);
+        draw.run();
+        a.await(() -> loaded.test(a.inventory[36]), 1500);
+        a.log.clear();
+        a.useItem();
+        var shot = meet(a, EntityTypes.FIREWORK_ROCKET, 2000);
+        check(shot != null && a.await(() -> Boolean.TRUE.equals(a.shown(shot.getId(), 10)), 1000) && a.inventory[36].getDamageValue() == 3, "A crossbow shoots rockets and wears faster");
+
+        // Riptide needs water, channeling a thunderstorm.
+        a.command("tp @s " + (at.getX() - 6) + " " + (at.getY() - 1) + " " + (at.getZ() - 6));
+        a.take("trident", Items.TRIDENT);
+        a.command("enchant @s riptide 1");
+        a.await(() -> a.inventory[36].isEnchanted(), 2000);
+        a.useItem();
+        Thread.sleep(700);
+        a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
+        b.expect("Riptide lets the thrower spin instead of the trident", () -> b.shown(a.entityId, index8()) instanceof Byte flags && (flags & 4) != 0);
+        check(a.count(Items.TRIDENT) == 1 && find(a, EntityTypes.TRIDENT) == null, "They keep it");
+        a.command("tp @s " + (at.getX() + 10) + " " + at.getY() + " " + at.getZ());
+        a.await(() -> a.pos.x > at.getX() + 9, 2000);
+        // In a hole it cannot run away.
+        a.command("setblock " + (at.getX() + 10) + " " + (at.getY() - 1) + " " + (at.getZ() + 4) + " air");
+        a.command("summon cow " + (at.getX() + 10.5) + " " + (at.getY() - 1) + " " + (at.getZ() + 4.5));
+        a.log.clear();
+        boolean struck = false;
+        for (int i = 0; i < 5 && !struck; i++) {
+            a.take("trident", Items.TRIDENT);
+            a.command("enchant @s channeling");
+            a.await(() -> a.inventory[36].isEnchanted(), 2000);
+            var way = new Vec3(at.getX() + 10.5, at.getY() + 0.15, at.getZ() + 4.5).subtract(a.pos.add(0, 1.52, 0));
+            a.look((float) Math.toDegrees(Math.atan2(-way.x, way.z)), (float) -Math.toDegrees(Math.atan2(way.y, Math.hypot(way.x, way.z))));
+            a.useItem();
+            Thread.sleep(700);
+            a.action(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO);
+            struck = a.await(() -> a.last(ClientboundAddEntityPacket.class, p -> p.getType() == EntityTypes.LIGHTNING_BOLT) != null && heard(a, "item.trident.thunder"), 1200);
+        }
+        check(struck, "Channeling calls down lightning on a cow");
+        a.command("weather clear");
+
+        // By now something should have bitten.
+        if (bobber != null) {
+            int biting = index("net.minecraft.world.entity.projectile.FishingHook", "DATA_BITING");
+            boolean bit = b.await(() -> Boolean.TRUE.equals(b.shown(bobber.getId(), biting)), 25000);
+            b.useItem();
+            check(bit, "Something bites");
+            b.expect("The catch flies to the angler", () -> Arrays.stream(b.inventory).anyMatch(s -> !s.isEmpty() && !s.is(Items.FISHING_ROD)));
+            OUT.println("  Catch: " + Arrays.stream(b.inventory).filter(s -> !s.isEmpty()).toList());
+            check(b.await(() -> !b.entities.containsKey(bobber.getId()), 1000) && b.got(ClientboundSetExperiencePacket.class), "The line is reeled in and gives experience");
+        }
+        summary(a, b);
+    }
+
+    /** Number of a metadata field */
+    static int index(String type, String field) throws Exception {
+        for (Class<?> c = Class.forName(type); c != null; c = c.getSuperclass()) {
+            for (var f : c.getDeclaredFields()) {
+                if (!f.getName().equals(field)) continue;
+                f.setAccessible(true);
+                return ((EntityDataAccessor<?>) f.get(null)).id();
+            }
+        }
+        throw new NoSuchFieldException(type + "." + field);
+    }
+
+    /** Flags of living entities: hand in use, spin attack */
+    static int index8() {
+        try {
+            return index("net.minecraft.world.entity.LivingEntity", "DATA_LIVING_ENTITY_FLAGS");
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    static void touch(Client a, int entity) {
+        a.send(new ServerboundInteractPacket(entity, InteractionHand.MAIN_HAND, new Vec3(0, 0.3, 0), false));
+    }
+
+    /** Boats and paintings */
+    static void boats(String host, int port) throws Exception {
+        OUT.println("Boats and paintings");
+        var a = join(host, port, "Keeper", 6);
+        enter(a);
+        var b = join(host, port, "Guest", 6);
+        enter(b);
+        a.command("gamerule spawn_mobs false");
+        a.command("gamemode survival");
+        a.expect("Survival mode", () -> a.mode == GameType.SURVIVAL);
+        var at = BlockPos.containing(a.pos);
+        int y = at.getY();
+        a.command("fill " + (at.getX() + 2) + " " + (y - 2) + " " + (at.getZ() - 6) + " " + (at.getX() + 24) + " " + (y - 1) + " " + (at.getZ() + 6) + " water");
+        var water = at.offset(3, -1, 0);
+        a.expect("Water", () -> a.is(water, Blocks.WATER));
+        a.take("oak_boat", Items.OAK_BOAT);
+        a.useAt(water);
+        var boat = meet(a, EntityTypes.OAK_BOAT, 2000);
+        check(boat != null && a.await(() -> a.inventory[36].isEmpty(), 1000), "The boat is in the water");
+        if (boat == null) return;
+        Thread.sleep(700);
+        touch(a, boat.getId());
+        b.expect("Someone sits in it", () -> b.last(ClientboundSetPassengersPacket.class, p -> p.getVehicle() == boat.getId() && Arrays.equals(p.getPassengers(), new int[] {a.entityId})) != null);
+        a.send(new ServerboundPaddleBoatPacket(true, true));
+        int oar = index("net.minecraft.world.entity.vehicle.boat.AbstractBoat", "DATA_ID_PADDLE_LEFT");
+        b.expect("The oars move", () -> Boolean.TRUE.equals(b.shown(boat.getId(), oar)));
+        var pos = new Vec3(boat.getX(), y - 0.45, boat.getZ());
+        b.log.clear();
+        a.silent = true;
+        for (int i = 0; i < 40; i++) {
+            pos = pos.add(0.2, 0, 0);
+            a.send(new ServerboundMoveVehiclePacket(PositionAndRotation.of(pos, -90, 0), false));
+            Thread.sleep(50);
+        }
+        check(a.last(ClientboundMoveVehiclePacket.class, p -> true) == null, "The server follows without corrections");
+        double goal = pos.x;
+        b.expect("Others see the trip", () -> b.last(ClientboundEntityPositionSyncPacket.class, p -> p.id() == boat.getId() && p.position().toString().contains(String.valueOf((int) goal))) != null
+            || b.log.stream().filter(p -> p instanceof ClientboundMoveEntityPacket).count() > 20);
+        a.send(new ServerboundPlayerInputPacket(new Input(false, false, false, false, false, true, false)));
+        b.expect("The boat is empty", () -> b.last(ClientboundSetPassengersPacket.class, p -> p.getVehicle() == boat.getId() && p.getPassengers().length == 0) != null);
+        a.send(new ServerboundPlayerInputPacket(Input.EMPTY));
+        a.silent = false;
+        Thread.sleep(300);
+        for (int i = 0; i < 8; i++) {
+            a.send(new ServerboundAttackPacket(boat.getId()));
+            a.send(ServerboundPunchPacket.INSTANCE);
+            Thread.sleep(120);
+        }
+        a.expect("Blows break it and give it back", () -> !a.entities.containsKey(boat.getId()) && a.count(Items.OAK_BOAT) == 1 || a.entities.values().stream().anyMatch(e -> e.getType() == EntityTypes.ITEM));
+
+        // A chest on board
+        a.command("tp @s " + at.getX() + " " + y + " " + at.getZ());
+        a.await(() -> a.pos.x < at.getX() + 2, 2000);
+        a.take("bamboo_chest_raft", Items.BAMBOO_CHEST_RAFT);
+        a.useAt(water);
+        var raft = meet(a, EntityTypes.BAMBOO_CHEST_RAFT, 2000);
+        check(raft != null, "A raft with a chest");
+        if (raft != null) {
+            Thread.sleep(500);
+            a.menu = null;
+            a.send(new ServerboundPlayerInputPacket(new Input(false, false, false, false, false, true, false)));
+            touch(a, raft.getId());
+            a.expect("Whoever sneaks opens the chest", () -> a.menu == MenuType.GENERIC_9x3 && a.window.size() == 63);
+            a.send(new ServerboundContainerClosePacket(a.windowId));
+            a.send(new ServerboundPlayerInputPacket(Input.EMPTY));
+        }
+        a.command("summon oak_boat ~4 ~1 ~3");
+        a.command("summon pig ~4 ~1.5 ~3");
+        a.expect("Animals get in by themselves", () -> { var pig = find(a, EntityTypes.PIG); return pig != null && a.last(ClientboundSetPassengersPacket.class, p -> Arrays.equals(p.getPassengers(), new int[] {pig.getId()})) != null; });
+
+        // Paintings: the client works out the wall they hang on from the position.
+        var variants = a.registries.lookupOrThrow(Registries.PAINTING_VARIANT);
+        int which = index("net.minecraft.world.entity.decoration.painting.Painting", "DATA_PAINTING_VARIANT_ID");
+        var wall = at.offset(-3, 0, 0);
+        var sizes = new TreeSet<String>();
+        for (int size = 1; size <= 4; size++) {
+            int half = size;
+            a.command("fill " + wall.getX() + " " + y + " " + (wall.getZ() - 4) + " " + wall.getX() + " " + (y + 5) + " " + (wall.getZ() + 4) + " air");
+            a.command("fill " + wall.getX() + " " + y + " " + wall.getZ() + " " + wall.getX() + " " + (y + size - 1) + " " + (wall.getZ() + size - 1) + " stone");
+            a.await(() -> a.is(wall.offset(0, half - 1, half - 1), Blocks.STONE), 2000);
+            a.take("painting", Items.PAINTING);
+            // The picture extends to the left and up from the clicked block if its size is even.
+            a.use(wall.offset(0, (size - 1) / 2, size / 2), Direction.EAST);
+            var picture = meet(a, EntityTypes.PAINTING, 2000);
+            check(picture != null, "A picture on a wall of " + size + "x" + size);
+            if (picture == null) continue;
+            a.await(() -> a.shown(picture.getId(), which) != null, 1000);
+            var variant = ((Holder<?>) a.shown(picture.getId(), which)).value() instanceof net.minecraft.world.entity.decoration.painting.PaintingVariant v ? v : null;
+            sizes.add(variant.width() + "x" + variant.height());
+            check(variant.width() == Math.min(size, 4) && variant.height() == Math.min(size, 4) || size == 2 && variant.area() == 4 || size == 3 && variant.area() == 9 || size == 4 && variant.area() == 16, "The largest one that fits: " + variant.width() + "x" + variant.height());
+            check(Direction.from3DDataValue(picture.getData()) == Direction.EAST, "It faces the room");
+            a.command("setblock " + wall.getX() + " " + (y + (size - 1) / 2) + " " + (wall.getZ() + size / 2) + " air");
+            a.expect("Without the wall it falls", () -> !a.entities.containsKey(picture.getId()));
+        }
+        OUT.println("  Sizes: " + sizes);
+        summary(a, b);
+    }
+
     static void crypto(String host, int port) throws Exception {
         OUT.println("Encrypted login");
         var asked = new ConcurrentLinkedQueue<String>();

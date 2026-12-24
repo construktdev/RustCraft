@@ -72,7 +72,7 @@ outbound!(PlayOut = "play/clientbound" {
     swing_animation, system_chat, tab_list, take_item_entity, update_attributes,
     pong_response, open_sign_editor, update_recipes, open_book, clear_titles, explode,
     set_passengers, set_entity_link, merchant_offers, mount_screen_open, move_vehicle,
-    map_item_data,
+    map_item_data, level_particles,
 });
 
 inbound!(LoginIn = "login/serverbound" {
@@ -115,6 +115,7 @@ inbound!(PlayIn = "play/serverbound" {
     MovePlayerRot = "move_player_rot",
     MovePlayerStatusOnly = "move_player_status_only",
     MoveVehicle = "move_vehicle",
+    PaddleBoat = "paddle_boat",
     PickItemFromBlock = "pick_item_from_block",
     PingRequest = "ping_request",
     PlayerAbilities = "player_abilities",

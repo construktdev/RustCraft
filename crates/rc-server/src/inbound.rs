@@ -104,6 +104,10 @@ pub enum Inbound {
     Leap(i32),
     /// Opens the window of the mount
     MountWindow,
+    /// Opens the elytra
+    Glide,
+    /// Which oars of a boat move
+    Paddle([bool; 2]),
     Input(u8),
     MoveVehicle {
         pos: [f64; 3],
@@ -148,6 +152,7 @@ pub enum Inbound {
     Use {
         offhand: bool,
         sequence: i32,
+        look: [f32; 2],
     },
 }
 
@@ -247,10 +252,12 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
                 2 => Inbound::Sprint(false),
                 3 => Inbound::Leap(r.varint()?.clamp(0, 100)),
                 5 => Inbound::MountWindow,
+                6 => Inbound::Glide,
                 _ => return Ok(None),
             }
         }
         PlayIn::PlayerInput => Inbound::Input(r.u8()?),
+        PlayIn::PaddleBoat => Inbound::Paddle([r.bool()?, r.bool()?]),
         PlayIn::MoveVehicle => Inbound::MoveVehicle {
             pos: [r.finite_f64()?, r.finite_f64()?, r.finite_f64()?],
             yaw: r.finite_f32()?,
@@ -292,7 +299,9 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
             r.bool()?;
             Inbound::UseOn { offhand, pos, face, cursor, sequence: r.varint()? }
         }
-        PlayIn::UseItem => Inbound::Use { offhand: r.varint()? == 1, sequence: r.varint()? },
+        PlayIn::UseItem => {
+            Inbound::Use { offhand: r.varint()? == 1, sequence: r.varint()?, look: [r.finite_f32()?, r.finite_f32()?] }
+        }
         PlayIn::CustomPayload | PlayIn::PlayerLoaded => return Ok(None),
     }))
 }

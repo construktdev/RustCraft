@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Increase on every incompatible change to these structures.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct RawData {
@@ -35,6 +35,10 @@ pub struct RawData {
     pub fields: BTreeMap<String, (u8, i32)>,
     /// Enchantments by ID
     pub enchantments: Vec<RawEnchantment>,
+    /// Flower, effect and duration of suspicious stews
+    pub stews: Vec<(i32, i32, i32)>,
+    /// Width and height of the paintings by ID
+    pub paintings: Vec<(u8, u8)>,
     /// Status effects by ID
     pub effects: Vec<RawEffect>,
     /// Effects per potion type by ID
@@ -282,6 +286,8 @@ pub enum Condition {
     Biome(Vec<String>),
     /// Leader of a patrol
     Captain,
+    /// Fished out of open water
+    OpenWater,
     Not(Box<Condition>),
     Any(Vec<Condition>),
     All(Vec<Condition>),
@@ -338,6 +344,9 @@ pub enum Entry {
     Table {
         name: String,
         weight: i32,
+        /// Additional weight per point of luck
+        #[serde(default)]
+        quality: i32,
         when: Condition,
         modifiers: Vec<Modifier>,
     },

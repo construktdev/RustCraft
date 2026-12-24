@@ -211,7 +211,7 @@ impl Board<'_> {
     }
 
     /// First cell and width of the crafting grid.
-    fn grid(&self) -> Option<(usize, usize)> {
+    pub fn grid(&self) -> Option<(usize, usize)> {
         match self.kind {
             Kind::Own => Some((1, 2)),
             Kind::Crafting => Some((1, 3)),
@@ -347,7 +347,7 @@ impl Board<'_> {
         }
         if let Some((start, width)) = self.grid() {
             let grid = &self.slots[start..start + width * width];
-            self.slots[0] = self.recipes.find(grid, width);
+            self.slots[0] = self.recipes.make(grid, width);
             if self.slots[0].is_empty() {
                 self.slots[0] = benches::copy_map(self.data, &self.slots[start..start + width * width], &self.bench);
             }
@@ -366,7 +366,8 @@ impl Board<'_> {
             return;
         }
         let Some((start, width)) = self.grid() else { return };
-        for slot in start..start + width * width {
+        let template = crate::crafts::template(&self.slots[start..start + width * width]).map(|cell| start + cell);
+        for slot in (start..start + width * width).filter(|slot| Some(*slot) != template) {
             let item = self.slots[slot].split(1);
             let remainder = self.data.item(item.id).remainder;
             if !item.is_empty() && remainder > 0 {

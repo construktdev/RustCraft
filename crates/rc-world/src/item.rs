@@ -44,6 +44,35 @@ pub struct Potion {
     pub doses: Vec<Dose>,
 }
 
+/// One explosion of a firework
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Star {
+    /// Small ball, large ball, star, creeper, burst
+    pub shape: i32,
+    pub colors: Vec<i32>,
+    pub fades: Vec<i32>,
+    pub trail: bool,
+    pub twinkle: bool,
+}
+
+impl Star {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let shape = r.varint()?;
+        let mut colors = || (0..r.len(MAX_COMPONENTS)?).map(|_| r.i32()).collect::<Result<Vec<i32>>>();
+        Ok(Self { shape, colors: colors()?, fades: colors()?, trail: r.bool()?, twinkle: r.bool()? })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.varint(self.shape);
+        for colors in [&self.colors, &self.fades] {
+            out.varint(colors.len() as i32);
+            colors.iter().for_each(|color| out.extend_from_slice(&color.to_be_bytes()));
+        }
+        out.boolean(self.trail);
+        out.boolean(self.twinkle);
+    }
+}
+
 /// IDs of the components the server evaluates itself.
 struct Ids {
     damage: i32,
@@ -66,6 +95,13 @@ struct Ids {
     map: i32,
     map_goals: i32,
     map_change: i32,
+    charged: i32,
+    rocket: i32,
+    star: i32,
+    ghost: i32,
+    shards: i32,
+    base_color: i32,
+    painting: i32,
 }
 
 fn ids() -> &'static Ids {
@@ -93,6 +129,13 @@ fn ids() -> &'static Ids {
             map: id("minecraft:map_id"),
             map_goals: id("minecraft:map_decorations"),
             map_change: id("minecraft:map_post_processing"),
+            charged: id("minecraft:charged_projectiles"),
+            rocket: id("minecraft:fireworks"),
+            star: id("minecraft:firework_explosion"),
+            ghost: id("minecraft:intangible_projectile"),
+            shards: id("minecraft:pot_decorations"),
+            base_color: id("minecraft:base_color"),
+            painting: id("minecraft:painting/variant"),
         }
     })
 }
@@ -237,10 +280,7 @@ impl ItemStack {
             stack.set_component(ids().dye, Some(color.to_be_bytes().to_vec()));
         }
         if let Some((effect, ticks)) = drop.stew {
-            let mut out = vec![1];
-            out.varint(effect);
-            out.varint(ticks);
-            stack.set_component(ids().stew, Some(out));
+            stack.set_stew(effect, ticks);
         }
         if let Some(level) = drop.omen {
             stack.set_omen(level);
@@ -404,6 +444,13 @@ impl ItemStack {
             .map_while(|_| Some((r.varint().ok()?, r.varint().ok()?)))
             .filter_map(|(id, level)| Some((names?.get(id as usize)?.as_str(), level)))
             .collect()
+    }
+
+    pub fn set_stew(&mut self, effect: i32, ticks: i32) {
+        let mut out = vec![1];
+        out.varint(effect);
+        out.varint(ticks);
+        self.set_component(ids().stew, Some(out));
     }
 
     pub fn enchant(&mut self, enchantment: i32, level: i32) {
@@ -593,7 +640,191 @@ impl ItemStack {
         self.set_component(ids().custom_name, None);
     }
 
+    /// Takes over the potion of another item.
+    pub fn copy_potion(&mut self, from: &Self) {
+        self.set_component(ids().potion, from.component(ids().potion).map(<[u8]>::to_vec));
+    }
+
+    /// Would the next use break it?
+    pub fn fragile(&self) -> bool {
+        let max = data().item(self.id).max_damage;
+        max > 0 && self.damage() >= max - 1 && !self.is_unbreakable()
+    }
+
+    /// Flight duration and explosions of a rocket
+    pub fn rocket(&self) -> (i32, Vec<Star>) {
+        let read = || -> Option<(i32, Vec<Star>)> {
+            let mut r = Reader::new(self.component(ids().rocket)?);
+            let flight = r.varint().ok()?;
+            let stars = (0..r.len(256).ok()?).map(|_| Star::read(&mut r)).collect::<Result<_>>().ok()?;
+            Some((flight, stars))
+        };
+        read().unwrap_or((1, Vec::new()))
+    }
+
+    pub fn set_rocket(&mut self, flight: i32, stars: &[Star]) {
+        let mut out = Vec::new();
+        out.varint(flight);
+        out.varint(stars.len() as i32);
+        stars.iter().for_each(|star| star.write(&mut out));
+        self.set_component(ids().rocket, Some(out));
+    }
+
+    pub fn star(&self) -> Option<Star> {
+        Star::read(&mut Reader::new(self.component(ids().star)?)).ok()
+    }
+
+    pub fn set_star(&mut self, star: &Star) {
+        let mut out = Vec::new();
+        star.write(&mut out);
+        self.set_component(ids().star, Some(out));
+    }
+
+    /// Projectiles that nobody gets back, such as the additional ones of a multishot
+    pub fn is_ghost(&self) -> bool {
+        self.component(ids().ghost).is_some()
+    }
+
+    pub fn set_ghost(&mut self, ghost: bool) {
+        // An empty compound tag, unlike most properties without a value
+        self.set_component(ids().ghost, ghost.then(|| vec![10, 0]));
+    }
+
+    /// What a crossbow is loaded with
+    pub fn charged(&self) -> Vec<Self> {
+        let Some(raw) = self.component(ids().charged) else { return Vec::new() };
+        let mut r = Reader::new(raw);
+        let count = r.len(MAX_COMPONENTS).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Ok((item, whole)) = Self::read_template(&mut r) else { break };
+            out.push(item);
+            // Behind an unknown component it is not clear where the next item begins.
+            if !whole {
+                break;
+            }
+        }
+        out.retain(|item| !item.is_empty());
+        out
+    }
+
+    pub fn set_charged(&mut self, items: &[Self]) {
+        let mut out = Vec::new();
+        out.varint(items.len() as i32);
+        items.iter().for_each(|item| item.write_template(&mut out));
+        self.set_component(ids().charged, (!items.is_empty()).then_some(out));
+    }
+
+    /// Sides of a decorated pot: back, left, right, front
+    pub fn set_shards(&mut self, sides: &[Self; 4]) {
+        let mut out = Vec::new();
+        for side in sides {
+            out.boolean(!side.is_empty());
+            if !side.is_empty() {
+                side.with_count(1).write_template(&mut out);
+            }
+        }
+        self.set_component(ids().shards, Some(out));
+    }
+
+    /// Sides of a decorated pot by item ID: back, left, right, front
+    fn shards(&self) -> Option<[Option<i32>; 4]> {
+        let mut r = Reader::new(self.component(ids().shards)?);
+        let mut sides = [None; 4];
+        for side in &mut sides {
+            if r.bool().ok()? {
+                *side = Some(Self::read_template(&mut r).ok()?.0.id);
+            }
+        }
+        Some(sides)
+    }
+
+    /// What a block remembers of the item it was placed with: patterns of a banner or sides of a pot
+    pub fn imprint(&self) -> Option<Compound> {
+        let game = data();
+        if let Some(sides) = self.shards() {
+            let mut sherds = Compound::new();
+            for (key, id) in SIDES.iter().zip(sides) {
+                if let Some(id) = id {
+                    sherds.put(key, Compound::new().with("id", &*game.item(id).name));
+                }
+            }
+            return Some(Compound::new().with("sherds", sherds));
+        }
+        let names = game.registry("minecraft:banner_pattern");
+        let layers = self.patterns().filter(|layers| !layers.is_empty())?.into_iter().filter_map(|(pattern, color)| {
+            let color = DYE_NAMES.get(color as usize)?;
+            Some(Compound::new().with("pattern", names.get(pattern as usize)?.as_str()).with("color", *color).into())
+        });
+        let mut tag = Compound::new().with("patterns", layers.collect::<Vec<Nbt>>());
+        if let Some(name) = self.component(ids().custom_name) {
+            tag.put("CustomName", Nbt::read_network(&mut Reader::new(name)).ok()??);
+        }
+        Some(tag)
+    }
+
+    /// Gives an item back what its block remembered.
+    pub fn restore_imprint(&mut self, tag: &Compound) {
+        let game = data();
+        if let Some(sherds) = tag.compound("sherds") {
+            let side = |key: &&str| {
+                let id = sherds.compound(key).and_then(|side| side.string("id")).or_else(|| sherds.string(key));
+                id.and_then(|name| game.item_id(name)).map_or(Self::EMPTY, |id| Self::new(id, 1))
+            };
+            self.set_shards(&SIDES.each_ref().map(side));
+        }
+        let layer = |layer: &Nbt| {
+            let Nbt::Compound(layer) = layer else { return None };
+            let color = DYE_NAMES.iter().position(|name| Some(*name) == layer.string("color"))?;
+            Some((game.registry_id("minecraft:banner_pattern", layer.string("pattern")?)?, color as i32))
+        };
+        if let Some(layers) = tag.list("patterns") {
+            self.set_patterns(&layers.iter().filter_map(layer).collect::<Vec<_>>());
+        }
+        if let Some(name) = tag.get("CustomName") {
+            let mut out = Vec::new();
+            name.write_network(&mut out);
+            self.set_component(ids().custom_name, Some(out));
+        }
+    }
+
+    /// Background of a decorated shield
+    pub fn set_base_color(&mut self, color: i32) {
+        let mut out = Vec::new();
+        out.varint(color);
+        self.set_component(ids().base_color, Some(out));
+    }
+
+    /// The picture a painting shows, `None` if it is chosen when hanging it up
+    pub fn painting(&self) -> Option<i32> {
+        Reader::new(self.component(ids().painting)?).varint().ok().filter(|id| *id > 0).map(|id| id - 1)
+    }
+
+    /// How often a written book was copied, 0 = original
+    pub fn generation(&self) -> Option<i32> {
+        let raw = self.component(ids().book)?;
+        Reader::new(&raw[generation_at(raw)?..]).varint().ok()
+    }
+
+    /// Turns a written book into a copy of itself.
+    pub fn age_book(&mut self) {
+        let Some(raw) = self.component(ids().book) else { return };
+        let (Some(at), Some(old)) = (generation_at(raw), self.generation()) else { return };
+        let mut out = raw.to_vec();
+        // Generations go up to 3 and therefore always take one byte.
+        out[at] = (old + 1).clamp(0, 3) as u8;
+        self.set_component(ids().book, Some(out));
+    }
+
     /// Color of dyed leather
+    pub fn dye(&self) -> Option<i32> {
+        Reader::new(self.component(ids().dye)?).i32().ok()
+    }
+
+    pub fn set_dye(&mut self, color: i32) {
+        self.set_component(ids().dye, Some(color.to_be_bytes().to_vec()));
+    }
+
     pub fn is_dyed(&self) -> bool {
         self.component(ids().dye).is_some()
     }
@@ -649,6 +880,41 @@ impl ItemStack {
         }
         out.varint(self.count);
         out.varint(self.id);
+        self.write_patch(out);
+    }
+
+    /// Form in which an item is nested in a component of another
+    fn write_template(&self, out: &mut Vec<u8>) {
+        out.varint(self.id);
+        out.varint(self.count);
+        self.write_patch(out);
+    }
+
+    /// Reads a nested item. The length of unknown components is not known, so they end the item, and
+    /// the second value is `false`.
+    fn read_template(r: &mut Reader<'_>) -> Result<(Self, bool)> {
+        let (id, count) = (r.varint()?, r.varint()?);
+        if id < 0 || id as usize >= data().items.len() {
+            return Err(DecodeError::Invalid("Item-ID"));
+        }
+        let mut item = Self::new(id, count);
+        let (add, remove) = (r.len(MAX_COMPONENTS)?, r.len(MAX_COMPONENTS)?);
+        for _ in 0..add {
+            let kind = r.varint()?;
+            let mut start = r.clone();
+            if skip_component(kind, r).is_none() {
+                return Ok((item, false));
+            }
+            let raw = start.take(start.remaining() - r.remaining())?;
+            item.set_component(kind, Some(raw.to_vec()));
+        }
+        for _ in 0..remove {
+            r.varint()?;
+        }
+        Ok((item, true))
+    }
+
+    fn write_patch(&self, out: &mut Vec<u8>) {
         match &self.components {
             None => {
                 out.varint(0);
@@ -779,6 +1045,74 @@ impl ItemStack {
         self.set_damage(damage);
         false
     }
+}
+
+/// Sides of a decorated pot in files, in the order of the network
+const SIDES: [&str; 4] = ["back", "left", "right", "front"];
+
+/// Names of the dye colors by number
+pub const DYE_NAMES: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+
+/// Position of the generation in a written book, behind title and author
+fn generation_at(raw: &[u8]) -> Option<usize> {
+    let mut r = Reader::new(raw);
+    r.string(32).ok()?;
+    if r.bool().ok()? {
+        r.string(32).ok()?;
+    }
+    r.string(32767).ok()?;
+    Some(raw.len() - r.remaining())
+}
+
+/// Moves past a component that projectiles commonly have. `None` for all others.
+fn skip_component(kind: i32, r: &mut Reader<'_>) -> Option<()> {
+    let ids = ids();
+    match kind {
+        _ if kind == ids.ghost => {
+            Nbt::read_network(r).ok()?;
+        }
+        _ if kind == ids.rocket => {
+            r.varint().ok()?;
+            for _ in 0..r.len(256).ok()? {
+                Star::read(r).ok()?;
+            }
+        }
+        _ if kind == ids.custom_name || kind == ids.title => _ = Nbt::read_network(r).ok()?,
+        _ if kind == ids.potion => {
+            if r.bool().ok()? {
+                r.varint().ok()?;
+            }
+            if r.bool().ok()? {
+                r.i32().ok()?;
+            }
+            // Self-mixed potions are too intricate.
+            if r.varint().ok()? != 0 {
+                return None;
+            }
+            if r.bool().ok()? {
+                r.string(32767).ok()?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 fn read_raw(raw: &[u8]) -> Result<Components> {

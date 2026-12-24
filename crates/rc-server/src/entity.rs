@@ -152,18 +152,35 @@ impl Entity {
                 None => match missile.bolt {
                     None => meta.item(8, &missile.item),
                     Some(Bolt::Skull { charged }) => meta.boolean(8, charged),
-                    Some(Bolt::Breath) => meta,
+                    Some(Bolt::Breath | Bolt::Gust) => meta,
+                    Some(Bolt::Float(float)) => {
+                        meta.varint(8, float.hooked.map_or(0, |id| id + 1)).boolean(9, float.nibble > 0)
+                    }
+                    Some(Bolt::Rocket { rider, aimed, .. }) => {
+                        meta.item(8, &missile.item).raw(9, 19, rider.map_or(0, |id| id + 1)).boolean(10, aimed)
+                    }
                 },
                 Some(arrow) => {
                     let fire = u8::from(arrow.fire && arrow.stuck.is_none());
-                    meta.byte(0, fire).byte(8, u8::from(arrow.critical)).boolean(10, arrow.stuck.is_some())
+                    let meta = meta.byte(0, fire).byte(8, u8::from(arrow.critical)).byte(9, arrow.pierce);
+                    let meta = meta.boolean(10, arrow.stuck.is_some());
+                    match arrow.trident {
+                        Some(trident) => {
+                            meta.byte(11, trident.loyalty).boolean(12, !missile.item.enchantments().is_empty())
+                        }
+                        // Tipped arrows shimmer in the color of their potion.
+                        None => match missile.item.potion() {
+                            Some(potion) => meta.varint(11, crate::missiles::blend(&potion)),
+                            None => meta,
+                        },
+                    }
                 }
             },
         }
         .finish()
     }
 
-    /// File form. Projectiles do not survive unloading.
+    /// File form. Except for tridents, projectiles do not survive unloading.
     fn to_nbt(&self) -> Option<Nbt> {
         let doubles = |v: [f64; 3]| v.into_iter().map(Nbt::Double).collect::<Vec<_>>();
         let tag = Compound::new()
@@ -184,7 +201,16 @@ impl Entity {
             Kind::Mob(mob) if !mob.alive() => return None,
             Kind::Mob(mob) => mob.store(tag.with("id", format!("minecraft:{}", mob.species.name).as_str())),
             Kind::Prop(prop) => prop.store(tag, self.pos)?,
-            Kind::Missile(_) => return None,
+            // Nobody wants to lose their trident.
+            Kind::Missile(missile) => {
+                let arrow = missile.arrow.as_ref()?;
+                let trident = arrow.trident?;
+                tag.with("id", "minecraft:trident")
+                    .with("item", missile.item.to_nbt())
+                    .with("pickup", if arrow.keep { 1i8 } else { 2 })
+                    .with("DealtDamage", trident.spent)
+                    .with("Owner", crate::tame::uuid_nbt(trident.owner))
+            }
         };
         Some(Nbt::Compound(tag))
     }
@@ -250,6 +276,12 @@ impl Server {
         self.part(index);
         let Some(entity) = self.entities.slots.get_mut(index).and_then(Option::take) else { return };
         self.entities.free.push(index);
+        if let Kind::Missile(missile) = &entity.kind
+            && matches!(missile.bolt, Some(Bolt::Float(_)))
+            && let Some(player) = self.players.by_entity(missile.owner).and_then(|pid| self.players.get_mut(pid))
+        {
+            player.hook = None;
+        }
         self.entities.ids.remove(&entity.id);
         if matches!(&entity.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon") {
             (1..=PARTS).for_each(|part| _ = self.entities.ids.remove(&(entity.id + part)));
@@ -614,9 +646,12 @@ impl Server {
         let Some(entity) = self.entities.get(index) else { return };
         let packet = self.sync_packet(entity.id, entity.pos, entity.yaw, entity.pitch, entity.ground);
         let motion = packets::motion(entity.id, entity.velocity);
-        let cell = entity.cell;
+        let (cell, rowed) = (entity.cell, self.rower(entity).is_some());
         self.tracker.emit(cell, &packet);
-        self.tracker.emit(cell, &motion);
+        // Whoever rows would be braked by it.
+        if !rowed {
+            self.tracker.emit(cell, &motion);
+        }
         if let Some(entity) = self.entities.get_mut(index) {
             entity.relay = relay;
         }
@@ -692,6 +727,10 @@ impl Server {
                     Kind::Falling { state, start }
                 }
                 Some("minecraft:tnt") => Kind::Tnt { fuse: tag.int("fuse").unwrap_or(80).max(1) as i32, owner: None },
+                Some("minecraft:trident") => match Missile::restore(tag) {
+                    Some(missile) => Kind::Missile(Box::new(missile)),
+                    None => continue,
+                },
                 Some(_) if let Some(prop) = Prop::restore(tag) => Kind::Prop(Box::new(prop)),
                 Some(name) => {
                     let Some(species) = species::by_name(name) else { continue };

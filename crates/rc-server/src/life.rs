@@ -5,6 +5,7 @@ use rc_world::ChunkPos;
 use rc_world::chunk::{MAX_Y, MIN_Y};
 
 use crate::blocks::{Hazard, face_of, opposite, step};
+use crate::entity::Kind;
 use crate::inventory::ARMOR;
 use crate::level::DAY;
 use crate::motion::Aabb;
@@ -16,6 +17,7 @@ use crate::world::Pid;
 /// The average number of blocks per tick someone may move.
 const WALK: f64 = 0.75;
 const FLY: f64 = 2.6;
+const GLIDE: f64 = 4.0;
 
 impl Server {
     pub fn tick_player(&mut self, pid: Pid) {
@@ -28,8 +30,16 @@ impl Server {
         let allowed = self.config.settings.chat.messages_per_ten_seconds.max(1) as f32;
         player.chat_credit = (player.chat_credit + allowed / 200.0).min(allowed);
         let rate = if player.flying || player.mode == GameMode::Spectator { FLY } else { WALK };
+        let vehicle = player.vehicle.and_then(|id| self.entities.get(self.entities.by_id(id)?));
         // Mounts are faster than their riders.
-        let rate = if player.vehicle.is_some() { rate.max(1.6) } else { rate };
+        let rate = match () {
+            // Boats glide over ice faster than anything else.
+            () if vehicle.is_some_and(|v| matches!(v.kind, Kind::Prop(_))) => rate.max(GLIDE),
+            () if vehicle.is_some() => rate.max(1.6),
+            // Out of a dive, elytra are a lot faster.
+            () if player.soar.gliding > 0 => rate.max(GLIDE),
+            () => rate,
+        };
         let rate = rate * player.affected("movement_speed", 1.0).max(1.0);
         player.budget = (player.budget + rate).min(rate * 40.0);
         if let Some((_, at)) = player.teleport
@@ -38,6 +48,10 @@ impl Server {
             // The confirmation did not arrive, perhaps the client was still loading.
             let (pos, yaw, pitch) = (player.pos, player.yaw, player.pitch);
             self.teleport(pid, pos, yaw, pitch);
+        }
+        if self.is_alive(pid) {
+            self.tick_glide(pid);
+            self.tick_spin(pid);
         }
         self.update_pose(pid);
         if self.is_alive(pid) {
@@ -67,6 +81,8 @@ impl Server {
             () if player.sleeping.is_some() => Pose::Sleeping,
             () if player.mode == GameMode::Spectator || player.flying => Pose::Standing,
             () if player.sprinting && self.eyes_in_water(pid) => Pose::Swimming,
+            () if player.soar.gliding > 0 => Pose::Gliding,
+            () if player.soar.spin.is_some() => Pose::Spinning,
             () if player.sneaking => Pose::Sneaking,
             () => Pose::Standing,
         };

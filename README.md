@@ -47,11 +47,12 @@ If you open the server to others, the
 | **World** | Vanilla seeds: the same seed gives the same Overworld as in the game, including biomes, caves, ores, plants and structures such as villages, mineshafts, strongholds, ocean monuments and woodland mansions; flat worlds; sky and block light; storage in the game's region format |
 | **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, ender dragon (through `/summon`), elder guardian and evoker |
 | **Maps** | Drawing while held, with players, banners and item frames as markers; enlarging, locking and copying in the cartography table or crafting grid; explorer maps from chests and cartographers that lead to the real structure; `/locate` |
-| **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, armor stands and item frames, placed by hand and, where they belong, in generated structures |
+| **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, boats and rafts, also with a chest, armor stands, item frames and paintings; carts and stands also appear in generated structures |
 | **Survival** | Mining with tools and enchantments, loot tables, hunger, healing, fall damage, drowning, fire, lava, beds, death and respawning, experience |
-| **Crafting** | 1185 crafting recipes, crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes |
+| **Crafting** | 1185 crafting recipes and all with rules of their own, such as dyeing, repairing, fireworks, tipped arrows and copying banners or books; crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes |
 | **Workstations** | Stonecutter, smithing table with armor trims, loom, anvil, grindstone, enchanting table with bookshelves, brewing stand, beacon, lectern with books, cauldron; each one gives a villager its profession |
-| **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, snowballs, ender pearls, splash potions, TNT |
+| **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, crossbows, tridents with all their enchantments, snowballs, ender pearls, wind charges, splash and lingering potions, totem of undying, TNT |
+| **Flying and fishing** | Elytra with firework rockets, colorful fireworks, fishing rods with the catch of the game including treasure in open water |
 | **Effects** | Status effects from food, potions, arrows and `/effect`, including their modifiers |
 | **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, time of day, weather |
 | **Administration** | 43 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
@@ -256,9 +257,9 @@ building. Only Windows 11 has been tested so far.
 - **Workstations:** the enchanting table follows the rules of the game but rolls its own offers. Rain and dripstone do
   not fill cauldrons.
 - **Decorative only:** campfire, flower pot, sponge, note block, jukebox, chiseled bookshelf, respawn anchor and beehive.
-- **Items without effect:** crossbow, trident, fishing rod, fireworks, wind charges, lingering potions, elytra, totem of
-  undying, boats and paintings. Recipes with special rules are also missing, such as dyeing armor and
-  repairing in the crafting grid.
+- **Boats** cannot be leashed and ignore bubble columns.
+- **Lightning** only comes from tridents and `/summon`, not from thunderstorms. It hurts and ignites creatures, but sets
+  no blocks on fire and transforms nobody.
 - **Simplified:** experience goes directly to players instead of through orbs, copper does not age, and advancements and
   statistics are not tracked.
 - **Chat without signatures.** On joining, the game points out that messages cannot be verified.

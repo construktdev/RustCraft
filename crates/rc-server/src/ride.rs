@@ -20,7 +20,10 @@ const MAX_STRIDE: f64 = 10.0;
 /// Number of seats
 fn seats(entity: &Entity) -> usize {
     match &entity.kind {
-        Kind::Prop(prop) => usize::from(matches!(**prop, Prop::Cart(_) | Prop::Cushion(_))),
+        Kind::Prop(prop) => match &**prop {
+            Prop::Boat(boat) => boat.seats(),
+            other => usize::from(matches!(other, Prop::Cart(_) | Prop::Cushion(_))),
+        },
         Kind::Mob(mob) => match mob.species.name {
             "camel" | "camel_husk" => 2,
             "happy_ghast" => 4,
@@ -32,9 +35,14 @@ fn seats(entity: &Entity) -> usize {
 
 /// Seat relative to the feet: to the side, up and forward
 fn seat(entity: &Entity, place: usize) -> [f64; 3] {
-    let Kind::Mob(mob) = &entity.kind else {
-        let low = matches!(&entity.kind, Kind::Prop(prop) if matches!(**prop, Prop::Cart(_)));
-        return [0.0, if low { 0.1875 } else { 0.25 }, 0.0];
+    let mob = match &entity.kind {
+        Kind::Mob(mob) => mob,
+        Kind::Prop(prop) => match &**prop {
+            Prop::Boat(boat) => return boat.seat(place, entity.riders.len()),
+            Prop::Cart(_) => return [0.0, 0.1875, 0.0],
+            _ => return [0.0, 0.25, 0.0],
+        },
+        _ => return [0.0; 3],
     };
     let [x, y, z] = match mob.species.name {
         "horse" => [0.0, 1.44375, 0.0],
@@ -149,13 +157,14 @@ impl Server {
         seated
     }
 
-    /// Whoever sat in a minecart when it was saved gets back in.
+    /// Whoever sat in a minecart or a boat when it was saved gets back in.
     pub fn resume_ride(&mut self, index: usize) {
         let Some(entity) = self.entities.get(index) else { return };
         let (id, body) = (entity.id, entity.body().grown([0.5, 1.0, 0.5]));
         let cart = self.props_near(body).find(|i| {
             self.entities.get(*i).is_some_and(|e| {
-                e.riders.is_empty() && matches!(&e.kind, Kind::Prop(prop) if matches!(**prop, Prop::Cart(_)))
+                let holds = matches!(&e.kind, Kind::Prop(prop) if matches!(**prop, Prop::Cart(_) | Prop::Boat(_)));
+                holds && e.riders.len() < seats(e)
             })
         });
         if let Some(cart) = cart.and_then(|i| self.entities.get(i)).map(|e| e.id) {
@@ -263,6 +272,7 @@ impl Server {
         if entity.riders.len() != before {
             self.tracker.emit(entity.cell, &packets::passengers(id, &entity.riders));
         }
+        let boat = matches!(&entity.kind, Kind::Prop(prop) if matches!(**prop, Prop::Boat(_)));
         for (place, rider) in entity.riders.clone().into_iter().enumerate() {
             let mut at = seat_at(entity, place);
             if let Some(pid) = self.players.by_entity(rider) {
@@ -276,6 +286,9 @@ impl Server {
                 if let Kind::Mob(mob) = &mut found.kind {
                     at[1] -= sinks(mob);
                     mob.fall = 0.0;
+                    if boat {
+                        (found.yaw, mob.head) = (entity.yaw, entity.yaw);
+                    }
                 }
                 (found.pos, found.velocity) = (at, [0.0; 3]);
                 self.rehome(index, &mut found);
@@ -288,11 +301,11 @@ impl Server {
     pub fn move_vehicle(&mut self, pid: Pid, to: [f64; 3], look: [f32; 2], ground: bool) {
         let Some(index) = self.players[pid].vehicle.and_then(|id| self.entities.by_id(id)) else { return };
         let Some(mut entity) = self.entities.take(index) else { return };
-        let Kind::Mob(mob) = &entity.kind else {
-            self.entities.put(index, entity);
-            return;
+        let (steers, step) = match &entity.kind {
+            Kind::Mob(mob) => (self.driver(&entity.riders, mob), mob.species.step.max(1.0) + 0.2),
+            _ => (self.rower(&entity), 0.0),
         };
-        if self.driver(&entity.riders, mob) != Some(pid) {
+        if steers != Some(pid) {
             self.entities.put(index, entity);
             return;
         }
@@ -304,7 +317,7 @@ impl Server {
         player.budget -= across;
         let hasty = player.budget < 0.0 || across > MAX_STRIDE || delta[1].abs() > MAX_STRIDE * 4.0;
         let stuck = self.world.collides(slim(entity.pos));
-        let moved = self.world.walk(slim(entity.pos), delta, mob.species.step.max(1.0) + 0.2);
+        let moved = self.world.walk(slim(entity.pos), delta, step);
         let off = (delta[0] - moved[0]).hypot(delta[2] - moved[2]);
         let through = !stuck && (off > 0.25 || self.world.collides(slim(to)));
         if hasty || through || to.iter().any(|v| v.abs() > 3.0e7) {
@@ -319,7 +332,7 @@ impl Server {
             entity.pos = to;
             (entity.yaw, entity.pitch) = (look[0].rem_euclid(360.0), look[1].clamp(-90.0, 90.0));
             entity.ground = ground;
-            entity.velocity = delta;
+            entity.velocity = if matches!(entity.kind, Kind::Mob(_)) { delta } else { [0.0; 3] };
             self.rehome(index, &mut entity);
             self.carry(&mut entity);
             self.players[pid].active = self.world.tick;
@@ -442,10 +455,7 @@ impl Server {
     /// Contents of a minecart or the saddlebags of an animal, as its window shows them
     pub fn luggage(&self, id: i32) -> Option<Vec<ItemStack>> {
         match &self.entities.get(self.entities.by_id(id)?)?.kind {
-            Kind::Prop(prop) => match &**prop {
-                Prop::Cart(cart) => Some(cart.items.clone()),
-                _ => None,
-            },
+            Kind::Prop(prop) => prop.hull().map(|cart| cart.items.clone()),
             Kind::Mob(mob) => {
                 let gear = [&mob.bond.saddle, &mob.bond.armor].into_iter();
                 mob.alive().then(|| gear.chain(&mob.bond.bags).cloned().collect())
@@ -460,7 +470,7 @@ impl Server {
         let (cell, pos) = (entity.cell, entity.pos);
         match &mut entity.kind {
             Kind::Prop(prop) => {
-                if let Prop::Cart(cart) = &mut **prop
+                if let Some(cart) = prop.hull_mut()
                     && let Some(place) = cart.items.get_mut(slot)
                 {
                     *place = item;

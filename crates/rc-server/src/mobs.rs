@@ -1328,9 +1328,7 @@ impl Server {
             damage: (2.0 + f64::from(difficulty) * 0.11 + sway).max(0.5),
             punch: 0,
             fire: mob.fire > 0,
-            critical: false,
-            keep: false,
-            stuck: None,
+            ..Arrow::default()
         };
         self.hurl(entity.id, "arrow", item, from, aim, (1.6, f64::from(14 - difficulty * 4)), Some(arrow));
         let pitch = 1.0 / (self.rng.f32() * 0.4 + 0.8);

@@ -71,7 +71,13 @@ impl Recipes {
         Self { data, index, smelting }
     }
 
-    /// Result of a crafting grid of this width.
+    /// Result of a crafting grid of this width, including the recipes with rules of their own.
+    pub fn make(&self, grid: &[ItemStack], width: usize) -> ItemStack {
+        let plain = self.find(grid, width);
+        if plain.is_empty() { crate::crafts::special(self.data, grid, width) } else { plain }
+    }
+
+    /// Result of an ordinary recipe
     pub fn find(&self, grid: &[ItemStack], width: usize) -> ItemStack {
         let Some(first) = grid.iter().find(|i| !i.is_empty()) else { return ItemStack::EMPTY };
         let candidates = self.index.get(&first.id).map_or(&[][..], Vec::as_slice);

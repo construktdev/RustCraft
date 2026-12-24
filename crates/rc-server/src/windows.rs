@@ -290,7 +290,7 @@ impl Server {
         player.shown[slot] = item.clone();
         player.items[slot] = item;
         if slot < ARMOR {
-            player.items[0] = self.recipes.find(&player.items[1..5], 2);
+            player.items[0] = self.recipes.make(&player.items[1..5], 2);
         }
     }
 
@@ -392,10 +392,15 @@ impl Server {
             self.entities.put(index, entity);
         }
         let Some(entity) = self.entities.get(index) else { return };
+        let title;
         let (kind, title) = match &entity.kind {
             Holder::Prop(prop) => match &**prop {
                 Prop::Cart(cart) if cart.load == Load::Chest => (Kind::Chest(3), "entity.minecraft.chest_minecart"),
                 Prop::Cart(cart) if cart.load == Load::Hopper => (Kind::Hopper, "entity.minecraft.hopper_minecart"),
+                Prop::Boat(boat) if boat.hull.load == Load::Chest => {
+                    title = format!("entity.minecraft.{}", boat.name());
+                    (Kind::Chest(3), title.as_str())
+                }
                 _ => return,
             },
             Holder::Mob(mob) => {

@@ -10,6 +10,7 @@ use rc_world::{ChunkPos, ItemStack};
 use rustc_hash::FxHashMap;
 
 use crate::effects::Effects;
+use crate::flight::Soar;
 use crate::inbound::ClientSettings;
 use crate::inventory::{ARMOR, Drag, HOTBAR, MAIN, OFFHAND, SLOTS, Window};
 use crate::link::{Link, Outbox};
@@ -71,8 +72,10 @@ impl GameMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pose {
     Standing = 0,
+    Gliding = 1,
     Sleeping = 2,
     Swimming = 3,
+    Spinning = 4,
     Sneaking = 5,
     Dying = 7,
 }
@@ -82,7 +85,7 @@ impl Pose {
         match self {
             Self::Standing => 1.8,
             Self::Sneaking => 1.5,
-            Self::Swimming => 0.6,
+            Self::Swimming | Self::Gliding | Self::Spinning => 0.6,
             Self::Sleeping | Self::Dying => 0.2,
         }
     }
@@ -91,7 +94,7 @@ impl Pose {
         match self {
             Self::Standing => 1.62,
             Self::Sneaking => 1.27,
-            Self::Swimming => 0.4,
+            Self::Swimming | Self::Gliding | Self::Spinning => 0.4,
             Self::Sleeping | Self::Dying => 0.2,
         }
     }
@@ -190,6 +193,9 @@ pub struct Player {
     pub sprinting: bool,
     /// Entity this player sits on
     pub vehicle: Option<i32>,
+    pub soar: Soar,
+    /// Float of the fishing rod they cast
+    pub hook: Option<i32>,
     /// Movement keys held down: forward, back, left, right, jump, sneak, sprint
     pub keys: u8,
     pub pose: Pose,
@@ -286,6 +292,8 @@ impl Player {
             sneaking: false,
             sprinting: false,
             vehicle: None,
+            soar: Soar::default(),
+            hook: None,
             keys: 0,
             pose: Pose::Standing,
             sleeping: None,
@@ -393,7 +401,7 @@ impl Player {
         item.enchantments().iter().find(|(n, _)| rc_data::short(n) == name).map_or(0, |(_, level)| *level)
     }
 
-    /// Visible flags: fire, sneaking, sprinting, swimming, invisible, glowing.
+    /// Visible flags: fire, sneaking, sprinting, swimming, invisible, glowing, gliding.
     pub fn visible_flags(&self) -> u8 {
         u8::from(self.fire > 0)
             | u8::from(self.sneaking) << 1
@@ -401,6 +409,14 @@ impl Player {
             | u8::from(self.pose == Pose::Swimming) << 4
             | u8::from(self.effects.level("invisibility") > 0) << 5
             | u8::from(self.effects.level("glowing") > 0) << 6
+            | u8::from(self.soar.gliding > 0) << 7
+    }
+
+    /// What the hands do. Bit 0 = active, bit 1 = off hand, bit 2 = spin attack
+    pub fn hand_flags(&self) -> u8 {
+        let held = self.blocking.or(self.drawing).map(|(_, offhand)| offhand);
+        let hand = self.consuming.map(|c| c.offhand).or(held);
+        hand.map_or(0, |offhand| 1 | u8::from(offhand) << 1) | u8::from(self.soar.spin.is_some()) << 2
     }
 
     /// Everything others need to know about the appearance.

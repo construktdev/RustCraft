@@ -20,6 +20,9 @@ pub struct LootContext<'a> {
     pub look: &'a str,
     pub biome: &'a str,
     pub captain: bool,
+    /// Whoever fishes in open water also finds treasure.
+    pub open_water: bool,
+    pub luck: i32,
 }
 
 /// A rolled stack including its special features
@@ -129,7 +132,8 @@ fn expand<'a>(
         Entry::Empty { weight, when } | Entry::Item { weight, when, .. } | Entry::Table { weight, when, .. } => {
             let hit = test(data, when, context, rng);
             if hit {
-                out.push((entry, *weight));
+                let bonus = if let Entry::Table { quality, .. } = entry { quality * context.luck } else { 0 };
+                out.push((entry, (weight + bonus).max(0)));
             }
             hit
         }
@@ -171,6 +175,7 @@ fn test(data: &GameData, condition: &Condition, context: &LootContext<'_>, rng: 
         Condition::Size(min, max) => (*min..=*max).contains(&context.size),
         Condition::Look(look) => context.look == look,
         Condition::Captain => context.captain,
+        Condition::OpenWater => context.open_water,
         Condition::Biome(names) => names.iter().any(|name| crate::short(name) == crate::short(context.biome)),
         Condition::Not(inner) => !test(data, inner, context, rng),
         Condition::Any(list) => list.iter().any(|c| test(data, c, context, rng)),
@@ -280,14 +285,15 @@ pub const DYES: [i32; 16] = [
 ];
 
 /// Mixes colors the way leather takes them on: the average, but no darker than its parts.
-fn mix(colors: &[i32]) -> i32 {
+pub fn mix(colors: &[i32]) -> i32 {
     let count = colors.len().max(1) as i32;
     let parts = |color: i32| [color >> 16 & 0xFF, color >> 8 & 0xFF, color & 0xFF];
     let brightest = |color: [i32; 3]| color.into_iter().max().unwrap_or(0);
     let sum = colors.iter().fold([0; 3], |sum: [i32; 3], c| std::array::from_fn(|i| sum[i] + parts(*c)[i]));
     let mean = sum.map(|v| v / count);
-    let wanted = colors.iter().map(|c| brightest(parts(*c))).sum::<i32>() / count;
-    mean.iter().fold(0, |out, v| out << 8 | (v * wanted / brightest(mean).max(1)).min(255))
+    let wanted = colors.iter().map(|c| brightest(parts(*c))).sum::<i32>() as f32 / count as f32;
+    let shown = brightest(mean).max(1) as f32;
+    mean.iter().fold(0, |out, v| out << 8 | ((*v as f32 * wanted / shown) as i32).min(255))
 }
 
 fn binomial(n: i32, p: f32, rng: &mut Rng) -> i32 {

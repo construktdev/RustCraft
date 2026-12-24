@@ -6,9 +6,11 @@ use rc_protocol::{BlockPos, Compound, Nbt, Text};
 use rc_world::ItemStack;
 use rc_world::chunk::{MAX_Y, MIN_Y};
 
+use crate::clouds::Cloud;
 use crate::combat::Mark;
 use crate::effects::Effect;
 use crate::entity::{Entity, Kind};
+use crate::fishing::Float;
 use crate::missiles::Missile;
 use crate::mobs::{Creature, Foe, Mob, block_at, distance, facing, turn};
 use crate::motion::Aabb;
@@ -32,12 +34,18 @@ const AUDIENCE: f64 = 100.0;
 pub const PARTS: i32 = 8;
 
 /// Special projectiles without an item
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bolt {
     /// Skull of the wither, the blue ones are slower
     Skull { charged: bool },
     /// Fireball of the dragon
     Breath,
+    /// Wind charge
+    Gust,
+    /// Firework rocket: ticks until it goes off, who is pulled along by it, and whether it was aimed
+    Rocket { fuse: u32, rider: Option<i32>, aimed: bool },
+    /// Float of a fishing rod
+    Float(Float),
 }
 
 /// State of bosses and spellcasters. Everyone else never uses it.
@@ -358,19 +366,31 @@ impl Server {
         let block = self.world.raycast(entity.pos, aim, speed, Aim::Solid);
         let reach = block.as_ref().map_or(speed, |hit| hit.distance);
         // The shooter does not hit itself.
-        let victim = self.struck(entity.pos, aim, reach, owner, 0);
+        let victim = self.struck(entity.pos, aim, reach, owner, 0, &[]);
         if victim.is_some() || block.is_some() {
             let way = victim.as_ref().map_or(reach, |(_, away)| *away);
-            let at = std::array::from_fn(|i| entity.pos[i] + aim[i] * way);
-            self.burst(at, bolt, owner, victim.map(|(mark, _)| mark));
+            let at: [f64; 3] = std::array::from_fn(|i| entity.pos[i] + aim[i] * way);
+            let victim = victim.map(|(mark, _)| mark);
+            if bolt == Bolt::Gust {
+                // It bursts slightly in front of the wall, otherwise the wall would take the brunt.
+                let out = block.filter(|_| victim.is_none()).map_or([0, 0, 0], |hit| {
+                    let next = crate::blocks::step(BlockPos::new(0, 0, 0), hit.face);
+                    [next.x, next.y, next.z]
+                });
+                self.gust(std::array::from_fn(|i| at[i] + f64::from(out[i]) * 0.25), owner, victim);
+            } else {
+                self.burst(at, bolt, owner, victim);
+            }
             return false;
         }
         entity.pos = std::array::from_fn(|i| entity.pos[i] + entity.velocity[i]);
         if !self.world.is_loaded(rc_world::ChunkPos::at(entity.pos[0], entity.pos[2])) {
             return false;
         }
-        let drag = if bolt == (Bolt::Skull { charged: true }) { 0.73 } else { 0.95 };
-        entity.velocity = std::array::from_fn(|i| (entity.velocity[i] + aim[i] * 0.1) * drag);
+        if bolt != Bolt::Gust {
+            let drag = if bolt == (Bolt::Skull { charged: true }) { 0.73 } else { 0.95 };
+            entity.velocity = std::array::from_fn(|i| (entity.velocity[i] + aim[i] * 0.1) * drag);
+        }
         self.rehome(index, entity);
         true
     }
@@ -379,7 +399,7 @@ impl Server {
         let name = if bolt == Bolt::Breath { "ender_dragon" } else { "wither" };
         let foe = Foe { id: owner, pos: at, name };
         if bolt == Bolt::Breath {
-            self.spawn_prop(Prop::Cloud { radius: 3.0, left: 600, owner }, at, 0.0);
+            self.spawn_prop(Prop::Cloud(Cloud::breath(owner)), at, 0.0);
             self.sound("entity.dragon_fireball.explode", sound::HOSTILE, at, 1.0, 1.0);
             return;
         }
@@ -405,28 +425,6 @@ impl Server {
             shooter.health = (shooter.health + 5.0).min(shooter.max_health());
         }
         self.blast(at, 1.0, None, self.level.rules.mob_griefing, Some(foe));
-    }
-
-    /// The breath of the dragon lingers. `false` once it has dispersed.
-    pub fn smolder(&mut self, entity: &mut Entity) -> bool {
-        let Kind::Prop(prop) = &mut entity.kind else { return false };
-        let Prop::Cloud { radius, left, owner } = &mut **prop else { return false };
-        *left -= 1;
-        *radius += 4.0 / 600.0;
-        let (radius, left, owner) = (*radius, *left, *owner);
-        if left % 20 == 0 {
-            let meta = entity.metadata();
-            self.tracker.emit(entity.cell, &meta);
-            let foe = Foe { id: owner, pos: entity.pos, name: "ender_dragon" };
-            let area = Aabb::standing(entity.pos, f64::from(radius) * 2.0, 0.5);
-            for pid in self.players_near(area) {
-                let pos = self.players[pid].pos;
-                if (pos[0] - entity.pos[0]).hypot(pos[2] - entity.pos[2]) <= f64::from(radius) {
-                    self.hurt_by(pid, "indirect_magic", 6.0, None, Some(foe));
-                }
-            }
-        }
-        left > 0
     }
 
     // ---- Dragon ----------------------------------------------------------------------

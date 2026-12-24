@@ -138,6 +138,11 @@ pub fn import(generated: &Path, extracted: &Path, version: (&str, i32, i32)) -> 
     out.charts = context.charts.take().into_values().collect();
     import_worldgen(&mut out, &context, &reports, &extract)?;
     import_enchantments(&mut out, &context)?;
+    let paintings = out.synced.iter().find(|(name, _)| name == "minecraft:painting_variant");
+    for name in paintings.map(|(_, names)| names.clone()).unwrap_or_default() {
+        let info = read_json(&data.join("painting_variant").join(format!("{}.json", short(&name))))?;
+        out.paintings.push((int(&info["width"])? as u8, int(&info["height"])? as u8));
+    }
     for (name, field) in object(&extract["fields"])? {
         out.fields.insert(name.clone(), (int(&field[0])? as u8, int(&field[1])?));
     }
@@ -439,7 +444,14 @@ fn import_recipes(out: &mut RawData, context: &Context<'_>) -> Result<()> {
             }
             _ => {}
         }
-        // Results with components of their own (such as potions) are not reproduced.
+        let stew = &result["components"]["minecraft:suspicious_stew_effects"][0];
+        if let Some(effect) = stew["id"].as_str().and_then(|name| context.id("minecraft:mob_effect", name))
+            && let Some(flower) = array(&recipe["ingredients"])?.last()
+        {
+            let ticks = stew["duration"].as_i64().unwrap_or(160) as i32;
+            out.stews.extend(context.ingredient(flower).into_iter().map(|flower| (flower, effect, ticks)));
+        }
+        // Results with components of their own are otherwise not reproduced.
         let (Some(item), true) = (item, result.get("components").is_none()) else { continue };
         match kind.as_str() {
             "crafting_shaped" => {
@@ -680,6 +692,9 @@ impl Context<'_> {
         }
         if get("type_specific/raider")["is_captain"].as_bool() == Some(true) {
             return Condition::Captain;
+        }
+        if get("type_specific/fishing_hook")["in_open_water"].as_bool() == Some(true) {
+            return Condition::OpenWater;
         }
         let size = &get("type_specific/cube_mob")["size"];
         if let Some(exact) = size.as_i64() {
@@ -939,6 +954,7 @@ impl Context<'_> {
             Some("loot_table") => Entry::Table {
                 name: value["value"].as_str().map_or("", short).to_owned(),
                 weight,
+                quality: value["quality"].as_i64().unwrap_or(0) as i32,
                 when,
                 modifiers: self.modifiers(&value["modifier"]),
             },

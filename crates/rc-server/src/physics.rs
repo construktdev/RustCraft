@@ -4,6 +4,7 @@ use rc_data::loot::{self, LootContext};
 use rc_data::{Rng, state_flags};
 use rc_protocol::BlockPos;
 use rc_world::ItemStack;
+use rc_world::chunk::BlockEntity;
 use rc_world::chunk::{Chunk, ChunkPos, MIN_Y};
 
 use crate::blocks::{Growth, Pair, Tables, face_of, step};
@@ -169,8 +170,14 @@ impl World {
         let context = LootContext { state, tool: tool.id, enchantments: &enchantments, ..LootContext::default() };
         for (item, mut count) in loot::roll(self.data, table, &context, rng) {
             let max = i32::from(self.data.item(item).max_stack);
+            let name = self.data.item(item).short_name();
+            let keeps = name == "decorated_pot" || name.ends_with("_banner");
             while count > 0 {
-                self.effects.push(Effect::Drop(pos, ItemStack::new(item, count.min(max))));
+                let mut stack = ItemStack::new(item, count.min(max));
+                if keeps && let Some(BlockEntity::Other(tag)) = self.entity(pos) {
+                    stack.restore_imprint(tag);
+                }
+                self.effects.push(Effect::Drop(pos, stack));
                 count -= max;
             }
         }
@@ -192,6 +199,20 @@ impl World {
             0 if self.waterlogged(state) => WATER,
             kind => kind,
         }
+    }
+
+    /// Height of the water in this block, 0 = dry
+    pub fn water_height(&self, pos: BlockPos) -> f64 {
+        let state = self.block(pos);
+        match () {
+            () if self.fluid_kind(state) != WATER => 0.0,
+            () if self.fluid_kind(self.block(step(pos, 1))) == WATER => 1.0,
+            () => f64::from(self.fluid_amount(state).0) / 9.0,
+        }
+    }
+
+    pub fn is_source(&self, state: u16) -> bool {
+        self.fluid_kind(state) == WATER && self.fluid_amount(state).1
     }
 
     /// Level 1 to 8 and whether it is a source.
