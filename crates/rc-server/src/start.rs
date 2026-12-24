@@ -30,14 +30,16 @@ RustCraft, a Minecraft-compatible server
 
 Usage:
   rustcraft [--dir FOLDER] [--data FILE]      Start the server
-  rustcraft setup [OPTIONS]                   Prepare the game data once
+  rustcraft setup [OPTIONS]                   Only prepare the game data
 
-Options for setup:
-  --version VERSION       Game version (default: 26.3)
+The first start prepares the game data by itself. Options for this, with or without setup:
   --minecraft-dir FOLDER  Game folder of the launcher
   --server-jar FILE       Official server JAR instead of a client installation
   --java FILE             Java version 25 or later (JDK)
-  --out FILE              Target file (default: data/VERSION.rcdata)";
+  --out FILE              Target file (default: data/VERSION.rcdata)
+
+Only with setup:
+  --version VERSION       Game version (default: 26.3)";
 
 #[derive(Default)]
 struct Options {
@@ -103,22 +105,66 @@ pub fn launch(plugins: Vec<Box<dyn Plugin>>) -> ExitCode {
 }
 
 fn setup(options: Options) -> Result<(), String> {
-    let mut source = options.source;
+    prepare(options.source, options.out, &mut |line| println!("{line}")).map(drop)
+}
+
+/// Creates the data file from the game installation and returns its path.
+fn prepare(
+    mut source: rc_data::setup::Options,
+    out: Option<PathBuf>,
+    log: &mut dyn FnMut(&str),
+) -> Result<PathBuf, String> {
     if source.version.is_empty() {
         source.version = VERSION.into();
     }
-    let target = options.out.unwrap_or_else(|| PathBuf::from(format!("data/{}.rcdata", source.version)));
-    let raw = rc_data::setup::run(&source, &mut |line| println!("{line}"))?;
+    let target = out.unwrap_or_else(|| PathBuf::from(format!("data/{}.rcdata", source.version)));
+    let raw = rc_data::setup::run(&source, log)?;
     rc_data::save(&raw, &target)?;
-    println!(
+    log(&format!(
         "Done: {} blocks, {} items, {} recipes in {}",
         raw.blocks.len(),
         raw.items.len(),
         raw.recipes.len(),
         target.display()
-    );
-    println!("The file comes from your game installation and is only for you, please do not redistribute it.");
-    Ok(())
+    ));
+    log("The file comes from your game installation and is only for you, please do not redistribute it.");
+    Ok(target)
+}
+
+/// Loads the game data. If it is missing or was written by an older RustCraft, it is prepared
+/// first. A file chosen with `--data` is never replaced.
+fn load_data(
+    dir: &Path,
+    chosen: Option<PathBuf>,
+    mut source: rc_data::setup::Options,
+    out: Option<PathBuf>,
+) -> Result<&'static GameData, String> {
+    if let Some(path) = chosen {
+        return rc_data::init(&path);
+    }
+    let found = out.clone().filter(|p| p.is_file()).or_else(|| find_data(dir));
+    let target = match found {
+        Some(path) => match rc_data::init(&path) {
+            Ok(data) => return Ok(data),
+            Err(e) => {
+                source.version = rc_data::outdated(&path).ok_or(e)?;
+                info!("The game data comes from an older RustCraft and is prepared again. This takes a minute or two.");
+                Some(out.unwrap_or(path))
+            }
+        },
+        None => {
+            info!("First start: preparing the game data. This takes a minute or two and happens only once.");
+            out
+        }
+    };
+    let path = prepare(source, target, &mut |line| info!("{line}")).map_err(|e| {
+        format!(
+            "The game data could not be prepared: {e}\n\
+             This requires a JDK of version 25 or later and either Minecraft {VERSION}, started once in the launcher, \
+             or the official server JAR (--server-jar FILE)."
+        )
+    })?;
+    rc_data::init(&path)
 }
 
 /// Newest data file in the server folder, in the current folder or next to the program.
@@ -164,16 +210,12 @@ fn open_level(data: &'static GameData, config: &Config, storage: &Storage) -> Re
 }
 
 fn serve(options: Options, plugins: Vec<Box<dyn Plugin>>) -> Result<(), String> {
-    let start = Instant::now();
     let dir = options.dir.unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     log::init(&dir.join("logs")).map_err(|e| format!("Log: {e}"))?;
     let config = Arc::new(Config::load(&dir)?);
-    let path = options.data.or_else(|| find_data(&dir)).ok_or(
-        "The game data is missing. Run `rustcraft setup` once. It requires a \
-         Minecraft installation and a JDK of version 25 or later.",
-    )?;
-    let data = rc_data::init(&path)?;
+    let start = Instant::now();
+    let data = load_data(&dir, options.data, options.source, options.out)?;
     info!("RustCraft {} for Minecraft {} (protocol {})", env!("CARGO_PKG_VERSION"), data.version, data.protocol);
 
     let access = Arc::new(RwLock::new(Access::open(&dir, config.whitelist)?));

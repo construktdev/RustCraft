@@ -202,7 +202,10 @@ fn find_java(explicit: Option<&Path>, required: u32) -> Result<PathBuf> {
         roots.extend(["/usr/lib/jvm", "/Library/Java/JavaVirtualMachines", "/opt/java"].map(PathBuf::from));
     }
     if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
-        roots.push(PathBuf::from(home).join(".jdks"));
+        let home = PathBuf::from(home);
+        roots.push(home.join(".jdks"));
+        // Per-user installations on macOS, for example from IntelliJ IDEA
+        roots.push(home.join("Library/Java/JavaVirtualMachines"));
     }
     for root in roots {
         for entry in fs::read_dir(root).into_iter().flatten().flatten() {
