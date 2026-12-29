@@ -1,6 +1,6 @@
 //! World generator of RustCraft.
 //!
-//! The Overworld is created in [`crate::worldgen`] by the rules of the game, equal seeds result in
+//! Overworld and Nether are created in [`crate::worldgen`] by the rules of the game, equal seeds result in
 //! equal worlds there. Flat worlds consist only of layers.
 
 use std::sync::Arc;
@@ -10,20 +10,34 @@ use rc_data::GameData;
 use rc_protocol::BlockPos;
 
 use crate::chunk::{Chunk, ChunkPos, HEIGHT, MIN_Y, Section};
+use crate::dim::Dim;
 use crate::palette::{BiomeStorage, VOLUME};
-use crate::worldgen::{Field, Overworld};
+use crate::worldgen::{Field, World};
 
 /// Topmost water layer
 pub const SEA: i32 = 62;
 
 pub enum Generator {
     Terrain(Box<Field>),
-    Flat { layers: Vec<u16>, biome: u8 },
+    Flat { layers: Vec<u16>, biome: u8, dim: Dim },
 }
 
 impl Generator {
     pub fn terrain(data: &'static GameData, seed: i64, structures: bool) -> Result<Self, String> {
-        Ok(Self::Terrain(Box::new(Field::new(Overworld::new(data, seed, structures)?))))
+        Ok(Self::Terrain(Box::new(Field::new(World::new(data, Dim::Overworld, seed, structures)?))))
+    }
+
+    pub fn nether(data: &'static GameData, seed: i64, structures: bool) -> Result<Self, String> {
+        Ok(Self::Terrain(Box::new(Field::new(World::new(data, Dim::Nether, seed, structures)?))))
+    }
+
+    /// Layers for a dimension of their own
+    pub fn flat_in(data: &GameData, layers: &str, home: Dim) -> Result<Self, String> {
+        let mut made = Self::flat(data, layers)?;
+        if let Self::Flat { dim, .. } = &mut made {
+            *dim = home;
+        }
+        Ok(made)
     }
 
     /// `layers` from bottom to top, optionally followed by the biome, such as
@@ -52,23 +66,25 @@ impl Generator {
         };
         let id = data.registry_id("minecraft:worldgen/biome", &format!("minecraft:{biome}"));
         let biome = id.ok_or_else(|| format!("Unknown biome `{biome}`"))? as u8;
-        Ok(Self::Flat { layers: states, biome })
+        Ok(Self::Flat { layers: states, biome, dim: Dim::Overworld })
     }
 
     pub fn generate(&self, data: &GameData, pos: ChunkPos) -> Chunk {
         match self {
             Self::Terrain(terrain) => terrain.chunk(pos),
-            Self::Flat { layers, biome } => {
+            Self::Flat { layers, biome, dim } => {
+                let base = (dim.min_y() - MIN_Y) as usize;
                 // Equal sections share their memory, above all the air.
                 let mut air = None;
                 let sections = std::array::from_fn(|i| {
-                    let empty = i * 16 >= layers.len();
+                    let empty = (i + 1) * 16 <= base || i * 16 >= base + layers.len();
                     if let Some(air) = air.as_ref().filter(|_| empty) {
                         return Arc::clone(air);
                     }
                     let mut states = [0u16; VOLUME];
                     for (y, layer) in states.as_chunks_mut::<256>().0.iter_mut().enumerate() {
-                        layer.fill(layers.get(i * 16 + y).copied().unwrap_or(0));
+                        let layer_at = (i * 16 + y).checked_sub(base).and_then(|at| layers.get(at));
+                        layer.fill(layer_at.copied().unwrap_or(0));
                     }
                     let section = Arc::new(Section::from_states(data, &states, BiomeStorage::Single(*biome)));
                     if empty {
@@ -76,7 +92,7 @@ impl Generator {
                     }
                     section
                 });
-                let mut chunk = Chunk::new(pos, sections);
+                let mut chunk = Chunk::new(pos, sections).within(*dim);
                 chunk.rebuild_heights(data);
                 chunk
             }

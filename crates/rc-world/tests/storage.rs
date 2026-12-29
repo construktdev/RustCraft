@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rc_data::{GameData, Rng};
-use rc_protocol::{BlockPos, Compound, Uuid};
+use rc_protocol::{BlockPos, Compound, Reader, Uuid};
+use rc_world::Dim;
 use rc_world::chunk::{BlockEntity, Chunk, ChunkPos, MIN_Y, Sign};
 use rc_world::item::ItemStack;
 use rc_world::region::Regions;
@@ -69,6 +70,56 @@ fn assert_same(a: &Chunk, b: &Chunk) {
     assert_eq!(count(a), count(b));
 }
 
+/// The Nether has a folder of its own, 16 sections from 0 on and no sky.
+#[test]
+fn nether_chunks_are_kept_apart() {
+    let Some(data) = game() else { return };
+    let dir = Dir::new("nether");
+    let storage = Storage::open(&dir).unwrap();
+    let pos = ChunkPos::new(-3, 5);
+    let mut chunk = Chunk::empty(pos, 3).within(Dim::Nether);
+    let netherrack = data.parse_state("netherrack").unwrap();
+    (0..256).for_each(|i| _ = chunk.set(data, i & 15, 0, i >> 4, netherrack));
+    chunk.set(data, 4, 255, 4, data.known.stone);
+    storage.save_chunk(data, &chunk, 0).unwrap();
+    assert!(dir.join("dimensions/minecraft/the_nether/region/r.-1.0.mca").is_file());
+    assert!(matches!(storage.load_chunk(data, Dim::Overworld, pos), Loaded::Missing));
+    let Loaded::Chunk(back, ..) = storage.load_chunk(data, Dim::Nether, pos) else { panic!("not loaded") };
+    assert_eq!((back.dim, back.get(0, 0, 0), back.get(4, 255, 4)), (Dim::Nether, netherrack, data.known.stone));
+    assert_eq!(back.heights.surface, chunk.heights.surface);
+    assert_eq!((back.sky_light(0, 200, 0), back.sky_light(0, 300, 0)), (0, 0));
+
+    // On the wire: height maps from 0 on, then exactly 16 sections
+    let mut out = Vec::new();
+    rc_world::chunk::encode_chunk(data, &back, [None; 4], None, 64, &mut out);
+    let mut r = Reader::new(&out);
+    (r.varint().unwrap(), r.i32().unwrap(), r.i32().unwrap());
+    for _ in 0..r.varint().unwrap() {
+        r.varint().unwrap();
+        let first = (0..r.varint().unwrap()).map(|_| r.i64().unwrap()).collect::<Vec<_>>()[0];
+        assert_eq!(first & 511, 1);
+    }
+    let size = r.varint().unwrap() as usize;
+    let body = &r.rest()[..size];
+    let mut r = Reader::new(body);
+    for i in 0..16 {
+        let count = r.u16().unwrap();
+        assert_eq!(count, [256, 0, 1][(i > 0) as usize + (i == 15) as usize], "section {i}");
+        let fluids = r.u16().unwrap();
+        assert_eq!(fluids, 0);
+        for entries in [4096, 64] {
+            let bits = r.u8().unwrap();
+            if bits == 0 {
+                r.varint().unwrap();
+                continue;
+            }
+            (0..r.varint().unwrap()).for_each(|_| _ = r.varint().unwrap());
+            (0..entries / (64 / usize::from(bits))).for_each(|_| _ = r.i64().unwrap());
+        }
+    }
+    assert!(r.rest().is_empty());
+}
+
 #[test]
 fn chunks_survive_a_round_trip() {
     let Some(data) = game() else { return };
@@ -100,7 +151,9 @@ fn chunks_survive_a_round_trip() {
     }
     let storage = Storage::open(&dir).unwrap();
     for chunk in &chunks {
-        let Loaded::Chunk(loaded) = storage.load_chunk(data, chunk.pos) else { panic!("not loaded") };
+        let Loaded::Chunk(loaded) = storage.load_chunk(data, rc_world::Dim::Overworld, chunk.pos) else {
+            panic!("not loaded")
+        };
         assert_same(chunk, &loaded);
         let at = BlockPos::new(chunk.pos.x * 16 + 5, 80, chunk.pos.z * 16 + 6);
         let Some(BlockEntity::Container(items)) = loaded.block_entities.get(&Chunk::entity_key(at)) else {
@@ -113,7 +166,7 @@ fn chunks_survive_a_round_trip() {
         };
         assert_eq!((sign.front[1].as_str(), sign.front[3].as_str()), ("Wörld ☃", "😀"));
     }
-    assert!(matches!(storage.load_chunk(data, ChunkPos::new(500, 500)), Loaded::Missing));
+    assert!(matches!(storage.load_chunk(data, rc_world::Dim::Overworld, ChunkPos::new(500, 500)), Loaded::Missing));
 }
 
 #[test]
@@ -160,7 +213,9 @@ fn damaged_chunks_are_kept_aside() {
         regions.write(pos, &e.finish().unwrap()).unwrap();
     }
     let storage = Storage::open(&dir).unwrap();
-    let Loaded::Damaged(message) = storage.load_chunk(data, pos) else { panic!("Damage not detected") };
+    let Loaded::Damaged(message) = storage.load_chunk(data, rc_world::Dim::Overworld, pos) else {
+        panic!("Damage not detected")
+    };
     assert!(message.contains("Raw data is in"), "{message}");
     assert_eq!(fs::read_dir(dir.join("corrupt")).unwrap().count(), 1);
 }

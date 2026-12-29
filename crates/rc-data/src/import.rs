@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
+use serde_json::value::{RawValue, to_raw_value};
 
 use crate::raw::*;
 use crate::state_flags;
@@ -143,6 +146,14 @@ pub fn import(generated: &Path, extracted: &Path, version: (&str, i32, i32)) -> 
         let info = read_json(&data.join("painting_variant").join(format!("{}.json", short(&name))))?;
         out.paintings.push((int(&info["width"])? as u8, int(&info["height"])? as u8));
     }
+    let songs = out.synced.iter().find(|(name, _)| name == "minecraft:jukebox_song");
+    for name in songs.map(|(_, names)| names.clone()).unwrap_or_default() {
+        let info = read_json(&data.join("jukebox_song").join(format!("{}.json", short(&name))))?;
+        out.songs.push(RawSong {
+            seconds: float(&info["length_in_seconds"])?,
+            signal: int(&info["comparator_output"])? as u8,
+        });
+    }
     for (name, field) in object(&extract["fields"])? {
         out.fields.insert(name.clone(), (int(&field[0])? as u8, int(&field[1])?));
     }
@@ -233,6 +244,8 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
             sound_break: int(&info["sound_break"])?,
             sound_place: int(&info["sound_place"])?,
             block_entity: int(&info["block_entity"])?,
+            instrument: string(&info["instrument"])?.to_owned(),
+            measurable: info["measurable"].as_bool().unwrap_or(false),
         });
     }
 
@@ -248,6 +261,7 @@ fn import_blocks(out: &mut RawData, blocks: &Value, extract: &Value) -> Result<(
             int(&v[6])? as u16,
             int(&v[7])? as u32,
             int(&v[8])? as u8,
+            int(&v[9])? as u8,
         ));
     }
 
@@ -395,6 +409,7 @@ fn import_items(out: &mut RawData, context: &Context<'_>, dir: &Path) -> Result<
                 .and_then(|n| context.id("minecraft:trim_material", n)),
             patterns: context.tagged("minecraft:banner_pattern", tags, get("provides_banner_patterns")),
             spear: spear(c),
+            song: get("jukebox_playable").as_str().and_then(|n| context.id("minecraft:jukebox_song", n)),
             ..RawItem::default()
         };
         if let Some(food) = get("food").as_object() {
@@ -534,7 +549,7 @@ fn import_recipes(out: &mut RawData, context: &Context<'_>) -> Result<()> {
 
 fn import_loot(out: &mut RawData, context: &Context<'_>) -> Result<()> {
     // Only what the server actually evaluates
-    const FOLDERS: [&str; 8] = [
+    const FOLDERS: [&str; 9] = [
         "blocks/",
         "entities/",
         "chests/",
@@ -542,6 +557,7 @@ fn import_loot(out: &mut RawData, context: &Context<'_>) -> Result<()> {
         "gameplay/fishing",
         "gameplay/hero_of_the_village/",
         "gameplay/cat_morning_gift",
+        "gameplay/piglin_bartering",
         "archaeology/",
     ];
     for (name, path) in json_files(&context.data.join("loot_table")) {
@@ -637,15 +653,33 @@ fn import_worldgen(out: &mut RawData, context: &Context<'_>, reports: &Path, ext
     for kind in KINDS {
         // The client does not know generation tags, so they are missing from `tags`.
         let dir = if kind == "tags" { context.data.join("tags").join("worldgen") } else { folder.join(kind) };
-        let entries: BTreeMap<String, Value> =
-            json_files(&dir).into_iter().map(|(name, path)| Ok((name, read_json(&path)?))).collect::<Result<_>>()?;
+        let raw = |path: &Path| to_raw_value(&read_json(path)?).map_err(|e| format!("{}: {e}", path.display()));
+        let entries: BTreeMap<String, Box<RawValue>> =
+            json_files(&dir).into_iter().map(|(name, path)| Ok((name, raw(&path)?))).collect::<Result<_>>()?;
         if entries.is_empty() {
             return Err(format!("The data generator returned nothing for worldgen/{kind}"));
         }
         out.worldgen.entries.insert(kind.to_owned(), entries);
     }
 
-    let report = read_json(&reports.join("biome_parameters").join("minecraft").join("overworld.json"))?;
+    out.worldgen.climate = import_climate(context, reports, "overworld")?;
+    out.worldgen.nether_climate = import_climate(context, reports, "nether")?;
+
+    for (name, part) in object(&extract["templates"])? {
+        let bytes = STANDARD.decode(string(part)?).map_err(|e| format!("Template {name}: {e}"))?;
+        out.worldgen.templates.insert(name.clone(), Packed(bytes.into()));
+    }
+    if out.worldgen.templates.is_empty() {
+        return Err("The structure templates are missing".to_owned());
+    }
+    Ok(())
+}
+
+/// Which biome belongs to which climate in a dimension.
+fn import_climate(context: &Context<'_>, reports: &Path, dimension: &str) -> Result<Vec<(u16, [i32; 13])>> {
+    let folder = reports.join("biome_parameters").join("minecraft");
+    let report = read_json(&folder.join(format!("{dimension}.json")))?;
+    let mut climate = Vec::new();
     let scaled = |v: &Value| v.as_f64().map(|v| (v * 10_000.0).round() as i32).ok_or("Climate value expected");
     for entry in array(&report["biomes"])? {
         let name = string(&entry["biome"])?;
@@ -661,16 +695,9 @@ fn import_worldgen(out: &mut RawData, context: &Context<'_>, reports: &Path, ext
             pair.copy_from_slice(&[scaled(low)?, scaled(high)?]);
         }
         limits[12] = scaled(&entry["parameters"]["offset"])?;
-        out.worldgen.climate.push((id as u16, limits));
+        climate.push((id as u16, limits));
     }
-
-    for (name, part) in object(&extract["templates"])? {
-        out.worldgen.templates.insert(name.clone(), string(part)?.to_owned());
-    }
-    if out.worldgen.templates.is_empty() {
-        return Err("The structure templates are missing".to_owned());
-    }
-    Ok(())
+    Ok(climate)
 }
 
 impl Context<'_> {

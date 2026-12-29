@@ -111,6 +111,27 @@ pub struct Block {
     pub sound_break: i32,
     pub sound_place: i32,
     pub block_entity: i32,
+    /// What a note block on top of it sounds like
+    pub instrument: Box<str>,
+    /// Comparators can read it.
+    pub measurable: bool,
+}
+
+/// How a block reacts to pistons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shove {
+    Moves,
+    /// Can be pushed, but neither pulled nor carried along
+    PushOnly,
+    /// Breaks
+    Pops,
+    Stays,
+}
+
+impl Shove {
+    fn from_id(id: u8) -> Self {
+        [Self::Moves, Self::PushOnly, Self::Pops].get(usize::from(id)).copied().unwrap_or(Self::Stays)
+    }
 }
 
 impl Block {
@@ -184,6 +205,8 @@ pub struct Item {
     /// Patterns this offers in a loom
     pub patterns: Vec<i32>,
     pub spear: Option<Spear>,
+    /// Song on a disc
+    pub song: Option<i32>,
     /// Block this item places
     pub block: Option<u16>,
     /// Wall variant of the block (torches, signs, banners)
@@ -249,7 +272,7 @@ known_states! {
     pumpkin, melon, coal_ore, deepslate_coal_ore, iron_ore, deepslate_iron_ore, copper_ore, deepslate_copper_ore,
     gold_ore, deepslate_gold_ore, redstone_ore, deepslate_redstone_ore, lapis_ore,
     deepslate_lapis_ore, diamond_ore, deepslate_diamond_ore, emerald_ore, deepslate_emerald_ore,
-    farmland, dirt_path, fire, cobblestone, obsidian, crafting_table, chest,
+    farmland, dirt_path, fire, soul_fire, soul_soil, blue_ice, basalt, cobblestone, obsidian, crafting_table, chest,
 }
 
 pub struct GameData {
@@ -269,6 +292,8 @@ pub struct GameData {
     pub fluid: Vec<u8>,
     pub fluid_level: Vec<u8>,
     pub hardness: Vec<f32>,
+    pub shove: Vec<Shove>,
+    pub songs: Vec<raw::RawSong>,
     pub block_of: Vec<u16>,
     shape: Vec<u16>,
     shapes: Vec<Vec<[f32; 6]>>,
@@ -360,6 +385,8 @@ impl GameData {
                 sound_break: b.sound_break,
                 sound_place: b.sound_place,
                 block_entity: b.block_entity,
+                instrument: b.instrument.into(),
+                measurable: b.measurable,
             })
             .collect();
 
@@ -423,6 +450,7 @@ impl GameData {
                 trim_material: item.trim_material,
                 patterns: item.patterns,
                 spear: item.spear,
+                song: item.song,
                 name: item.name.into(),
                 block,
                 wall_block,
@@ -461,6 +489,8 @@ impl GameData {
             fluid: raw.states.iter().map(|s| s.3).collect(),
             fluid_level: raw.states.iter().map(|s| s.4).collect(),
             hardness: raw.states.iter().map(|s| s.5).collect(),
+            shove: raw.states.iter().map(|s| Shove::from_id(s.9)).collect(),
+            songs: raw.songs,
             shape: raw.states.iter().map(|s| s.6).collect(),
             block_of,
             sturdy: raw.states.iter().map(|s| s.7).collect(),

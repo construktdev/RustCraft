@@ -467,7 +467,7 @@ impl Server {
     /// Player whose trading window shows this entity
     fn customer(&self, id: i32) -> Option<Pid> {
         let trades = |w: &inventory::Window| w.kind == inventory::Kind::Trade && w.host == Some(id);
-        self.players.iter().find(|(_, p)| p.window.as_ref().is_some_and(trades)).map(|(pid, _)| pid)
+        self.players.locals().find(|(_, p)| p.window.as_ref().is_some_and(trades)).map(|(pid, _)| pid)
     }
 
     /// A player talks to a villager or uses something on a zombie villager.
@@ -670,7 +670,7 @@ impl Server {
     pub fn reshape(&mut self, pos: [f64; 3], mob: &Mob, name: &str) -> Option<usize> {
         let mut other = Mob::new(species::by_name(name)?, &mut self.rng);
         (other.look, other.growth, other.head) = (mob.look, mob.growth, mob.head);
-        (other.name, other.folk, other.kept) = (mob.name.clone(), mob.folk.clone(), true);
+        (other.name, other.folk, other.kept) = (mob.name.clone(), other.folk.and(mob.folk.clone()), true);
         if let Some(folk) = &mut other.folk {
             (folk.asleep, folk.cure) = (false, 0);
         }

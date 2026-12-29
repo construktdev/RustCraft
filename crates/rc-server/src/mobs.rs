@@ -3,24 +3,29 @@
 use rc_data::loot::{self, LootContext};
 use rc_data::{Rng, data};
 use rc_protocol::{BlockPos, Compound, Nbt};
-use rc_world::chunk::{MAX_Y, MIN_Y};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::blocks::Hazard;
 use crate::boss::Craft;
+use crate::combat::Blame;
 use crate::effects::Effect;
 use crate::entity::{Entity, Kind};
+use crate::fiends::Fiend;
 use crate::folk::Folk;
 use crate::missiles::{Arrow, Missile};
 use crate::motion::Aabb;
 use crate::packets::{self, Buf, Meta};
 use crate::paths::Walker;
+use crate::piglins::Hoard;
 use crate::play::Aim;
 use crate::player::{GameMode, MAX_AIR, Relay};
 use crate::raid::Band;
 use crate::server::Server;
+use crate::spears::{Joust, armory};
 use crate::species::{self, Attack, CREATURE, GROUPS, Gait, MISC, Species, Temper};
-use crate::tame::Bond;
+use crate::tame::{Bond, Rope};
+use crate::tribes::Tribe;
+use crate::vibrations::frequency;
 use crate::world::Pid;
 
 /// Sound categories for monsters and animals
@@ -72,10 +77,17 @@ pub struct Mob {
     pub cooldown: i32,
     pub swell: i32,
     pub swelling: bool,
+    /// Struck by lightning, its explosion is twice as strong.
+    pub charged: bool,
     pub path: Vec<BlockPos>,
     /// Target in the water or in the air
     pub goal: Option<[f64; 3]>,
     pub pace: f64,
+    /// Where the rider wants to go, and how fast
+    pub errand: Option<([f64; 3], f64)>,
+    /// Movement in the last tick
+    pub stride: [f64; 3],
+    pub joust: Joust,
     /// Look for a new path at this time at the earliest
     pub repath: u32,
     pub panic: i32,
@@ -94,10 +106,7 @@ pub struct Mob {
 
     /// Relationship to its owner, saddle and luggage
     pub bond: Bond,
-    /// Entity that holds its leash
-    pub leash: Option<i32>,
-    /// Fence it was tied to when it was saved
-    pub tether: Option<BlockPos>,
+    pub rope: Rope,
     /// Given name in its network form
     pub name: Option<Nbt>,
     /// On its way to its owner
@@ -112,6 +121,13 @@ pub struct Mob {
     pub band: Option<Box<Band>>,
     /// State of a boss or a spellcaster
     pub craft: Craft,
+    /// State of a creature of the Nether
+    pub fiend: Fiend,
+    /// Belongings of a piglin
+    pub hoard: Hoard,
+    pub tribe: Tribe,
+    /// Ticks since it last saw its target
+    pub lost: i32,
 }
 
 impl std::fmt::Debug for Mob {
@@ -190,9 +206,13 @@ impl Mob {
             cooldown: 0,
             swell: 0,
             swelling: false,
+            charged: false,
             path: Vec::new(),
             goal: None,
             pace: 1.0,
+            errand: None,
+            stride: [0.0; 3],
+            joust: Joust::default(),
             repath: 0,
             panic: 0,
             mating: 0,
@@ -206,8 +226,7 @@ impl Mob {
             hop: 10,
             dirty: false,
             bond: Bond::new(species, rng),
-            leash: None,
-            tether: None,
+            rope: Rope::default(),
             name: None,
             trailing: false,
             weak: 0,
@@ -215,6 +234,10 @@ impl Mob {
             folk: Folk::new(species),
             band: None,
             craft: Craft::default(),
+            fiend: Fiend::default(),
+            hoard: Hoard::default(),
+            tribe: Tribe::default(),
+            lost: 0,
         };
         mob.health = mob.max_health();
         mob.kept = mob.boss();
@@ -273,13 +296,17 @@ impl Mob {
             () => self.species.speed,
         };
         // Small zombies run.
-        let quick = self.baby() && self.species.monster();
-        base * self.pace * if quick { 1.5 } else { 1.0 } * if self.lame > 0 { 0.4 } else { 1.0 }
+        let quick = self.baby() && self.species.ageless();
+        // Angry zombified piglins hurry.
+        let base =
+            base + if self.species.name == "zombified_piglin" && self.target.is_some() && !quick { 0.05 } else { 0.0 };
+        base * self.chill() * self.pace * if quick { 1.5 } else { 1.0 } * if self.lame > 0 { 0.4 } else { 1.0 }
     }
 
     pub fn walker(&self) -> Walker {
         let (width, height) = self.dimensions();
-        Walker { width, height, swims: self.species.gait == Gait::Both, fireproof: self.species.fireproof, drop: 3 }
+        let (swims, treads) = (self.species.gait == Gait::Both, self.treads_lava());
+        Walker { width, height, swims, treads, fireproof: self.species.fireproof, drop: 3 }
     }
 
     pub fn halt(&mut self) {
@@ -305,10 +332,16 @@ impl Mob {
         let data = data();
         // A value in the wrong form would disconnect the client, so better none at all.
         let place = |name: &str, form: i32| data.field(name).filter(|(_, f)| *f == form).map(|(index, _)| index);
-        let mut meta =
-            Meta::new(id).byte(0, u8::from(self.fire > 0) | u8::from(self.unseen()) << 5 | u8::from(self.glows()) << 6);
+        let burning = self.species.name == "blaze" && self.fiend.charged;
+        let mut meta = Meta::new(id)
+            .byte(0, u8::from(self.fire > 0 || burning) | u8::from(self.unseen()) << 5 | u8::from(self.glows()) << 6);
         if let Some(index) = place("LivingEntity.DATA_HEALTH_ID", 3) {
             meta = meta.float(index, self.health.max(0.0));
+        }
+        if let Some(index) = place("LivingEntity.DATA_LIVING_ENTITY_FLAGS", 0)
+            && !self.held.is_empty()
+        {
+            meta = meta.byte(index, u8::from(self.joust.lowered.is_some()));
         }
         if let Some(index) = place("Mob.DATA_MOB_FLAGS_ID", 0) {
             meta = meta.byte(index, u8::from(self.target.is_some()) << 2);
@@ -336,6 +369,14 @@ impl Mob {
                 if let Some(index) = place("Creeper.DATA_SWELL_DIR", 1) {
                     meta = meta.varint(index, if self.swelling { 1 } else { -1 });
                 }
+                if let Some(index) = place("Creeper.DATA_IS_POWERED", 8) {
+                    meta = meta.boolean(index, self.charged);
+                }
+            }
+            "mooshroom" => {
+                if let Some(index) = place("MushroomCow.DATA_TYPE", 1) {
+                    meta = meta.varint(index, self.look & 1);
+                }
             }
             "enderman" => {
                 if let Some(index) = place("Enderman.DATA_CREEPY", 8) {
@@ -357,7 +398,7 @@ impl Mob {
         if let Some(name) = &self.name {
             meta = meta.name(name);
         }
-        meta = self.craft_fields(self.folk_fields(self.bond_fields(meta)));
+        meta = self.fiend_fields(self.craft_fields(self.folk_fields(self.bond_fields(meta))));
         meta.finish()
     }
 
@@ -374,8 +415,12 @@ impl Mob {
             .with("Size", self.size)
             .with("EggLayTime", self.egg);
         self.bond.store(&mut tag);
-        if let Some(fence) = self.tether {
-            tag.put("leash", Nbt::IntArray(vec![fence.x, fence.y, fence.z]));
+        self.rope.store(&mut tag);
+        if !self.held.is_empty() {
+            tag.put("HandItem", self.held.to_nbt());
+        }
+        if self.charged {
+            tag.put("powered", true);
         }
         if let Some(name) = &self.name {
             tag.put("CustomName", name.clone());
@@ -387,6 +432,11 @@ impl Mob {
             band.store(&mut tag);
         }
         self.craft.store(&mut tag);
+        self.fiend.store(&mut tag);
+        self.hoard.store(&mut tag);
+        if self.tribe.tabu {
+            tag.put(if self.species.name == "hoglin" { "CannotBeHunted" } else { "CannotHunt" }, true);
+        }
         tag
     }
 
@@ -404,17 +454,21 @@ impl Mob {
         mob.look = int("Look", 0);
         mob.sheared = int("Sheared", 0) != 0;
         mob.egg = int("EggLayTime", mob.egg);
-        if let Some(Nbt::IntArray(at)) = tag.get("leash")
-            && let [x, y, z] = at[..]
-        {
-            mob.tether = Some(BlockPos::new(x, y, z));
+        mob.rope = Rope::restore(tag);
+        let hand = tag.compound("HandItem").or_else(|| tag.compound("equipment")?.compound("mainhand"));
+        if let Some(held) = hand {
+            mob.held = ItemStack::from_nbt(held);
         }
+        mob.charged = int("powered", 0) != 0;
         mob.name = tag.get("CustomName").cloned();
         if let Some(folk) = &mut mob.folk {
             folk.restore(tag);
         }
         mob.band = Band::restore(tag);
         mob.craft.restore(tag);
+        mob.fiend.restore(tag);
+        mob.hoard.restore(tag);
+        mob.tribe.tabu = int("CannotHunt", 0) != 0 || int("CannotBeHunted", 0) != 0;
         mob
     }
 }
@@ -429,7 +483,14 @@ impl Server {
         if species.gait == Gait::Hop {
             mob.resize(1 << self.rng.below(3));
         }
+        if let Some(weapon) = armory(species.name, self.level.difficulty, &mut self.rng) {
+            mob.held = ItemStack::new(self.data.item_id(weapon).unwrap_or(0), 1);
+        }
+        self.outfit(&mut mob);
         set(&mut mob);
+        if mob.species.name == "piglin" && mob.baby() {
+            (mob.held, mob.hoard.plates) = (ItemStack::EMPTY, Default::default());
+        }
         let yaw = self.rng.f32() * 360.0;
         mob.head = yaw;
         self.release_mob(mob, pos, [0.0; 3], yaw)
@@ -581,7 +642,7 @@ impl Server {
         fits: impl Fn(&crate::player::Player) -> bool,
     ) -> Option<(Pid, f64)> {
         self.players
-            .iter()
+            .locals()
             .filter(|(_, p)| p.present() && p.cell.is_some() && fits(p))
             .map(|(pid, p)| (pid, distance(p.pos, pos)))
             .filter(|(_, d)| *d <= range)
@@ -598,7 +659,7 @@ impl Server {
 
     /// Brightness for monsters and animals: sky light by time of day, and block light
     pub fn brightness(&self, pos: BlockPos) -> (i32, i32) {
-        if pos.y > MAX_Y {
+        if pos.y > self.world.dim.max_y() {
             return (15, 0);
         }
         self.world.live(ChunkPos::of(pos)).map_or((0, 0), |live| {
@@ -622,7 +683,9 @@ impl Server {
     pub fn tick_mob(&mut self, index: usize, entity: &mut Entity) -> bool {
         let resting = Kind::Item { stack: ItemStack::EMPTY, delay: 0 };
         let Kind::Mob(mut mob) = std::mem::replace(&mut entity.kind, resting) else { return false };
+        let before = entity.pos;
         let keep = self.live_on(index, entity, &mut mob);
+        mob.stride = std::array::from_fn(|i| entity.pos[i] - before[i]);
         if keep && std::mem::take(&mut mob.dirty) {
             self.tracker.emit(entity.cell, &mob.metadata(entity.id));
         }
@@ -636,7 +699,7 @@ impl Server {
     }
 
     pub fn live_on(&mut self, index: usize, entity: &mut Entity, mob: &mut Mob) -> bool {
-        if entity.pos[1] < f64::from(MIN_Y - 64) {
+        if entity.pos[1] < f64::from(self.world.dim.min_y() - 64) {
             return false;
         }
         if mob.dying > 0 && mob.species.name == "ender_dragon" {
@@ -665,6 +728,10 @@ impl Server {
             return true;
         }
         self.age(entity, mob);
+        if self.decay(entity, mob) {
+            return false;
+        }
+        self.warm_up(entity, mob);
         self.bewitch(entity, mob);
         if !mob.alive() {
             return true;
@@ -688,6 +755,7 @@ impl Server {
             return true;
         }
         self.buck(entity, mob);
+        self.frolic(entity, mob);
         mob.cooldown = (mob.cooldown - 1).max(0);
         mob.panic = (mob.panic - 1).max(0);
         if mob.anger > 0 {
@@ -715,6 +783,7 @@ impl Server {
             self.jostle(index, entity, mob);
         }
         self.gaze(entity, mob);
+        self.exclaim(entity, mob);
         self.murmur(entity, mob);
         true
     }
@@ -722,11 +791,11 @@ impl Server {
     /// Does this creature disappear because no player is nearby?
     pub fn fades(&mut self, mob: &Mob, nearest: Option<f64>) -> bool {
         let species = mob.species;
-        if self.level.difficulty == 0 && species.monster() && species.name != "ender_dragon" {
+        if self.level.difficulty == 0 && species.monster() && !matches!(species.name, "ender_dragon" | "piglin") {
             return true;
         }
         let Some(near) = nearest else { return false };
-        if mob.kept || species.group == MISC || GROUPS[species.group].3 {
+        if mob.kept || species.group == MISC || GROUPS[species.group].3 && !crate::spawning::stray(mob) {
             return false;
         }
         near > GROUPS[species.group].2 || mob.idle > 600 && near > 32.0 && self.rng.below(40) == 0
@@ -737,7 +806,7 @@ impl Server {
         if mob.growth != 0 {
             let grown = mob.growth == -1;
             // Small zombies stay small.
-            if !(mob.baby() && mob.species.monster()) {
+            if !(mob.baby() && mob.species.ageless()) {
                 mob.growth -= mob.growth.signum();
             }
             mob.dirty |= grown;
@@ -832,7 +901,8 @@ impl Server {
         let choking = if species.gait == Gait::Swim && species.name != "dolphin" {
             !wet
         } else {
-            under && !species.breathes_water()
+            // There is air to breathe in a bubble column.
+            under && !species.breathes_water() && self.world.block_id_at(eyes) != self.tables.bubbles
         };
         if choking {
             mob.air -= 1;
@@ -849,7 +919,7 @@ impl Server {
                 self.ignite(mob, 160);
             }
         }
-        if species.teleports && (wet || raining) {
+        if species.dreads_water() && (wet || raining) {
             self.wound(entity, mob, "drown", 1.0, None);
         }
         let solid = self.data.has(self.world.block(eyes), rc_data::state_flags::SUFFOCATING);
@@ -877,8 +947,22 @@ impl Server {
         if self.slumber(entity, mob) {
             return true;
         }
+        if let Some((goal, pace)) = mob.errand.take() {
+            self.go(entity, mob, goal, pace);
+            return true;
+        }
+        if self.marvel(entity, mob) {
+            return true;
+        }
+        self.triumph(mob);
         if clock.is_multiple_of(10) {
             self.choose_target(entity, mob);
+        }
+        if self.recoil(entity, mob) {
+            return true;
+        }
+        if self.covet(entity, mob) {
+            return true;
         }
         let foe = mob.target.and_then(|id| self.creature(id));
         if mob.target.is_some() && foe.is_none() {
@@ -889,10 +973,15 @@ impl Server {
         if let Some(foe) = foe {
             return self.fight(entity, mob, foe);
         }
+        self.stand_down(mob);
+        self.cool_off(mob);
         if mob.swelling || mob.swell > 0 {
             mob.dirty |= mob.swelling;
             mob.swelling = false;
             mob.swell = (mob.swell - 1).max(0);
+        }
+        if self.cower(entity, mob) || self.revel(entity, mob) {
+            return true;
         }
         if mob.panic > 0 {
             if mob.resting() {
@@ -909,7 +998,7 @@ impl Server {
             self.go(entity, mob, goal, mob.species.flight);
             return true;
         }
-        if mob.love > 0 && self.court(index, entity, mob) {
+        if mob.love > 0 && self.court(index, entity, mob) || self.roam(entity, mob) {
             return true;
         }
         if mob.folk.is_some() && self.dwell(entity, mob) {
@@ -921,7 +1010,7 @@ impl Server {
         if self.attend(entity, mob) {
             return true;
         }
-        if !mob.species.food.is_empty() && clock.is_multiple_of(5) {
+        if !mob.species.food.is_empty() && mob.species.name != "hoglin" && clock.is_multiple_of(5) {
             let food = &mob.species.food;
             let tempting = |p: &crate::player::Player| {
                 [false, true].iter().any(|offhand| food.contains(&p.hand(*offhand).id) && !p.hand(*offhand).is_empty())
@@ -937,20 +1026,26 @@ impl Server {
                 return true;
             }
         }
-        if mob.baby() && !mob.species.monster() && clock.is_multiple_of(20) {
+        if mob.baby() && !mob.species.ageless() && clock.is_multiple_of(20) {
             let name = mob.species.name;
-            let parent = self.nearest_mob(entity.pos, 8.0, |other| other.species.name == name && !other.baby());
-            if let Some(parent) = parent.filter(|p| distance(p.pos, entity.pos) > 3.0) {
+            let (near, far) = if name == "hoglin" { (5.0, 16.0) } else { (3.0, 8.0) };
+            let parent = self.nearest_mob(entity.pos, far, |other| other.species.name == name && !other.baby());
+            if let Some(parent) = parent.filter(|p| distance(p.pos, entity.pos) > near) {
                 self.go(entity, mob, parent.pos, mob.species.tempted);
                 return true;
             }
         }
         let restless = match mob.species.gait {
+            _ if mob.species.name == "strider" => 60,
             Gait::Fly => 10,
             Gait::Swim => 40,
             _ => 120,
         };
         if mob.resting() && self.rng.below(restless) == 0 && mob.idle < 100 {
+            if mob.species.name == "ghast" {
+                self.drift_about(entity, mob);
+                return true;
+            }
             let goal = self.stroll_goal(entity.pos, 10, None);
             self.go(entity, mob, goal, mob.species.stroll);
         }
@@ -958,14 +1053,20 @@ impl Server {
     }
 
     pub fn choose_target(&mut self, entity: &Entity, mob: &mut Mob) {
+        if self.feud(entity, mob) {
+            return;
+        }
         let species = mob.species;
         let eyes = mob.eyes(entity.pos);
         if let Some(foe) = mob.target.and_then(|id| self.creature(id)) {
             let harmless = foe.player.is_some_and(|pid| !self.players[pid].mode.mortal() || self.level.difficulty == 0);
+            // Out of sight for a while is out of mind, for angry ones it takes longer.
+            mob.lost = if self.sees(eyes, foe.eyes) { 0 } else { mob.lost + 10 };
+            let harmless = harmless || mob.lost > if mob.anger > 0 { 300 } else { 60 };
             if !harmless && distance(foe.pos, entity.pos) <= species.sight * 1.2 {
                 return;
             }
-            mob.target = None;
+            (mob.target, mob.lost) = (None, 0);
             mob.dirty = true;
         }
         if species.attack == Attack::None || mob.baby() && !species.monster() {
@@ -981,22 +1082,7 @@ impl Server {
             _ => species.temper == Temper::Hostile,
         };
         if self.level.difficulty > 0 && seeks {
-            let sight = species.sight;
-            let seen = |p: &crate::player::Player| {
-                let hidden = if p.effects.level("invisibility") > 0 {
-                    0.1
-                } else if p.sneaking {
-                    0.8
-                } else {
-                    1.0
-                };
-                p.mode.mortal() && distance(p.pos, entity.pos) <= sight * hidden
-            };
-            if let Some((pid, _)) = self.nearest_player(entity.pos, sight, seen)
-                && self.sees(eyes, self.players[pid].eyes())
-            {
-                found = Some(self.players[pid].entity);
-            }
+            found = self.noticed(entity, mob).map(|pid| self.players[pid].entity);
         } else if species.teleports && self.level.difficulty > 0 {
             found = self.starer(eyes);
         }
@@ -1013,6 +1099,30 @@ impl Server {
             mob.dirty = true;
             mob.repath = 0;
         }
+    }
+
+    /// Nearest player this creature sees and would attack
+    pub fn noticed(&self, entity: &Entity, mob: &Mob) -> Option<Pid> {
+        if self.level.difficulty == 0 {
+            return None;
+        }
+        let (name, sight, eyes) = (mob.species.name, mob.species.sight, mob.eyes(entity.pos));
+        let flat = matches!(name, "ghast" | "slime" | "magma_cube");
+        let seen = |p: &crate::player::Player| {
+            let hidden = if p.effects.level("invisibility") > 0 {
+                0.1
+            } else if p.sneaking {
+                0.8
+            } else {
+                1.0
+            };
+            p.mode.mortal()
+                && distance(p.pos, entity.pos) <= sight * hidden
+                && !(name == "piglin" && self.gilded(p))
+                && !(flat && (p.pos[1] - entity.pos[1]).abs() > 4.0)
+                && self.sees(eyes, p.eyes())
+        };
+        self.nearest_player(entity.pos, sight, seen).map(|(pid, _)| pid)
     }
 
     /// A player who looks this enderman in the eyes.
@@ -1097,6 +1207,9 @@ impl Server {
         let mut goal = block_at([to[0], to[1] + 0.1, to[2]]);
         // A target in the air means the ground below it.
         for _ in 0..8 {
+            if walker.treads && self.world.data.fluid[usize::from(self.world.block(goal))] == 2 {
+                break;
+            }
             if !self.data.collision(self.world.block(goal.offset(0, -1, 0))).is_empty() {
                 break;
             }
@@ -1121,7 +1234,7 @@ impl Server {
         };
         let Some(partner) = self.nearest_mob(entity.pos, 8.0, fits) else { return false };
         mob.gaze = Some((partner.eyes, 10));
-        self.go(entity, mob, partner.pos, 1.0);
+        self.go(entity, mob, partner.pos, if name == "hoglin" { 0.6 } else { 1.0 });
         if distance(partner.pos, entity.pos) > 3.0 {
             mob.mating = 0;
             return true;
@@ -1142,7 +1255,8 @@ impl Server {
         let bond = mob.bond.clone();
         self.spawn_mob(kind, entity.pos, |child| {
             child.growth = -CHILDHOOD;
-            child.look = if child.species.variant.is_some() || name == "sheep" { look } else { 0 };
+            child.look =
+                if child.species.variant.is_some() || matches!(name, "sheep" | "mooshroom") { look } else { 0 };
             child.kept = true;
             child.bond.inherit(&bond, &theirs.2);
             child.health = child.max_health();
@@ -1162,7 +1276,30 @@ impl Server {
         let away = distance(foe.pos, entity.pos);
         let visible = self.sees(eyes, foe.eyes);
         mob.gaze = Some((foe.eyes, 10));
-        match mob.species.attack {
+        if mob.species.attack == Attack::Melee && self.joust(entity, mob, &foe, visible) {
+            return true;
+        }
+        // Whoever holds a crossbow uses it.
+        let crossbow = mob.species.name == "piglin" && self.data.item(mob.held.id).short_name() == "crossbow";
+        if mob.species.name == "zombified_piglin" && visible {
+            // Calls the others again and again.
+            mob.fiend.timer -= 1;
+            if mob.fiend.timer <= 0 {
+                if mob.fiend.timer < 0 {
+                    self.summon_kin(entity, mob, foe.id);
+                }
+                mob.fiend.timer = 80 + self.rng.below(41) as i32;
+            }
+        }
+        let range = if crossbow { 8.0 } else { 15.0 };
+        if crossbow {
+            let charged = visible && away < range && mob.cooldown > 30;
+            mob.dirty |= charged != mob.fiend.charged;
+            mob.fiend.charged = charged;
+        }
+        match if crossbow { Attack::Bow } else { mob.species.attack } {
+            Attack::Embers => self.salvo(entity, mob, &foe, visible),
+            Attack::Fireball => self.bombard(entity, mob, &foe, visible),
             Attack::Swell => {
                 let near = visible && away < if mob.swelling { 7.0 } else { 3.0 };
                 if near != mob.swelling {
@@ -1177,7 +1314,8 @@ impl Server {
                     let [x, y, z] = entity.pos;
                     let breaks = self.level.rules.mob_griefing;
                     let culprit = Foe { id: entity.id, pos: entity.pos, name: mob.species.name };
-                    self.blast([x, y, z], 3.0, None, breaks, Some(culprit));
+                    let power = if mob.charged { 6.0 } else { 3.0 };
+                    self.blast([x, y, z], power, Blame::Mob(culprit), breaks, false);
                     return false;
                 }
                 if near {
@@ -1186,16 +1324,20 @@ impl Server {
                     self.go(entity, mob, foe.pos, 1.0);
                 }
             }
-            Attack::Bow if visible && away < 15.0 => {
+            Attack::Bow if visible && away < range => {
                 mob.halt();
                 if away < 5.0 {
                     // Keeps its distance instead of getting beaten up.
                     let back = std::array::from_fn(|i| entity.pos[i] * 2.0 - foe.pos[i]);
-                    self.go(entity, mob, back, 1.0);
+                    self.go(entity, mob, back, if crossbow { 0.75 } else { 1.0 });
                 }
                 if mob.cooldown == 0 {
                     self.shoot(entity, mob, &foe);
-                    mob.cooldown = if self.level.difficulty == 3 { 40 } else { 60 };
+                    mob.cooldown = match self.level.difficulty {
+                        _ if crossbow => 45 + self.rng.below(20) as i32,
+                        3 => 40,
+                        _ => 60,
+                    };
                 }
             }
             Attack::Spell => self.conjure(entity, mob, &foe, visible),
@@ -1238,7 +1380,12 @@ impl Server {
             if species.name == "slime" && mob.size <= 1 {
                 return;
             }
-            damage = mob.size as f32;
+            damage = mob.size as f32 + if species.name == "magma_cube" { 2.0 } else { 0.0 };
+        }
+        let hoglin = matches!(species.name, "hoglin" | "zoglin");
+        if hoglin {
+            mob.cooldown = if mob.baby() { 15 } else { 40 };
+            damage = if mob.baby() { 0.5 } else { damage / 2.0 + self.rng.below(damage as u32) as f32 };
         }
         if !mob.held.is_empty() {
             damage += self.data.item(mob.held.id).attack_damage;
@@ -1246,18 +1393,27 @@ impl Server {
         if species.name == "iron_golem" {
             damage = 7.5 + self.rng.below(15) as f32;
             self.tracker.emit(entity.cell, &packets::entity_event(entity.id, 4));
+        } else if hoglin {
+            self.tracker.emit(entity.cell, &packets::entity_event(entity.id, 4));
+            self.mob_sound(&format!("entity.{}.attack", species.name), mob, entity.pos);
         } else {
             self.tracker.emit(entity.cell, &packets::swing(entity.id, false, None));
         }
         let culprit = Foe { id: entity.id, pos: entity.pos, name: species.name };
+        let blocked = foe.player.is_some_and(|pid| self.shielded(pid, entity.pos));
         let hit = match (foe.player, foe.index) {
             (Some(pid), _) => self.hurt_by(pid, "mob_attack", self.scaled(damage), None, Some(culprit)),
             (_, Some(index)) => self.hurt_mob(index, "mob_attack", damage, Some(entity.id)),
             _ => false,
         };
+        // Not even a shield helps against being tossed.
+        if hoglin && !mob.baby() && (hit || blocked) {
+            self.toss(entity.pos, foe);
+        }
         if !hit {
             return;
         }
+        self.gore(entity, mob, foe);
         if let Some(index) = foe.index {
             if species.name.starts_with("zombie") || matches!(species.name, "husk" | "drowned") {
                 self.infect(index);
@@ -1265,7 +1421,8 @@ impl Server {
             self.strike_back(index, entity.id);
         }
         if let (Some(pid), Some((effect, normal, hard))) = (foe.player, species.venom) {
-            let seconds = [0, 0, normal, hard][self.level.difficulty.min(3) as usize];
+            let easy = if species.name == "wither_skeleton" { normal } else { 0 };
+            let seconds = [0, easy, normal, hard][self.level.difficulty.min(3) as usize];
             if seconds > 0
                 && let Some(id) = self.data.effect_id(effect)
             {
@@ -1292,6 +1449,7 @@ impl Server {
             && mob.alive()
             && mob.species.attack != Attack::None
             && mob.species.temper != Temper::Timid
+            && !crate::tribes::tribal(mob.species.name)
             && mob.target.is_none()
             && !(mob.baby() && !mob.species.monster())
         {
@@ -1336,7 +1494,11 @@ impl Server {
         };
         self.hurl(entity.id, "arrow", item, from, aim, (1.6, f64::from(14 - difficulty * 4)), Some(arrow));
         let pitch = 1.0 / (self.rng.f32() * 0.4 + 0.8);
-        let bow = if mob.species.name == "pillager" { "item.crossbow.shoot" } else { "entity.skeleton.shoot" };
+        let bow = if self.data.item(mob.held.id).short_name() == "crossbow" {
+            "item.crossbow.shoot"
+        } else {
+            "entity.skeleton.shoot"
+        };
         self.sound(bow, HOSTILE, entity.pos, 1.0, pitch);
     }
 
@@ -1453,13 +1615,23 @@ impl Server {
     pub fn travel(&mut self, entity: &mut Entity, mob: &mut Mob, step: Option<([f64; 3], bool)>) {
         let species = mob.species;
         let feet = self.world.block(block_at([entity.pos[0], entity.pos[1] + 0.3, entity.pos[2]]));
-        let fluid = self.data.fluid[usize::from(feet)];
+        let mut fluid = self.data.fluid[usize::from(feet)];
+        if mob.treads_lava() && fluid == 2 {
+            if self.crust(entity.pos).is_some_and(|crust| entity.pos[1] >= crust - 1e-6) {
+                fluid = 0;
+            } else {
+                // Rises to the surface.
+                entity.velocity[1] += 0.05;
+            }
+        }
         let floating = match species.gait {
             Gait::Fly => mob.alive(),
             Gait::Swim | Gait::Both => fluid == 1 && mob.alive(),
             _ => false,
         };
-        if let Some((goal, _)) = step {
+        // Ghasts keep looking at their victim.
+        let aims = species.name == "ghast" && mob.target.is_some();
+        if let Some((goal, _)) = step.filter(|_| !aims) {
             entity.yaw = turn(entity.yaw, facing(entity.pos, goal), if floating { 20.0 } else { 90.0 });
         }
         let wanted = if floating {
@@ -1471,7 +1643,14 @@ impl Server {
         };
         let body = mob.body(entity.pos);
         let step_up = if entity.ground && !floating { species.step } else { 0.0 };
-        let moved = self.world.walk(body, wanted, step_up);
+        let mut moved = self.world.walk(body, wanted, step_up);
+        if mob.treads_lava()
+            && let Some(crust) = self.crust(std::array::from_fn(|i| entity.pos[i] + moved[i]))
+            && entity.pos[1] >= crust - 1e-6
+            && entity.pos[1] + moved[1] < crust
+        {
+            moved[1] = crust - entity.pos[1];
+        }
         let falling = !entity.ground && moved[1] < 0.0;
         entity.pos = std::array::from_fn(|i| entity.pos[i] + moved[i]);
         entity.ground = wanted[1] < 0.0 && moved[1] > wanted[1] + 1e-9;
@@ -1520,7 +1699,10 @@ impl Server {
         } else {
             entity.velocity[1] * if fluid == 1 { 0.8 } else { 0.5 } - 0.02
         };
-        if species.name == "chicken" && !entity.ground && entity.velocity[1] < 0.0 {
+        if fluid == 1 {
+            entity.velocity[1] = self.world.buoyed(&self.tables, body, entity.velocity[1]);
+        }
+        if matches!(species.name, "chicken" | "blaze") && !entity.ground && entity.velocity[1] < 0.0 {
             entity.velocity[1] *= 0.6;
         }
     }
@@ -1530,9 +1712,10 @@ impl Server {
         let cruise = match mob.species.name {
             "dolphin" | "phantom" => 0.35,
             "vex" => 0.3,
+            "ghast" => 0.25,
             "parrot" | "bat" | "allay" => 0.2,
-            "squid" | "glow_squid" | "tadpole" | "ghast" | "happy_ghast" => 0.08,
-            "bee" | "blaze" | "guardian" | "elder_guardian" => 0.15,
+            "squid" | "glow_squid" | "tadpole" | "happy_ghast" => 0.08,
+            "bee" | "guardian" | "elder_guardian" => 0.15,
             _ => 0.1,
         } * if mob.panic > 0 { 1.6 } else { 1.0 };
         let mut wanted = [0.0; 3];
@@ -1566,7 +1749,8 @@ impl Server {
                 forward = false;
                 mob.hop -= 1;
                 if mob.hop <= 0 && step.is_some() {
-                    mob.hop = (10 + self.rng.below(20) as i32) / if mob.target.is_some() { 3 } else { 1 };
+                    let slow = if mob.species.name == "magma_cube" { 4 } else { 1 };
+                    mob.hop = (10 + self.rng.below(20) as i32) * slow / if mob.target.is_some() { 3 } else { 1 };
                     (jump, forward) = (true, true);
                     let name =
                         format!("entity.{}.{}", mob.species.name, if mob.size > 1 { "jump" } else { "jump_small" });
@@ -1579,8 +1763,12 @@ impl Server {
         if fluid != 0 && mob.alive() && self.rng.below(5) > 0 {
             // Keeps itself above water.
             entity.velocity[1] += 0.04;
+            if fluid == 2 && mob.species.name == "magma_cube" {
+                entity.velocity[1] = 0.22 + 0.05 * f64::from(mob.size);
+            }
         } else if jump && entity.ground {
-            entity.velocity[1] = 0.42;
+            let extra = if mob.species.name == "magma_cube" { 0.1 * f64::from(mob.size) } else { 0.0 };
+            entity.velocity[1] = 0.42 + extra;
         }
         if !forward {
             return;
@@ -1676,7 +1864,9 @@ impl Server {
         mob.voice += 1;
         if (self.rng.below(1000) as i32) < mob.voice {
             mob.voice = if mob.species.monster() { -80 } else { -120 };
-            if let Some(sound) = mob.species.ambient {
+            if let Some(name) = self.chatter(entity, mob) {
+                self.mob_sound(&name, mob, entity.pos);
+            } else if let Some(sound) = mob.species.ambient {
                 self.voice(sound, mob, entity.pos);
             }
         }
@@ -1797,6 +1987,8 @@ impl Server {
         if let Some(pid) = player {
             mob.credit = Some((self.players[pid].name().to_owned(), self.world.tick));
         }
+        let loudness = if mob.health > 0.0 { frequency::DAMAGE } else { frequency::DIE };
+        self.world.vibrate(entity.pos, loudness, player.is_some());
         if !recent {
             mob.hurt_at = Some(entity.age);
             self.tracker.emit(entity.cell, &packets::damage(entity.id, id, source));
@@ -1827,6 +2019,13 @@ impl Server {
     pub fn react(&mut self, entity: &mut Entity, mob: &mut Mob, attacker: Option<Creature>) {
         let species = mob.species;
         mob.bond.sits = false;
+        mob.fiend.calm = 0;
+        if let Some(attacker) = &attacker
+            && self.affront(entity, mob, attacker)
+        {
+            mob.love = 0;
+            return;
+        }
         if attacker.is_some_and(|a| a.player.is_some_and(|pid| self.owned_by(mob, pid))) {
             return;
         }
@@ -1838,7 +2037,7 @@ impl Server {
             return;
         };
         mob.love = 0;
-        if species.temper == Temper::Timid || species.attack == Attack::None || mob.baby() && !species.monster() {
+        if species.temper == Temper::Timid || species.attack == Attack::None || mob.baby() && !species.ageless() {
             mob.panic = 100;
             mob.repath = 0;
             mob.halt();
@@ -1852,18 +2051,23 @@ impl Server {
         mob.anger = 400 + self.rng.below(400) as i32;
         mob.repath = 0;
         if matches!(species.name, "wolf" | "bee" | "zombified_piglin" | "polar_bear") {
-            for index in self.mobs_near(mob.body(entity.pos).grown([species.sight, 10.0, species.sight])) {
-                if let Some(Kind::Mob(friend)) = self.entities.get_mut(index).map(|e| &mut e.kind)
-                    && friend.species.name == species.name
-                    && (!friend.bond.tame || friend.bond.owner == mob.bond.owner)
-                    && !friend.bond.sits
-                    && friend.target.is_none()
-                    && !friend.baby()
-                {
-                    friend.target = Some(attacker.id);
-                    friend.anger = 400;
-                    friend.dirty = true;
-                }
+            self.summon_kin(entity, mob, attacker.id);
+        }
+    }
+
+    /// Everyone of its kind nearby joins in.
+    fn summon_kin(&mut self, entity: &Entity, mob: &Mob, foe: i32) {
+        let species = mob.species;
+        for index in self.mobs_near(mob.body(entity.pos).grown([species.sight, 10.0, species.sight])) {
+            let anger = 400 + self.rng.below(381) as i32;
+            if let Some(Kind::Mob(friend)) = self.entities.get_mut(index).map(|e| &mut e.kind)
+                && friend.species.name == species.name
+                && (!friend.bond.tame || friend.bond.owner == mob.bond.owner)
+                && !friend.bond.sits
+                && friend.target.is_none()
+                && (!friend.baby() || species.ageless())
+            {
+                (friend.target, friend.anger, friend.dirty) = (Some(foe), anger, true);
             }
         }
     }
@@ -1901,6 +2105,34 @@ impl Server {
         }
     }
 
+    /// Wool that falls off a sheep of this color when it is sheared
+    pub fn fleece(&mut self, pos: [f64; 3], color: usize) {
+        const NAMES: [&str; 16] = [
+            "white_wool",
+            "orange_wool",
+            "magenta_wool",
+            "light_blue_wool",
+            "yellow_wool",
+            "lime_wool",
+            "pink_wool",
+            "gray_wool",
+            "light_gray_wool",
+            "cyan_wool",
+            "purple_wool",
+            "blue_wool",
+            "brown_wool",
+            "green_wool",
+            "red_wool",
+            "black_wool",
+        ];
+        self.sound("entity.sheep.shear", NEUTRAL, pos, 1.0, 1.0);
+        let wool = self.data.tag("minecraft:item", "minecraft:wool");
+        let id = self.data.item_id(NAMES[color]).or(wool.first().copied()).unwrap_or(0);
+        for _ in 0..1 + self.rng.below(3) {
+            self.scatter([pos[0], pos[1] + 1.0, pos[2]], ItemStack::new(id, 1));
+        }
+    }
+
     /// Effect of a splash potion with an instant consequence.
     pub fn splash_mob(&mut self, index: usize, effect: &str, level: u8, share: f64, source: Option<i32>) {
         let Some(Kind::Mob(mob)) = self.entities.get_mut(index).map(|e| &mut e.kind) else { return };
@@ -1927,22 +2159,24 @@ impl Server {
         if let Some(sound) = mob.species.death {
             self.voice(sound, mob, entity.pos);
         }
-        self.unleash(entity, mob, true);
+        self.unleash(entity, &mut mob.rope, true);
         if !mob.bond.bags.is_empty() {
             let chest = ItemStack::new(self.data.item_id("chest").unwrap_or(0), 1);
             self.scatter(entity.pos, chest);
         }
         let belongings = [std::mem::take(&mut mob.bond.saddle), std::mem::take(&mut mob.bond.armor)];
-        for item in belongings.into_iter().chain(std::mem::take(&mut mob.bond.bags)) {
+        for item in belongings.into_iter().chain(std::mem::take(&mut mob.bond.bags)).chain(mob.hoard.empty()) {
             self.scatter(entity.pos, item);
+        }
+        let credit = mob.credit.as_ref().filter(|(_, at)| self.world.tick < at + CREDIT);
+        let winner = killer.or_else(|| self.players.by_name(&credit?.0));
+        if let Some(winner) = winner {
+            self.count_kill(winner, false);
         }
         if !self.level.rules.mob_drops {
             return;
         }
-        let credit = mob.credit.as_ref().filter(|(_, at)| self.world.tick < at + CREDIT);
-        let winner = killer.or_else(|| self.players.by_name(&credit?.0));
-        let monster = mob.species.monster();
-        if mob.baby() && !monster {
+        if mob.baby() && !mob.species.ageless() {
             return;
         }
         if let Some(table) = mob.species.loot {
@@ -1965,11 +2199,21 @@ impl Server {
             }
         }
         let looting = winner.map_or(0, |pid| self.players[pid].enchantment(self.players[pid].hand(false), "looting"));
+        let gifts = mob.hoard.gifts;
+        let given_to = |slot: usize| gifts & 1 << slot != 0;
+        if given_to(4) {
+            self.scatter(entity.pos, std::mem::take(&mut mob.held));
+        }
         if winner.is_some() && !mob.held.is_empty() && self.rng.f32() < 0.085 + 0.01 * looting as f32 {
             let mut held = mob.held.clone();
             let max = self.data.item(held.id).max_damage;
             held.set_damage(self.rng.below(max.max(1) as u32) as i32);
             self.scatter(entity.pos, held);
+        }
+        for (slot, plate) in mob.hoard.plates.clone().into_iter().enumerate().filter(|(_, plate)| !plate.is_empty()) {
+            if given_to(slot) || winner.is_some() && self.rng.f32() < 0.085 + 0.01 * looting as f32 {
+                self.scatter(entity.pos, plate);
+            }
         }
         if let Some(pid) = winner {
             let dice = self.rng.below(3) as i32;
@@ -2023,7 +2267,7 @@ impl Server {
         if !player.present() || creature.body.distance(player.eyes()) > 6.0 {
             return;
         }
-        if self.tend(pid, index, offhand) || self.greet(pid, index, offhand) {
+        if self.barter(pid, index, offhand) || self.tend(pid, index, offhand) || self.greet(pid, index, offhand) {
             return;
         }
         let item = self.players[pid].hand(offhand).clone();
@@ -2045,7 +2289,9 @@ impl Server {
             }
             return;
         }
-        if species.food.contains(&item.id) && (species.group == CREATURE || species.name == "axolotl") {
+        if species.food.contains(&item.id)
+            && (species.group == CREATURE || matches!(species.name, "axolotl" | "hoglin"))
+        {
             let shy = matches!(species.name, "wolf" | "cat" | "nautilus") && !mob.bond.tame;
             if shy || matches!(species.name, "parrot" | "mule" | "skeleton_horse" | "zombie_horse") {
                 return;
@@ -2071,30 +2317,7 @@ impl Server {
                 let meta = mob.metadata(target);
                 self.tracker.emit(cell, &meta);
                 self.world.touch(cell);
-                self.sound("entity.sheep.shear", NEUTRAL, pos, 1.0, 1.0);
-                let wool = self.data.tag("minecraft:item", "minecraft:wool");
-                const NAMES: [&str; 16] = [
-                    "white_wool",
-                    "orange_wool",
-                    "magenta_wool",
-                    "light_blue_wool",
-                    "yellow_wool",
-                    "lime_wool",
-                    "pink_wool",
-                    "gray_wool",
-                    "light_gray_wool",
-                    "cyan_wool",
-                    "purple_wool",
-                    "blue_wool",
-                    "brown_wool",
-                    "green_wool",
-                    "red_wool",
-                    "black_wool",
-                ];
-                let id = self.data.item_id(NAMES[color]).or(wool.first().copied()).unwrap_or(0);
-                for _ in 0..1 + self.rng.below(3) {
-                    self.scatter([pos[0], pos[1] + 1.0, pos[2]], ItemStack::new(id, 1));
-                }
+                self.fleece(pos, color);
                 self.wear_hand(pid, offhand, 1);
                 return;
             }
@@ -2196,6 +2419,10 @@ mod tests {
             ("Mob.DATA_MOB_FLAGS_ID", 0),
             ("Sheep.DATA_WOOL_ID", 0),
             ("Creeper.DATA_SWELL_DIR", 1),
+            ("Creeper.DATA_IS_POWERED", 8),
+            ("MushroomCow.DATA_TYPE", 1),
+            ("LivingEntity.DATA_LIVING_ENTITY_FLAGS", 0),
+            ("AbstractBoat.DATA_ID_BUBBLE_TIME", 1),
             ("Enderman.DATA_CREEPY", 8),
             ("Spider.DATA_FLAGS_ID", 0),
             ("AbstractCubeMob.ID_SIZE", 1),
@@ -2220,5 +2447,13 @@ mod tests {
         (sheep.health, sheep.growth, sheep.look, sheep.sheared, sheep.kept) = (3.5, -200, 14, true, true);
         let copy = Mob::restore(sheep.species, &sheep.store(Compound::new()), &mut rng);
         assert_eq!((copy.health, copy.growth, copy.look, copy.sheared, copy.kept), (3.5, -200, 14, true, true));
+        let mut creeper = Mob::new(species::by_name("creeper").unwrap(), &mut rng);
+        (creeper.charged, creeper.rope.fence) = (true, Some(BlockPos::new(4, -60, 9)));
+        let copy = Mob::restore(creeper.species, &creeper.store(Compound::new()), &mut rng);
+        assert_eq!((copy.charged, copy.rope), (true, creeper.rope));
+        let mut husk = Mob::new(species::by_name("husk").unwrap(), &mut rng);
+        husk.held = ItemStack::new(data().item_id("iron_spear").unwrap(), 1);
+        let copy = Mob::restore(husk.species, &husk.store(Compound::new()), &mut rng);
+        assert_eq!(copy.held, husk.held);
     }
 }

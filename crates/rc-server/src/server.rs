@@ -14,7 +14,7 @@ use rc_protocol::crypto::hashed_seed;
 use rc_protocol::{BlockPos, Compound, Text, Uuid, Write};
 use rc_world::chunk::BlockEntity;
 use rc_world::storage::Storage;
-use rc_world::{ChunkPos, ItemStack};
+use rc_world::{ChunkPos, Dim, ItemStack};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Event;
@@ -28,13 +28,17 @@ use crate::link;
 use crate::maps::Maps;
 use crate::net::{self, Join, Shared};
 use crate::packets::{self, Buf, game};
+use crate::physics::MAX_UPDATES;
 use crate::player::{GameMode, Player, Players, Relay};
 use crate::plugins::Plugins;
 use crate::pool::{Pool, Priority};
 use crate::raid::Saga;
+use crate::realm::Realm;
 use crate::recipes::Recipes;
+use crate::scores::Board;
 use crate::spawning::{Census, Habitat, Lairs};
 use crate::tracker::{Body, Tracker};
+use crate::vibrations::{Stride, frequency};
 use crate::view::{View, square};
 use crate::world::{Effect, Pid, World};
 
@@ -52,7 +56,8 @@ pub struct Ids {
     pub falling_block: i32,
     pub tnt: i32,
     pub clock: i32,
-    pub dimension: i32,
+    /// Type of each dimension
+    pub dimensions: [i32; Dim::ALL.len()],
 }
 
 impl Ids {
@@ -67,7 +72,10 @@ impl Ids {
             falling_block: entity("minecraft:falling_block")?,
             tnt: entity("minecraft:tnt")?,
             clock: find("minecraft:world_clock", OVERWORLD)?,
-            dimension: find("minecraft:dimension_type", OVERWORLD)?,
+            dimensions: {
+                let [overworld, nether] = Dim::ALL.map(|dim| find("minecraft:dimension_type", dim.name()));
+                [overworld?, nether?]
+            },
         })
     }
 }
@@ -205,6 +213,8 @@ pub struct Server {
     pub storage: Arc<Storage>,
     pub events: Receiver<Event>,
     pub world: World,
+    /// The dimensions nobody is working on right now
+    pub parked: Vec<Realm>,
     pub players: Players,
     pub entities: Entities,
     pub habitats: Vec<Habitat>,
@@ -224,6 +234,8 @@ pub struct Server {
     /// Brewing stands in which something happens, and beacons with an effect
     pub stands: FxHashSet<BlockPos>,
     pub beacons: FxHashSet<BlockPos>,
+    /// Monster spawners and the ticks until their next round
+    pub spawners: FxHashMap<BlockPos, i32>,
     pub stop: Option<String>,
     pub dir: PathBuf,
     /// Reload scripts at the beginning of the next tick
@@ -234,12 +246,21 @@ pub struct Server {
     /// Saved data of players who left recently. Newer than anything still coming from the disk.
     recent: FxHashMap<Uuid, (u64, Compound)>,
     saves: Arc<Saves>,
-    simulated: Vec<ChunkPos>,
+    pub simulated: Vec<ChunkPos>,
     next_entity: i32,
     pub tree: Vec<Buf>,
     /// Thorns that prick at the end of the tick: attacker, wearer, damage
     pub stings: Vec<(i32, i32, f32)>,
     pub maps: Maps,
+    /// Hopper minecarts that want to take something in
+    pub hungry: Vec<usize>,
+    /// Carts with a command block whose turn has come
+    pub callers: Vec<i32>,
+    pub board: Board,
+    /// Result of the last command, for `/execute store`
+    pub outcome: i32,
+    /// Steps of everyone near a sculk sensor
+    pub strides: FxHashMap<i32, Stride>,
 }
 
 pub struct Parts {
@@ -251,6 +272,8 @@ pub struct Parts {
     pub storage: Arc<Storage>,
     pub events: Receiver<Event>,
     pub world: World,
+    /// Worlds of the other dimensions
+    pub others: Vec<World>,
     pub level: Level,
     pub plugins: Plugins,
 }
@@ -264,6 +287,7 @@ impl Server {
             shards: std::array::from_fn(|_| Mutex::new(())),
         };
         let saga = Saga::restore(&parts.level.saga);
+        let board = Board::load(&parts.level.board);
         let mut server = Self {
             ids: Ids::new(parts.data)?,
             tables: Tables::new(parts.data),
@@ -277,6 +301,7 @@ impl Server {
             storage: parts.storage,
             events: parts.events,
             world: parts.world,
+            parked: parts.others.into_iter().map(|world| Realm::new(world, threshold)).collect(),
             players: Players::default(),
             entities: Entities::default(),
             habitats: Habitat::load(parts.data),
@@ -293,18 +318,29 @@ impl Server {
             furnaces: FxHashSet::default(),
             stands: FxHashSet::default(),
             beacons: FxHashSet::default(),
+            spawners: FxHashMap::default(),
             stop: None,
             dir: parts.dir,
             reload_plugins: false,
             plugins_busy: false,
             joining: VecDeque::new(),
             recent: FxHashMap::default(),
+            hungry: Vec::new(),
+            callers: Vec::new(),
+            board,
+            outcome: 0,
+            strides: FxHashMap::default(),
             saves: Arc::new(saves),
             simulated: Vec::new(),
             next_entity: 0,
             tree: Vec::new(),
         };
-        server.world.tick = server.level.age.unsigned_abs();
+        let age = server.level.age.unsigned_abs();
+        server.everywhere(|server| {
+            server.world.tick = age;
+            let known = server.level.portals.long_array(server.world.dim.name()).unwrap_or_default();
+            server.world.portals = known.iter().map(|pos| BlockPos::unpack(*pos)).collect();
+        });
         server.tree = (0..=4).map(|level| server.command_tree(level)).collect();
         // The surroundings of the spawn point stay loaded permanently.
         let radius = server.config.settings.performance.pregenerate_spawn_radius;
@@ -392,9 +428,9 @@ impl Server {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Join(join) => self.joining.push_back(join),
-            Event::World(done) => self.world.finish(done),
-            Event::Console(line) => self.execute(&mut Source::Console, &line),
-            Event::Remote { command, reply } => self.execute(&mut Source::Remote(reply), &command),
+            Event::World(dim, done) => self.visit(dim, |server| server.world.finish(done)),
+            Event::Console(line) => _ = self.execute(&mut Source::Console, &line),
+            Event::Remote { command, reply } => _ = self.execute(&mut Source::Remote(reply), &command),
             Event::Task(task) => task(self),
             Event::Stop => self.stop = Some("Stopping the server".into()),
         }
@@ -409,14 +445,14 @@ impl Server {
                 break;
             }
         }
-        self.world.tick += 1;
+        self.everywhere(|server| server.world.tick += 1);
         let tick = self.world.tick;
         let mut mark = start;
         for _ in 0..JOINS_PER_TICK {
             let Some(join) = self.joining.pop_front() else { break };
             self.join(*join);
         }
-        self.settle_chunks();
+        self.everywhere(Self::settle_chunks);
         self.stats.lap(0, &mut mark);
         if std::mem::take(&mut self.reload_plugins) {
             self.reload_scripts();
@@ -427,28 +463,38 @@ impl Server {
         self.process_input();
         self.stats.lap(2, &mut mark);
         for pid in self.players.ids() {
-            self.tick_player(pid);
+            self.beside(pid, |server| server.tick_player(pid));
         }
         self.stats.lap(3, &mut mark);
-        self.tick_world();
+        self.everywhere(Self::tick_world);
         self.stats.lap(4, &mut mark);
-        self.populate();
-        self.tick_saga();
-        self.routes = MAX_ROUTES;
-        self.tick_entities();
-        self.settle_stings();
-        self.apply_effects();
+        self.everywhere(|server| {
+            server.populate();
+            if server.world.dim == Dim::Overworld {
+                server.tick_saga();
+            }
+            server.routes = MAX_ROUTES;
+            server.tick_entities();
+            server.settle_stings();
+            server.tick_machines();
+        });
+        self.follow_players();
         self.tick_time();
         self.stats.lap(5, &mut mark);
 
-        self.publish_blocks();
-        self.relay_players();
-        self.tracker.flush(&mut self.players);
+        self.everywhere(|server| {
+            server.publish_blocks();
+            server.relay_players();
+            server.tracker.flush(&mut server.players);
+        });
         self.stats.lap(6, &mut mark);
-        self.update_sight();
-        self.stream_chunks();
+        self.everywhere(|server| {
+            server.update_sight();
+            server.stream_chunks();
+        });
         self.stats.lap(7, &mut mark);
-        self.sync_windows();
+        self.publish_board();
+        self.everywhere(Self::sync_windows);
         if tick.is_multiple_of(20) {
             self.every_second();
         }
@@ -477,7 +523,48 @@ impl Server {
                     let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
                     self.sound(name, packets::sound::BLOCKS, at, volume, pitch);
                 }
+                Effect::Event(pos, action, param, block) => {
+                    self.tracker.emit(ChunkPos::of(pos), &packets::block_event(pos, action, param, block));
+                }
+                Effect::Level(kind, pos, value) => {
+                    self.tracker.emit(ChunkPos::of(pos), &packets::level_event(kind, pos, value));
+                }
+                Effect::Swing(pos, state) => {
+                    let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
+                    let pitch = 0.9 + self.rng.f32() * 0.1;
+                    self.sound(&self.swing_sound(state), packets::sound::BLOCKS, at, 1.0, pitch);
+                    let open = self.world.flag(state, "open");
+                    self.world.vibrate(at, if open { frequency::OPEN } else { frequency::CLOSE }, false);
+                }
+                Effect::Act(pos, act) => self.act(pos, act),
+                Effect::Ripple(from, pos, ticks) => {
+                    if let Some(kind) = self.data.registry_id("minecraft:particle_type", "minecraft:vibration") {
+                        self.tracker.emit(ChunkPos::of(pos), &packets::ripple(kind, from, pos, ticks));
+                    }
+                }
             }
+        }
+    }
+
+    /// Everything that works after the entities had their turn: moving blocks, hoppers, sensors.
+    fn tick_machines(&mut self) {
+        self.apply_effects();
+        self.tread();
+        self.tick_pistons();
+        self.world.calm(&self.tables, &mut self.rng);
+        self.tick_hoppers();
+        self.tick_crafters();
+        self.tick_jukeboxes();
+        self.tick_daylight();
+        self.tick_sensors();
+        self.tick_order_carts();
+        // One round of consequences: a dispenser may set off something new.
+        for _ in 0..4 {
+            self.world.calm(&self.tables, &mut self.rng);
+            if self.world.effects.is_empty() {
+                break;
+            }
+            self.apply_effects();
         }
     }
 
@@ -489,7 +576,9 @@ impl Server {
                 self.first_herds(pos);
             }
             self.world.resume_ticks(pos);
+            self.world.wake_columns(&self.tables, pos);
             self.world.unpack(pos);
+            self.world.note_portals(pos);
             let Some(live) = self.world.live(pos) else { continue };
             let furnaces = live.chunk.block_entities.iter().filter(|(_, e)| match e {
                 BlockEntity::Furnace(f) => f.burn_left > 0 || !f.items[0].is_empty(),
@@ -497,15 +586,24 @@ impl Server {
             });
             let furnaces: Vec<BlockPos> = furnaces.map(|(key, _)| live.chunk.entity_pos(*key)).collect();
             self.furnaces.extend(furnaces);
+            let states = live.chunk.block_entities.keys().map(|key| live.chunk.entity_pos(*key));
+            let works: Vec<(BlockPos, u16)> = states.map(|at| (at, self.world.block(at))).collect();
             for (key, entity) in &live.chunk.block_entities {
                 match entity {
                     BlockEntity::Brewing(_) => _ = self.stands.insert(live.chunk.entity_pos(*key)),
                     BlockEntity::Other(tag) if tag.string("primary_effect").is_some() => {
                         self.beacons.insert(live.chunk.entity_pos(*key));
                     }
+                    BlockEntity::Other(tag) if self.is_spawner(live.chunk.entity_pos(*key)) => {
+                        self.spawners.insert(live.chunk.entity_pos(*key), crate::spawners::delay_of(tag));
+                    }
                     _ => {}
                 }
             }
+            for (at, state) in works {
+                self.world.enlist(at, state);
+            }
+            self.world.resume_moving(pos);
         }
         for pos in std::mem::take(&mut self.world.gone) {
             if !self.world.is_loaded(pos) {
@@ -516,7 +614,18 @@ impl Server {
 
     fn tick_world(&mut self) {
         let tick = self.world.tick;
-        self.world.run_updates(&self.tables, &mut self.rng);
+        self.world.calm(&self.tables, &mut self.rng);
+        self.apply_effects();
+        self.world.begin_ticks();
+        self.world.handling = true;
+        let mut left = MAX_UPDATES;
+        self.world.digest(&self.tables, &mut self.rng, &mut left);
+        // Whatever acts outside the blocks does so before the next block has its turn.
+        while self.world.run_ticks(&self.tables, &mut self.rng, &mut left) {
+            self.apply_effects();
+            self.world.digest(&self.tables, &mut self.rng, &mut left);
+        }
+        self.world.handling = false;
         if tick.is_multiple_of(20) || self.simulated.is_empty() {
             self.world.simulated(&mut self.simulated);
         }
@@ -528,9 +637,17 @@ impl Server {
         if picks > 0 {
             self.world.random_ticks(&self.tables, &chunks, picks, &mut self.rng);
         }
+        self.world.calm(&self.tables, &mut self.rng);
+        let (tables, rng) = (&self.tables, &mut self.rng);
+        self.world.run_block_events(|world| world.digest(tables, rng, &mut left));
+        self.apply_effects();
         self.tick_furnaces();
         self.tick_stands();
         self.tick_beacons();
+        self.tick_spawners();
+        if self.world.dim.has_sky() {
+            self.tick_storm();
+        }
     }
 
     fn tick_time(&mut self) {
@@ -538,11 +655,12 @@ impl Server {
         if self.level.advance(&mut self.rng) {
             let raining = self.level.rain > 0.2;
             if raining != was_raining {
-                self.broadcast(&packets::game_event(if raining { game::RAIN_START } else { game::RAIN_STOP }, 0.0));
+                self.spread(&packets::game_event(if raining { game::RAIN_START } else { game::RAIN_STOP }, 0.0));
             }
-            self.broadcast(&packets::game_event(game::RAIN_LEVEL, self.level.rain));
-            self.broadcast(&packets::game_event(game::THUNDER_LEVEL, self.level.thunder));
+            self.spread(&packets::game_event(game::RAIN_LEVEL, self.level.rain));
+            self.spread(&packets::game_event(game::THUNDER_LEVEL, self.level.thunder));
         }
+        self.world.raining = self.level.rain > 0.2;
         self.tick_sleep();
         if self.world.tick.is_multiple_of(20) {
             self.broadcast(&self.time_packet());
@@ -573,7 +691,7 @@ impl Server {
     /// Reports movement and appearance of all players to their viewers.
     fn relay_players(&mut self) {
         let tick = self.world.tick;
-        for pid in self.players.ids() {
+        for pid in self.players.local_ids() {
             let player = &mut self.players[pid];
             let Some(cell) = player.cell else { continue };
             let mut next = Relay::new(player.pos, player.yaw, player.pitch, player.ground);
@@ -696,7 +814,7 @@ impl Server {
             };
             self.transfer(step.body, step.id, Some(step.from), exists.then_some(step.to));
         }
-        let ids = self.players.ids();
+        let ids = self.players.local_ids();
         for pid in &ids {
             let player = &mut self.players[*pid];
             let hidden = player.mode == GameMode::Spectator || player.dead.is_some_and(|at| self.world.tick > at + 20);
@@ -762,7 +880,7 @@ impl Server {
     }
 
     /// Reports a move to everyone for whom something appears or disappears.
-    fn transfer(&mut self, body: Body, id: i32, from: Option<ChunkPos>, to: Option<ChunkPos>) {
+    pub fn transfer(&mut self, body: Body, id: i32, from: Option<ChunkPos>, to: Option<ChunkPos>) {
         let seen = |tracker: &Tracker, pos: Option<ChunkPos>| -> Vec<Pid> {
             pos.map_or_else(Vec::new, |pos| tracker.watchers(pos).to_vec())
         };
@@ -795,7 +913,7 @@ impl Server {
 
     fn stream_chunks(&mut self) {
         // Start in rotation, so that in a crowd it is not always the same ones who go first.
-        let ids = self.players.ids();
+        let ids = self.players.local_ids();
         let start = if ids.is_empty() { 0 } else { self.world.tick as usize % ids.len() };
         for pid in ids[start..].iter().chain(&ids[..start]) {
             let player = &mut self.players[*pid];
@@ -809,8 +927,10 @@ impl Server {
         let (autosave, unload) =
             (performance.autosave_seconds.max(10) * 20, performance.unload_after_seconds.max(1) * 20);
         self.tend_maps();
-        let (tracker, entities) = (&self.tracker, &self.entities);
-        self.world.maintain(autosave, unload, &|pos| crate::entity::loose(tracker, entities, pos));
+        self.everywhere(|server| {
+            let (tracker, entities) = (&server.tracker, &server.entities);
+            server.world.maintain(autosave, unload, &|pos| crate::entity::loose(tracker, entities, pos));
+        });
         let due: Vec<Pid> =
             self.players.iter().filter(|(_, p)| tick - p.saved_at >= autosave).map(|(pid, _)| pid).collect();
         due.into_iter().for_each(|pid| _ = self.save_player(pid));
@@ -951,6 +1071,14 @@ impl Server {
         }
     }
 
+    /// Only for those in the current dimension
+    pub fn spread(&mut self, payload: &[u8]) {
+        let frame = link::shared(self.config.compression_threshold, payload);
+        for (_, player) in self.players.locals_mut() {
+            player.out.shared(frame.clone());
+        }
+    }
+
     /// Message to everyone and to the log.
     pub fn announce(&mut self, text: &Text) {
         info!("{}", text.ansi());
@@ -995,7 +1123,10 @@ impl Server {
         let saved = self.recent.remove(&id).map(|(_, state)| state).or_else(|| join.saved.clone());
         let entity = self.next_entity_id();
         let mut player = Player::new(entity, &join, level, self.config.compression_threshold, self.world.tick);
-        let placed = saved.as_ref().is_some_and(|tag| player.load_nbt(self.data, tag));
+        let mut placed = saved.as_ref().is_some_and(|tag| player.load_nbt(self.data, tag));
+        if !self.has_dim(player.dim) {
+            (player.dim, placed) = (Dim::Overworld, false);
+        }
         if saved.is_none() || self.config.force_game_mode {
             player.mode = GameMode::parse(&self.config.game_mode).unwrap_or(GameMode::Survival);
         }
@@ -1006,20 +1137,21 @@ impl Server {
             player.ground = true;
         }
         if !placed || saved.as_ref().and_then(|t| t.double("Health")).is_some_and(|h| h <= 0.0) {
-            player.pos = self.spawn_position(player.respawn);
+            player.dim = Dim::Overworld;
+            player.pos = self.spawn_position(player.respawn.filter(|_| player.respawn_dim == Dim::Overworld));
             player.yaw = self.level.spawn_yaw;
         }
         player.flying &= player.mode.may_fly();
         let ip = if self.config.log_ips { player.link.addr.to_string() } else { "<IP hidden>".into() };
         let at = player.block();
         let pid = self.players.insert(player);
-        self.welcome(pid);
+        self.beside(pid, |server| server.welcome(pid));
         info!("{}[{ip}] joined ({at}, entity {entity})", join.profile.name);
         let message = self.config.settings.chat.join_message.replace("{name}", &join.profile.name);
         if !message.is_empty() {
             self.broadcast(&packets::system_chat(&Text::legacy(&message), false));
         }
-        self.with_plugins(|plugin, server| plugin.on_join(server, pid));
+        self.beside(pid, |server| server.with_plugins(|plugin, server| plugin.on_join(server, pid)));
     }
 
     /// All packets a client needs to enter the game.
@@ -1029,8 +1161,9 @@ impl Server {
         login.varint(self.data.packets.play_out.login);
         login.extend_from_slice(&self.players[pid].entity.to_be_bytes());
         login.boolean(self.level.hardcore);
-        login.varint(1);
-        login.string(OVERWORLD);
+        let dims = self.dims();
+        login.varint(dims.len() as i32);
+        dims.iter().for_each(|dim| login.string(dim.name()));
         login.varint(self.config.max_players as i32);
         login.varint(radius);
         login.varint(self.config.simulation_distance);
@@ -1060,7 +1193,7 @@ impl Server {
         out.send(packets::entity_event(player.entity, 24 + player.level.min(4)));
         out.send(packets::spawn_point(OVERWORLD, spawn, yaw));
         out.send(time);
-        if rain > 0.0 {
+        if rain > 0.0 && self.world.dim.has_sky() {
             out.send(packets::game_event(game::RAIN_START, 0.0));
             out.send(packets::game_event(game::RAIN_LEVEL, rain));
             out.send(packets::game_event(game::THUNDER_LEVEL, thunder));
@@ -1069,6 +1202,7 @@ impl Server {
             out.send(packets::game_event(game::INSTANT_RESPAWN, 1.0));
         }
         self.introduce(pid);
+        self.send_board(pid);
         let player = &mut self.players[pid];
         let (pos, yaw, pitch) = (player.pos, player.yaw, player.pitch);
         player.out.send(packets::game_event(game::AWAIT_CHUNKS, 0.0));
@@ -1078,24 +1212,25 @@ impl Server {
 
     fn write_spawn_info(&self, pid: Pid, out: &mut Buf) {
         let player = &self.players[pid];
-        out.varint(self.ids.dimension);
-        out.string(OVERWORLD);
+        out.varint(self.ids.dimensions[player.dim as usize]);
+        out.string(player.dim.name());
         out.extend_from_slice(&hashed_seed(self.level.seed).to_be_bytes());
         out.varint(player.mode as i32);
         out.varint(0);
         out.boolean(false);
-        out.boolean(self.config.flat);
+        out.boolean(self.config.flat && player.dim == Dim::Overworld);
         out.boolean(false);
         out.varint(0);
-        out.varint(63);
+        out.varint(player.dim.sea_level());
     }
 
-    /// Resets the client after death or for a fresh start.
-    pub fn send_respawn(&mut self, pid: Pid) {
+    /// Resets the client after death or for another dimension. With `keep`, the player stays the same.
+    pub fn send_respawn(&mut self, pid: Pid, keep: bool) {
         let mut packet = Vec::with_capacity(64);
         packet.varint(self.data.packets.play_out.respawn);
         self.write_spawn_info(pid, &mut packet);
-        packet.push(0);
+        // Attributes and the visible state of the body
+        packet.push(if keep { 3 } else { 0 });
         let player = &mut self.players[pid];
         player.out.send(packet);
         player.out.send(packets::game_event(game::AWAIT_CHUNKS, 0.0));
@@ -1155,6 +1290,10 @@ impl Server {
         if self.players.get(pid).is_none() {
             return;
         }
+        self.beside(pid, |server| server.leave_here(pid));
+    }
+
+    fn leave_here(&mut self, pid: Pid) {
         self.with_plugins(|plugin, server| plugin.on_quit(server, pid));
         if self.players.get(pid).is_none() {
             return;
@@ -1166,13 +1305,7 @@ impl Server {
         let state = self.save_player(pid);
         let id = self.players[pid].profile.id;
         self.recent.insert(id, (self.world.tick, state));
-        if let Some(cell) = self.players[pid].cell.take() {
-            let entity = self.players[pid].entity;
-            self.tracker.remove(cell, Body::Player(pid));
-            self.transfer(Body::Player(pid), entity, Some(cell), None);
-        }
-        let view = std::mem::take(&mut self.players[pid].view);
-        self.release_view(pid, view);
+        self.hide_player(pid);
         self.forget_viewer(pid);
         let Some(player) = self.players.remove(pid) else { return };
         let reason = player.link.reason.lock().clone().unwrap_or_else(|| "Connection closed".into());
@@ -1185,7 +1318,7 @@ impl Server {
         }
     }
 
-    fn release_view(&mut self, pid: Pid, mut view: View) {
+    pub fn release_view(&mut self, pid: Pid, mut view: View) {
         let player = &mut self.players[pid];
         square(view.center, view.watching).for_each(|pos| self.tracker.unwatch(pos, pid));
         let center = view.center;
@@ -1205,7 +1338,14 @@ impl Server {
         let mode = GameMode::parse(&self.config.game_mode).unwrap_or(GameMode::Survival);
         let mut state = self.level.save(self.data, &self.config.level_name, mode as i32);
         let own = state.level.compound("RustCraft").cloned().unwrap_or_default();
-        state.level.put("RustCraft", own.with("saga", self.saga.store()));
+        let mut portals = own.compound("portals").cloned().unwrap_or_default();
+        for world in self.parked.iter().map(|realm| &realm.world).chain([&self.world]) {
+            let mut known: Vec<i64> = world.portals.iter().map(|pos| pos.pack()).collect();
+            known.sort_unstable();
+            portals.put(world.dim.name(), known);
+        }
+        state.level.put("RustCraft", own.with("saga", self.saga.store()).with("portals", portals));
+        state.scoreboard = Compound::new().with("DataVersion", self.data.data_version).with("data", self.board.save());
         let storage = self.storage.clone();
         self.world.pool.spawn(Priority::Low, move || {
             if let Err(e) = storage.save_records(state) {
@@ -1220,8 +1360,17 @@ impl Server {
             self.save_player(pid);
         });
         self.save_level();
-        let (tracker, entities) = (&self.tracker, &self.entities);
-        self.world.save_all(&|pos| crate::entity::loose(tracker, entities, pos))
+        let mut count = 0;
+        self.everywhere(|server| {
+            let (tracker, entities) = (&server.tracker, &server.entities);
+            count += server.world.save_all(&|pos| crate::entity::loose(tracker, entities, pos));
+        });
+        count
+    }
+
+    /// Changed chunks of all dimensions that are not on the disk yet
+    fn unsaved(&self) -> usize {
+        self.world.unsaved() + self.parked.iter().map(|realm| realm.world.unsaved()).sum::<usize>()
     }
 
     fn shutdown(&mut self) {
@@ -1238,9 +1387,9 @@ impl Server {
         let chunks = self.save_all();
         info!("Saving {}", crate::commands::count(chunks, "chunk", "chunks"));
         let deadline = Instant::now() + Duration::from_secs(120);
-        while self.world.unsaved() > 0 && Instant::now() < deadline {
+        while self.unsaved() > 0 && Instant::now() < deadline {
             match self.events.recv_timeout(Duration::from_millis(200)) {
-                Ok(Event::World(done)) => self.world.finish(done),
+                Ok(Event::World(dim, done)) => self.visit(dim, |server| server.world.finish(done)),
                 Ok(_) => {}
                 // What was changed during a running write now gets its turn.
                 Err(_) => {
@@ -1248,10 +1397,13 @@ impl Server {
                 }
             }
         }
-        if self.world.unsaved() > 0 {
-            warning!("{} chunks could not be saved", self.world.unsaved());
+        if self.unsaved() > 0 {
+            warning!("{} chunks could not be saved", self.unsaved());
         }
-        self.world.pool.finish();
+        self.parked.clear();
+        if let Some(pool) = Arc::get_mut(&mut self.world.pool) {
+            pool.finish();
+        }
         self.maps.save_all();
         self.world.sync();
         info!("Everything saved");

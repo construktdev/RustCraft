@@ -107,11 +107,14 @@ public final class Extractor {
                     break;
                 }
             }
+            out.append(",\"instrument\":");
+            quote(out, def.instrument().getSerializedName());
+            out.append(",\"measurable\":").append(def.hasAnalogOutputSignal());
             out.append(",\"block_entity\":").append(entity).append('}');
         }
 
         // Per state: [flags, light, dampening, fluid, fluid amount, hardness, shape index,
-        // supporting faces, color on maps]
+        // supporting faces, color on maps, reaction to pistons]
         Map<String, Integer> shapeIndex = new LinkedHashMap<>();
         shapeIndex.put("[]", 0);
         out.append("],\"states\":[");
@@ -171,7 +174,8 @@ public final class Extractor {
                 .append(',').append(num(state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)))
                 .append(',').append(index)
                 .append(',').append(sturdy)
-                .append(',').append(state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).id).append(']');
+                .append(',').append(state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).id)
+                .append(',').append(state.getPistonPushReaction().ordinal()).append(']');
         }
 
         out.append("],\"shapes\":[");

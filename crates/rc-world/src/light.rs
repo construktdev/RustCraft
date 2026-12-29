@@ -127,6 +127,9 @@ pub fn light_chunk(data: &GameData, area: Area<'_>) -> Light {
 }
 
 fn sky(data: &GameData, area: Area<'_>, scratch: &mut Scratch) -> [LightSection; LIGHT_SECTIONS] {
+    if !area[4].dim.has_sky() {
+        return Default::default();
+    }
     // From this height upwards there is unobstructed daylight in a column.
     let mut open = [0u16; LAYER];
     for (column, height) in open.iter_mut().enumerate() {
@@ -305,7 +308,8 @@ fn neighbors(cell: usize) -> impl Iterator<Item = (usize, bool)> {
 /// Updates the light after block changes in the middle chunk. All changes of a chunk should be in
 /// one call, then every cell is only touched once.
 pub fn update(data: &GameData, region: &mut Region<'_>, changes: &[BlockPos]) {
-    for kind in [Kind::Sky, Kind::Block] {
+    let sky = region.chunks[4].as_ref().is_none_or(|chunk| chunk.dim.has_sky());
+    for kind in [Kind::Sky, Kind::Block].into_iter().filter(|kind| sky || *kind == Kind::Block) {
         update_kind(data, region, changes, kind);
     }
 }

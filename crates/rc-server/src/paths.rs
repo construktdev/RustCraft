@@ -24,6 +24,8 @@ pub struct Walker {
     pub height: f64,
     /// Water is no obstacle.
     pub swims: bool,
+    /// Lava carries it.
+    pub treads: bool,
     pub fireproof: bool,
     /// It jumps down this far.
     pub drop: i32,
@@ -48,6 +50,12 @@ impl World {
 
     /// Cost of standing in this cell, `None` if that is impossible.
     fn standing(&self, tables: &Tables, walker: &Walker, pos: BlockPos) -> Option<u32> {
+        let lava = |pos: BlockPos| self.data.fluid[usize::from(self.block(pos))] == 2;
+        if walker.treads && lava(pos) && !lava(pos.offset(0, 1, 0)) {
+            let place = [f64::from(pos.x) + 0.5, f64::from(pos.y) + 0.51, f64::from(pos.z) + 0.5];
+            let body = Aabb::standing(place, walker.width.min(1.9) - 0.02, walker.height - 0.02);
+            return (!self.collides(body)).then_some(0);
+        }
         let below = pos.offset(0, -1, 0);
         let wet = self.data.fluid[usize::from(self.block(pos))] == 1;
         let own = self.top(pos);

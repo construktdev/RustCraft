@@ -5,7 +5,6 @@
 
 use rc_data::raw::{Consumed, Dose};
 use rc_protocol::{BlockPos, Compound, Nbt};
-use rc_world::chunk::{MAX_Y, MIN_Y};
 use rc_world::item::Potion;
 
 use crate::motion::Aabb;
@@ -346,12 +345,13 @@ impl Server {
         let ([x, y, z], yaw, pitch) = (self.players[pid].pos, self.players[pid].yaw, self.players[pid].pitch);
         for _ in 0..16 {
             let (x, z) = (x + (self.rng.f64() - 0.5) * 16.0, z + (self.rng.f64() - 0.5) * 16.0);
-            let top = (y as i32 + self.rng.below(16) as i32 - 8).clamp(MIN_Y + 1, MAX_Y - 1);
+            let top = (y as i32 + self.rng.below(16) as i32 - 8)
+                .clamp(self.world.dim.min_y() + 1, self.world.dim.max_y() - 1);
             let solid = |y: i32| {
                 let state = self.world.get(BlockPos::new(x.floor() as i32, y, z.floor() as i32));
                 state.is_some_and(|state| !self.data.collision(state).is_empty())
             };
-            let Some(floor) = (MIN_Y..top).rev().find(|y| solid(*y)) else { continue };
+            let Some(floor) = (self.world.dim.min_y()..top).rev().find(|y| solid(*y)) else { continue };
             let target = [x, f64::from(floor + 1), z];
             let body = Aabb::standing(target, WIDTH, 1.8);
             let wet = body.blocks().any(|pos| self.data.fluid[usize::from(self.world.block(pos))] != 0);

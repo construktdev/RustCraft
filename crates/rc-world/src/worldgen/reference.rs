@@ -11,13 +11,14 @@ use std::sync::Arc;
 use rc_protocol::BlockPos;
 use serde_json::Value;
 
-use super::Overworld;
+use super::World;
 use super::climate::{Area, Biomes};
 use super::density::{Compiler, Context};
 use super::noise::Volume;
 use super::proto::Proto;
 use super::random::Random;
 use super::region::Region;
+use crate::dim::Dim;
 
 enum Values {
     Floats(Vec<f32>),
@@ -104,7 +105,8 @@ fn reference_density() {
     let seeds: Vec<&str> = reference.0.keys().filter_map(|k| k.strip_suffix("/points")).collect();
     for seed in seeds {
         let base = Random::wide(seed.parse().unwrap()).positional();
-        let mut compiler = Compiler::new(&data.worldgen, base).unwrap();
+        let rules = data.worldgen.rules().unwrap();
+        let mut compiler = Compiler::new(&rules, base, None).unwrap();
         let points = reference.ints(&format!("{seed}/points"));
         for (key, values) in &reference.0 {
             let Values::Floats(values) = values else { continue };
@@ -158,7 +160,7 @@ fn reference_terrain() {
     let names = data.registry("minecraft:worldgen/biome");
     let mut bad = 0;
     for seed in reference.0.keys().filter_map(|k| k.strip_suffix("/origin")) {
-        let world = Overworld::new(data, seed.parse().unwrap(), false).unwrap();
+        let world = World::new(data, Dim::Overworld, seed.parse().unwrap(), false).unwrap();
         let origin = world.origin();
         println!("Seed {seed}: start chunk {origin:?}, expected {:?}", reference.ints(&format!("{seed}/origin")));
         bad += usize::from(reference.ints(&format!("{seed}/origin")) != [origin.0, origin.1]);
@@ -195,14 +197,14 @@ fn reference_terrain() {
 
 /// Chunks that are created one after another and influence each other.
 struct Fields<'a> {
-    world: &'a Overworld,
+    world: &'a World,
     biomes: BTreeMap<(i32, i32), Arc<Biomes>>,
     chunks: BTreeMap<(i32, i32), Proto>,
     done: BTreeSet<(i32, i32)>,
 }
 
 impl<'a> Fields<'a> {
-    const fn new(world: &'a Overworld) -> Self {
+    const fn new(world: &'a World) -> Self {
         Self { world, biomes: BTreeMap::new(), chunks: BTreeMap::new(), done: BTreeSet::new() }
     }
 
@@ -236,7 +238,7 @@ impl<'a> Fields<'a> {
 fn reference_features() {
     let reference = Reference::load("RUSTCRAFT_REFERENCE");
     let data = game_data();
-    let world = Overworld::new(data, 42, std::env::var_os("RUSTCRAFT_STRUCTURES").is_some()).unwrap();
+    let world = World::new(data, Dim::Overworld, 42, std::env::var_os("RUSTCRAFT_STRUCTURES").is_some()).unwrap();
     let mut names: BTreeMap<(i32, i32), String> = BTreeMap::new();
     let mut bad = 0;
     for line in reference.text("names").lines() {
@@ -370,7 +372,7 @@ fn reference_features() {
 #[ignore = "only measures speed"]
 fn measure_stages() {
     use std::time::Instant;
-    let world = Overworld::new(game_data(), 42, false).unwrap();
+    let world = World::new(game_data(), Dim::Overworld, 42, false).unwrap();
     let mut fields = Fields::new(&world);
     let mut lap = Instant::now();
     let mut show = |name: &str, count: i32| {
@@ -410,7 +412,7 @@ fn measure_stages() {
 fn list_biome_places() {
     let data = game_data();
     let names = data.registry("minecraft:worldgen/biome");
-    let world = Overworld::new(data, 42, false).unwrap();
+    let world = World::new(data, Dim::Overworld, 42, false).unwrap();
     let mut found: BTreeMap<u8, (i32, i32)> = BTreeMap::new();
     for i in 0..60_000 {
         let (x, z) = ((i % 245 - 122) * 6, (i / 245 - 122) * 6);
@@ -428,7 +430,7 @@ fn list_biome_places() {
 #[test]
 #[ignore = "only searches for places"]
 fn list_structure_places() {
-    let world = Overworld::new(game_data(), 42, true).unwrap();
+    let world = World::new(game_data(), Dim::Overworld, 42, true).unwrap();
     let structures = world.structures.as_ref().unwrap();
     let number = |name: &str, default: i32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (cx, cz, reach) = (number("CX", 0), number("CZ", 0), number("REACH", 120));
@@ -456,4 +458,76 @@ fn list_structure_places() {
             places.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
         );
     }
+}
+
+/// Whole chunks from the game: `terrain/x/z`, `biomes/x/z` and `full/x/z`. The dimension comes from
+/// `RUSTCRAFT_DIMENSION`, the seed from `RUSTCRAFT_SEED`.
+#[test]
+#[ignore = "needs values from the installed game"]
+fn reference_chunks() {
+    let reference = Reference::load("RUSTCRAFT_REFERENCE");
+    let data = game_data();
+    let dim = std::env::var("RUSTCRAFT_DIMENSION").map_or(Dim::Nether, |name| Dim::by_name(&name).unwrap());
+    let seed = std::env::var("RUSTCRAFT_SEED").map_or(42, |seed| seed.parse().unwrap());
+    let world = World::new(data, dim, seed, std::env::var_os("RUSTCRAFT_STRUCTURES").is_some()).unwrap();
+    let show = std::env::var_os("RUSTCRAFT_SHOW").is_some();
+    let names = data.registry("minecraft:worldgen/biome");
+    let is_air = |state: i32| data.is_air(state as u16);
+    let heights = (dim.min_y() + 64) as usize..(dim.max_y() + 64) as usize;
+    let compare = |what: &str, place: (i32, i32), ours: &[u16]| {
+        let expected = reference.ints(&format!("{what}/{}/{}", place.0, place.1));
+        let differs =
+            |i: &usize| i32::from(ours[*i]) != expected[*i] && !(data.is_air(ours[*i]) && is_air(expected[*i]));
+        let wrong: Vec<usize> = (0..ours.len()).filter(|i| heights.contains(&(i % 384))).filter(differs).collect();
+        let mut kinds: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for i in &wrong {
+            let pair = [ours[*i], expected[*i] as u16].map(|s| data.describe(s));
+            *kinds.entry(pair.into()).or_default() += 1;
+        }
+        let mut kinds: Vec<_> = kinds.into_iter().collect();
+        kinds.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        println!("{what} {place:?}: {} different", wrong.len());
+        for ((ours, theirs), count) in kinds.iter().take(8) {
+            println!("    {count} times {ours} instead of {theirs}");
+        }
+        if show {
+            for i in wrong.iter().take(10) {
+                let p =
+                    (place.0 * 16 + (i / 384 % 16) as i32, (i % 384) as i32 - 64, place.1 * 16 + (i / 384 / 16) as i32);
+                println!("    at {p:?}: {}", data.describe(ours[*i]));
+            }
+        }
+        wrong.len()
+    };
+    let mut bad = 0;
+    let mut fields = Fields::new(&world);
+    let places: Vec<(i32, i32)> = reference
+        .0
+        .keys()
+        .filter_map(|key| key.strip_prefix("terrain/")?.split_once('/'))
+        .map(|(x, z)| (x.parse().unwrap(), z.parse().unwrap()))
+        .collect();
+    let mut decorated = 0;
+    for &(x, z) in &places {
+        fields.terrain(x, z);
+        bad += compare("terrain", (x, z), &fields.chunks[&(x, z)].blocks);
+        let expected = reference.ints(&format!("biomes/{x}/{z}"));
+        let biomes = fields.biomes(x, z);
+        // Outside of the dimension the game repeats the outermost layer.
+        let wrong = biomes.iter().zip(expected).filter(|(a, b)| i32::from(**a) != **b).count();
+        let mut seen: Vec<_> = biomes.iter().map(|b| names[usize::from(*b)].as_str()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        println!("biomes: {wrong} different, {seen:?}");
+        bad += wrong;
+    }
+    for (x, z) in places {
+        let mut fields = Fields::new(&world);
+        for i in 0..9 {
+            fields.decorate(x - 1 + i / 3, z - 1 + i % 3, |_, _, region, _| region.writes.clear());
+        }
+        decorated += compare("full", (x, z), &fields.chunks[&(x, z)].blocks);
+    }
+    println!("{bad} differences in the terrain, {decorated} after the decoration");
+    assert_eq!(bad, 0);
 }

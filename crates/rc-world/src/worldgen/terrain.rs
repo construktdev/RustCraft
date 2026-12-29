@@ -19,18 +19,21 @@ use super::random::{Positional, Random, decoration_seed};
 use super::region::Region;
 use super::structure::{self, Start, Structures};
 use super::surface::Surface;
-use super::values::{field, list};
-use super::{HEIGHT, MIN_Y, Router, Tables};
+use super::values::field;
+use super::{HEIGHT, MIN_Y, Router, Tables, block_state};
+use crate::dim::Dim;
 
 type Result<T> = std::result::Result<T, String>;
 
 /// Climate range in which a good starting point lies
 struct Haven(Vec<(Function, [i64; 2])>);
 
-pub struct Overworld {
+pub struct World {
     pub tables: Tables,
     pub(super) seed: i64,
     pub(super) zoom: Zoom,
+    /// What the bare terrain consists of
+    stone: u16,
     router: Router,
     surface: Surface,
     aquifer_seeds: Positional,
@@ -49,15 +52,23 @@ pub struct Overworld {
     contexts: Mutex<Vec<Context<'static>>>,
 }
 
-impl Overworld {
-    pub fn new(data: &'static GameData, seed: i64, structures: bool) -> Result<Self> {
+impl World {
+    pub fn new(data: &'static GameData, dim: Dim, seed: i64, structures: bool) -> Result<Self> {
         let worldgen = &data.worldgen;
-        let section = |kind: &str| worldgen.entries.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"));
-        let settings = section("noise_settings")?.get("overworld").ok_or("Settings of the Overworld are missing")?;
-        let seeds = Random::wide(seed).positional();
-        let mut compiler = Compiler::new(worldgen, seeds)?;
+        // Lives only as long as the compilation.
+        let rules = &worldgen.rules()?;
+        let section = |kind: &str| rules.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"));
+        let (name, climate) = match dim {
+            Dim::Overworld => ("overworld", &worldgen.climate),
+            Dim::Nether => ("nether", &worldgen.nether_climate),
+        };
+        let settings = section("noise_settings")?.get(name).ok_or("The settings of the dimension are missing")?;
+        // The Nether was never switched to the newer random source.
+        let old = settings["legacy_random_source"].as_bool().unwrap_or(false);
+        let seeds = if old { Random::linear(seed) } else { Random::wide(seed) }.positional();
+        let mut compiler = Compiler::new(rules, seeds, old.then_some(seed))?;
         let router = Router::new(&mut compiler, settings)?;
-        let surface = Surface::new(data, &mut compiler, seeds, field(settings, "material_rule")?)?;
+        let surface = Surface::new(data, dim, &mut compiler, seeds, field(settings, "material_rule")?)?;
 
         let kinds = section("carver")?;
         let carvers: Vec<Vec<Carver>> = section("biome")?
@@ -69,18 +80,20 @@ impl Overworld {
                     _ => &[],
                 };
                 let named = |name: &Value| kinds.get(rc_data::short(name.as_str().unwrap_or_default()));
-                names.iter().filter_map(named).map(Carver::parse).collect()
+                names.iter().filter_map(named).map(|json| Carver::parse(json, dim)).collect()
             })
             .collect::<Result<_>>()?;
         let mut possible = BiomeSet::default();
-        worldgen.climate.iter().for_each(|(biome, _)| possible.insert(*biome as u8));
+        climate.iter().for_each(|(biome, _)| possible.insert(*biome as u8));
         let biomes: Vec<&Value> = section("biome")?.values().collect();
         let first = possible.iter().next().unwrap_or(0);
         let same = |b: u8| biomes[usize::from(b)]["carvers"] == biomes[usize::from(first)]["carvers"];
         let same_carvers = possible.iter().all(same).then_some(first);
 
-        let havens = list(settings, "spawn_target")?
-            .iter()
+        let havens = settings["spawn_target"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .map(|target| {
                 let parts = target.as_object().ok_or("Spawn area expected")?.iter().map(|(name, range)| {
                     let limit = |i: usize| range[i].as_f64().map(|v| (v as f32 * 10_000.0) as i64);
@@ -91,14 +104,14 @@ impl Overworld {
             })
             .collect::<Result<_>>()?;
 
-        let tables = Tables::new(data)?;
+        let tables = Tables::new(data, dim)?;
         let mut possible: Vec<u8> = Vec::new();
-        for (biome, _) in &worldgen.climate {
+        for (biome, _) in climate {
             if !possible.contains(&(*biome as u8)) {
                 possible.push(*biome as u8);
             }
         }
-        let mut library = Library::new(&tables, seed);
+        let mut library = Library::new(&tables, rules, seed);
         let growth = Growth::new(&mut library, &possible)?;
         let mut home = BiomeSet::default();
         possible.iter().for_each(|biome| home.insert(*biome));
@@ -107,11 +120,12 @@ impl Overworld {
         Ok(Self {
             tables,
             seed,
+            stone: block_state(data, field(settings, "default_block")?)?,
             zoom: Zoom::new(seed),
             router,
             surface,
             aquifer_seeds: seeds.named("minecraft:aquifer").positional(),
-            tree: BiomeTree::new(worldgen)?,
+            tree: BiomeTree::new(climate)?,
             carvers,
             same_carvers,
             uncarvable: data.block_set("uncarvable"),
@@ -178,20 +192,28 @@ impl Overworld {
             .all(|z| (min[0]..=max[0]).all(|x| (min[1]..=max[1]).all(|y| test(self.biome_at(&mut context, x, y, z)))))
     }
 
+    /// The range in which terrain is created, for an area of blocks
+    const fn volume(&self, [width, depth]: [i32; 2], x: i32, z: i32) -> Volume {
+        let dim = self.tables.dim;
+        Volume::blocks([width, dim.roof() - dim.min_y(), depth], [x, dim.min_y(), z])
+    }
+
     /// A column of stone and water as it would be without surface, caves and structures.
     pub(super) fn raw_column(&self, x: i32, z: i32) -> Vec<u16> {
         self.with_context(None, |context| {
-            let volume = Volume::blocks([1, HEIGHT, 1], [x, MIN_Y, z]);
-            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume);
+            let volume = self.volume([1, 1], x, z);
+            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume, self.tables.dim);
             let density = self.router.density.sample(context, &volume);
-            let mut column = vec![self.tables.data.known.stone; HEIGHT as usize];
-            for y in (0..HEIGHT).rev() {
-                let density = density[y as usize];
-                if density <= 0.0
-                    && let (Some(fluid), _) = aquifer.fill(context, [x, MIN_Y + y, z], f64::from(density))
-                {
-                    column[y as usize] = self.fluid(fluid);
-                }
+            let mut column = vec![self.tables.data.known.air; HEIGHT as usize];
+            for y in (0..volume.size[1]).rev() {
+                let (density, y) = (density[y as usize], volume.at(1, y));
+                column[(y - MIN_Y) as usize] = match density > 0.0 {
+                    true => self.stone,
+                    false => match aquifer.fill(context, [x, y, z], f64::from(density)).0 {
+                        Some(fluid) => self.fluid(fluid),
+                        None => self.stone,
+                    },
+                };
             }
             context.give(density);
             column
@@ -202,7 +224,7 @@ impl Overworld {
     pub(super) fn floor(&self, map: usize, x: i32, z: i32) -> i32 {
         let column = self.raw_column(x, z);
         let top = column.iter().rposition(|state| self.tables.opaque.closes(*state, map));
-        top.map_or(MIN_Y, |y| MIN_Y + y as i32 + 1)
+        top.map_or(self.tables.dim.min_y(), |y| MIN_Y + y as i32 + 1)
     }
 
     /// Builds the terrain of a chunk, still without decoration.
@@ -210,8 +232,8 @@ impl Overworld {
         let mut proto = Proto::new(x, z, biomes, self.tables.data.known.air);
         let beard = self.structures.as_ref().and_then(|all| structure::Beard::new(all, &all.around(self, x, z), x, z));
         self.with_context(beard.as_ref().map(|beard| beard as &dyn Beard), |context| {
-            let volume = Volume::blocks([16, HEIGHT, 16], [x * 16, MIN_Y, z * 16]);
-            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume);
+            let volume = self.volume([16, 16], x * 16, z * 16);
+            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume, self.tables.dim);
             self.fill(context, &mut aquifer, &volume, &mut proto);
             self.surface.build(&self.tables, &self.router, context, area, &mut proto);
             self.carve(context, &mut aquifer, &mut proto);
@@ -229,7 +251,7 @@ impl Overworld {
     ) {
         let mut present = BiomeSet::default();
         chunks.iter().flat_map(|chunk| chunk.biomes.iter()).for_each(|biome| present.insert(*biome));
-        let origin = BlockPos::new(chunks[4].x * 16, MIN_Y, chunks[4].z * 16);
+        let origin = BlockPos::new(chunks[4].x * 16, self.tables.dim.min_y(), chunks[4].z * 16);
         let seed = decoration_seed(self.seed, origin.x, origin.z);
         let own = self.region_seeds.at(origin.x, 0, origin.z);
         let mut region = Region::new(&self.tables, self.seed, chunks, self.zoom, own);
@@ -257,7 +279,7 @@ impl Overworld {
         region: &mut Region<'_>,
         watch: &mut impl FnMut(usize, u16, &mut Region<'_>, &mut Random),
     ) {
-        let clip = structure::chunk_clip(region.x, region.z);
+        let clip = structure::chunk_clip(self.tables.dim, region.x, region.z);
         let mut group = starts.iter().filter(|start| structures.kinds[start.kind].step == step).peekable();
         while let Some(first) = group.peek() {
             let kind = first.kind;
@@ -309,8 +331,8 @@ impl Overworld {
         let mut times = Vec::new();
         let start = std::time::Instant::now();
         self.with_context(None, |context| {
-            let volume = Volume::blocks([16, HEIGHT, 16], [x * 16, MIN_Y, z * 16]);
-            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume);
+            let volume = self.volume([16, 16], x * 16, z * 16);
+            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume, self.tables.dim);
             times.push(start.elapsed());
             let density = self.router.density.sample(context, &volume);
             context.give(density);
@@ -330,8 +352,8 @@ impl Overworld {
     pub fn stages(&self, x: i32, z: i32, biomes: Arc<Biomes>, area: &Area<'_>) -> [Box<[u16]>; 3] {
         let mut proto = Proto::new(x, z, biomes, self.tables.data.known.air);
         self.with_context(None, |context| {
-            let volume = Volume::blocks([16, HEIGHT, 16], [x * 16, MIN_Y, z * 16]);
-            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume);
+            let volume = self.volume([16, 16], x * 16, z * 16);
+            let mut aquifer = Aquifer::new(&self.router, self.aquifer_seeds, context, &volume, self.tables.dim);
             self.fill(context, &mut aquifer, &volume, &mut proto);
             let filled = proto.blocks.clone();
             self.surface.build(&self.tables, &self.router, context, area, &mut proto);
@@ -352,13 +374,13 @@ impl Overworld {
 
     fn fill(&self, context: &mut Context<'_>, aquifer: &mut Aquifer<'_>, volume: &Volume, proto: &mut Proto) {
         let density = self.router.density.sample(context, volume);
-        let stone = self.tables.data.known.stone;
-        for (i, density) in density.as_chunks::<{ HEIGHT as usize }>().0.iter().enumerate() {
+        let (stone, tall) = (self.stone, volume.size[1]);
+        for (i, density) in density.chunks_exact(tall as usize).enumerate() {
             let (x, z) = (i as i32 & 15, i as i32 >> 4);
-            let start = column(x, z) * HEIGHT as usize;
-            for y in (0..HEIGHT).rev() {
+            let start = column(x, z) * HEIGHT as usize + (volume.min[1] - MIN_Y) as usize;
+            for y in (0..tall).rev() {
                 let density = density[y as usize];
-                let at = [volume.at(0, x), MIN_Y + y, volume.at(2, z)];
+                let at = [volume.at(0, x), volume.at(1, y), volume.at(2, z)];
                 let (fluid, restless) = match density > 0.0 {
                     true => (None, false),
                     false => aquifer.fill(context, at, f64::from(density)),
@@ -384,7 +406,7 @@ impl Overworld {
         let data = self.tables.data;
         let known = &data.known;
         let mut plain = Context::uncached();
-        let mask = carve(self.seed, proto.x, proto.z, |x, z| {
+        let mask = carve(self.seed, self.tables.dim, proto.x, proto.z, |x, z| {
             let biome = self.same_carvers.unwrap_or_else(|| self.biome_at(&mut plain, x * 4, 0, z * 4));
             &self.carvers[usize::from(biome)]
         });

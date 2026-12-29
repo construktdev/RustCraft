@@ -421,7 +421,8 @@ impl Scene<'_> {
                 grounds.small_dripleaf.contains(ground) || wet && grounds.vegetation.contains(ground)
             }
             Support::Mushroom => {
-                grounds.mushroom.contains(ground) || data.is_full_cube(below) && (self.light)(pos) < 13
+                grounds.mushroom.contains(ground)
+                    || data.has(below, rc_data::state_flags::FULL_OPAQUE) && (self.light)(pos) < 13
             }
             Support::Cactus => {
                 grounds.cactus.contains(ground)

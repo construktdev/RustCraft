@@ -6,7 +6,7 @@ use std::time::Instant;
 use rc_data::GameData;
 use rc_protocol::{BlockPos, Compound, Nbt, Text};
 use rc_world::item::{items_from_nbt, items_to_nbt};
-use rc_world::{ChunkPos, ItemStack};
+use rc_world::{ChunkPos, Dim, ItemStack};
 use rustc_hash::FxHashMap;
 
 use crate::effects::Effects;
@@ -17,6 +17,7 @@ use crate::link::{Link, Outbox};
 use crate::motion::Aabb;
 use crate::net::{Join, Profile};
 use crate::packets::{self, Buf, Meta};
+use crate::scores;
 use crate::view::View;
 use crate::world::Pid;
 
@@ -150,6 +151,7 @@ pub struct Player {
     pub level: u8,
     pub joined: u64,
 
+    pub dim: Dim,
     pub pos: [f64; 3],
     /// Position in the previous tick
     pub before: [f64; 3],
@@ -163,6 +165,8 @@ pub struct Player {
     pub teleports: i32,
     /// Allowance of horizontal distance against clients that are too fast
     pub budget: f64,
+    /// Tick in which a piston last pushed them
+    pub pushed: u64,
     pub airborne: u32,
     /// Push that is sent at the end of the tick
     pub impulse: Option<[f64; 3]>,
@@ -187,6 +191,8 @@ pub struct Player {
     pub fortune: i32,
     /// Tick of death
     pub dead: Option<u64>,
+    /// Wants to return to life as soon as the surroundings of the bed are loaded.
+    pub reviving: bool,
     pub last_hurt: u64,
     pub last_damage: f32,
     pub last_attack: u64,
@@ -203,6 +209,8 @@ pub struct Player {
     pub pose: Pose,
     pub sleeping: Option<(BlockPos, u64)>,
     pub respawn: Option<BlockPos>,
+    /// Dimension the respawn point lies in
+    pub respawn_dim: Dim,
     /// The saved data when loading. What RustCraft does not know of it, it writes back unchanged.
     kept: Compound,
     pub consuming: Option<Consuming>,
@@ -242,9 +250,15 @@ pub struct Player {
     pub flags: u8,
     pub shown_pose: Pose,
     pub shown_health: (f32, i32, f32),
+    /// Knows the scoreboard and only needs its changes
+    pub board: bool,
+    /// Marks from `/tag`
+    pub tags: Vec<String>,
     pub shown_absorption: f32,
     pub shown_air: i32,
     pub shown_fire: bool,
+    /// Way through a portal
+    pub passage: crate::portals::Passage,
 
     pub ping: i32,
     pub keep_alive: Option<(i64, Instant)>,
@@ -266,6 +280,7 @@ impl Player {
             settings: join.settings.clone(),
             level,
             joined: tick,
+            dim: Dim::default(),
             pos: [0.0; 3],
             before: [0.0; 3],
             trail: [[0.0; 3]; 3],
@@ -275,6 +290,7 @@ impl Player {
             teleport: None,
             teleports: 0,
             budget: 0.0,
+            pushed: 0,
             airborne: 0,
             impulse: None,
             mode: GameMode::Survival,
@@ -294,6 +310,7 @@ impl Player {
             xp_total: 0,
             fortune: join.profile.id.0 as i32,
             dead: None,
+            reviving: false,
             last_hurt: 0,
             last_damage: 0.0,
             last_attack: 0,
@@ -307,6 +324,7 @@ impl Player {
             pose: Pose::Standing,
             sleeping: None,
             respawn: None,
+            respawn_dim: Dim::default(),
             kept: Compound::new(),
             consuming: None,
             blocking: None,
@@ -335,9 +353,12 @@ impl Player {
             flags: 0,
             shown_pose: Pose::Standing,
             shown_health: (-1.0, 0, 0.0),
+            board: false,
+            tags: Vec::new(),
             shown_absorption: 0.0,
             shown_air: MAX_AIR,
             shown_fire: false,
+            passage: Default::default(),
             ping: 0,
             keep_alive: None,
             last_keep_alive: Instant::now(),
@@ -532,7 +553,8 @@ impl Player {
             .kept
             .clone()
             .with("DataVersion", data.data_version)
-            .with("Dimension", "minecraft:overworld")
+            .with("Tags", scores::tags_to_nbt(&self.tags))
+            .with("Dimension", self.dim.name())
             .with("Pos", doubles(self.pos))
             .with("Rotation", vec![Nbt::Float(self.yaw), Nbt::Float(self.pitch)])
             .with("OnGround", self.ground)
@@ -558,7 +580,7 @@ impl Player {
             .with("abilities", abilities);
         if let Some(pos) = self.respawn {
             let pos = Nbt::IntArray(vec![pos.x, pos.y, pos.z]);
-            out.put("respawn", Compound::new().with("dimension", "minecraft:overworld").with("pos", pos));
+            out.put("respawn", Compound::new().with("dimension", self.respawn_dim.name()).with("pos", pos));
         }
         out
     }
@@ -574,6 +596,7 @@ impl Player {
         let int = |key: &str, default: i32| tag.int(key).map_or(default, |v| v as i32);
         let float = |key: &str, default: f32| tag.double(key).map_or(default, |v| v as f32);
         let finite = |v: f32, default: f32| if v.is_finite() { v } else { default };
+        self.tags = scores::tags_from_nbt(tag);
         self.mode = GameMode::from_id(int("playerGameType", 0)).unwrap_or(GameMode::Survival);
         self.effects = Effects::from_nbt(tag.list("active_effects").unwrap_or_default());
         self.health = finite(float("Health", MAX_HEALTH), MAX_HEALTH).clamp(0.0, self.max_health());
@@ -603,16 +626,17 @@ impl Player {
         self.ender = items_from_nbt(tag.list("EnderItems").unwrap_or_default(), 27);
         self.flying = self.mode.may_fly() && tag.compound("abilities").and_then(|a| a.int("flying")) == Some(1);
         if let Some(respawn) = tag.compound("respawn")
-            && respawn.string("dimension").is_none_or(|d| rc_data::short(d) == "overworld")
+            && let Some(dim) = respawn.string("dimension").map_or(Some(Dim::Overworld), Dim::by_name)
             && let Some(Nbt::IntArray(pos)) = respawn.get("pos")
             && let [x, y, z] = pos[..]
         {
-            self.respawn = Some(BlockPos::new(x, y, z));
+            (self.respawn, self.respawn_dim) = (Some(BlockPos::new(x, y, z)), dim);
             self.kept.0.retain(|(key, _)| key != "respawn");
         }
         let numbers =
             |key: &str| -> Vec<f64> { tag.list(key).unwrap_or_default().iter().filter_map(Nbt::as_f64).collect() };
-        let home = tag.string("Dimension").is_none_or(|d| rc_data::short(d) == "overworld");
+        let home = tag.string("Dimension").map_or(Some(Dim::Overworld), Dim::by_name);
+        self.dim = home.unwrap_or_default();
         if let [x, y, z] = numbers("Pos")[..]
             && [x, y, z].iter().all(|v| v.abs() < 3.0e7)
         {
@@ -621,7 +645,7 @@ impl Player {
                 self.yaw = finite(yaw as f32, 0.0);
                 self.pitch = finite(pitch as f32, 0.0).clamp(-90.0, 90.0);
             }
-            return home;
+            return home.is_some();
         }
         false
     }
@@ -636,6 +660,8 @@ const EQUIPMENT: [(&str, usize); 5] =
 pub struct Players {
     slots: Vec<Option<Box<Player>>>,
     entities: FxHashMap<i32, Pid>,
+    /// The dimension being worked on
+    pub here: Dim,
 }
 
 impl Players {
@@ -684,8 +710,28 @@ impl Players {
         self.iter().map(|(pid, _)| pid).collect()
     }
 
-    pub fn by_entity(&self, entity: i32) -> Option<Pid> {
+    /// Everyone in the dimension being worked on. Positions only mean something among them.
+    pub fn locals(&self) -> impl Iterator<Item = (Pid, &Player)> {
+        self.iter().filter(|(_, p)| p.dim == self.here)
+    }
+
+    pub fn locals_mut(&mut self) -> impl Iterator<Item = (Pid, &mut Player)> {
+        let here = self.here;
+        self.iter_mut().filter(move |(_, p)| p.dim == here)
+    }
+
+    pub fn local_ids(&self) -> Vec<Pid> {
+        self.locals().map(|(pid, _)| pid).collect()
+    }
+
+    /// Player with this entity ID in any dimension
+    pub fn anywhere(&self, entity: i32) -> Option<Pid> {
         self.entities.get(&entity).copied()
+    }
+
+    /// Player with this entity ID, if they are in the dimension being worked on
+    pub fn by_entity(&self, entity: i32) -> Option<Pid> {
+        self.entities.get(&entity).copied().filter(|pid| self.get(*pid).is_some_and(|p| p.dim == self.here))
     }
 
     /// Exact name first, otherwise an unambiguous beginning.

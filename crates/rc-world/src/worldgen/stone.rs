@@ -124,7 +124,7 @@ impl Feature for Ore {
                         continue;
                     }
                     for z in low[2]..=high[2] {
-                        if dy + square(z, 2) >= 1.0 || !(MIN_Y..MAX_Y).contains(&y) {
+                        if dy + square(z, 2) >= 1.0 || !region.dim().holds(y) {
                             continue;
                         }
                         let cell = (x - start[0]) + (y - start[1]) * width + (z - start[2]) * width * height;
@@ -141,6 +141,30 @@ impl Feature for Ore {
             }
         }
         placed
+    }
+}
+
+/// Single blocks of an ore, strewn around the origin.
+pub struct Scattered(Ore);
+
+impl Scattered {
+    pub fn parse(library: &mut Library<'_>, json: &Value) -> Result<Self> {
+        Ore::parse(library, json).map(Self)
+    }
+}
+
+impl Feature for Scattered {
+    fn place(&self, region: &mut Region<'_>, random: &mut Random, p: BlockPos) -> bool {
+        const FARTHEST: i32 = 7;
+        for i in 0..random.below(self.0.size as i32 + 1) {
+            let mut shift = || {
+                let first = random.f32();
+                ((first - random.f32()) * i.min(FARTHEST) as f32 + 0.5).floor() as i32
+            };
+            let (x, y, z) = (shift(), shift(), shift());
+            self.0.replace(region, random, p.offset(x, y, z));
+        }
+        true
     }
 }
 

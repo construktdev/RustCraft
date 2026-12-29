@@ -9,7 +9,6 @@ use crate::missiles::{Arrow, level_of};
 use crate::mobs::distance;
 use crate::packets::{Meta, sound};
 use crate::player::GameMode;
-use crate::props::Prop;
 use crate::server::Server;
 use crate::world::Pid;
 
@@ -220,7 +219,7 @@ impl Server {
         if trident.loyalty == 0 || !trident.spent {
             return None;
         }
-        let owner = self.players.iter().find(|(_, p)| p.profile.id == trident.owner).map(|(pid, _)| pid)?;
+        let owner = self.players.locals().find(|(_, p)| p.profile.id == trident.owner).map(|(pid, _)| pid)?;
         if !self.players[owner].present() {
             let item = std::mem::take(&mut missile.item);
             if arrow.keep {
@@ -256,27 +255,6 @@ impl Server {
         }
         self.sound("item.trident.thunder", sound::WEATHER, at, 5.0, 1.0);
         self.lightning(at);
-    }
-
-    /// A lightning bolt: it hurts and ignites everyone around it.
-    pub fn lightning(&mut self, at: [f64; 3]) {
-        if self.spawn_prop(Prop::Lightning, at, 0.0).is_none() {
-            return;
-        }
-        let area = crate::motion::Aabb {
-            min: [at[0] - 3.0, at[1] - 3.0, at[2] - 3.0],
-            max: [at[0] + 3.0, at[1] + 9.0, at[2] + 3.0],
-        };
-        for index in self.mobs_near(area) {
-            self.hurt_mob(index, "lightning_bolt", 5.0, None);
-            self.ignite_mob(index, 160);
-        }
-        for pid in self.players_near(area) {
-            self.hurt(pid, "lightning_bolt", 5.0, None);
-            if let Some(player) = self.players.get_mut(pid).filter(|p| p.mode.mortal()) {
-                player.ignite(160);
-            }
-        }
     }
 
     // ---- Spin attack -----------------------------------------------------------------

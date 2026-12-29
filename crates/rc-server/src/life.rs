@@ -1,13 +1,14 @@
 //! What happens to players over time: hunger, breath, fire, sleep.
 
 use rc_protocol::{BlockPos, Text};
-use rc_world::ChunkPos;
-use rc_world::chunk::{MAX_Y, MIN_Y};
+use rc_world::{ChunkPos, Dim};
 
 use crate::blocks::{Hazard, face_of, opposite, step};
+use crate::combat::Blame;
 use crate::entity::Kind;
 use crate::inventory::ARMOR;
 use crate::level::DAY;
+use crate::mobs::block_at;
 use crate::motion::Aabb;
 use crate::packets::{self, Meta, sound};
 use crate::player::{GameMode, MAX_AIR, Pose, WIDTH};
@@ -49,6 +50,9 @@ impl Server {
             let (pos, yaw, pitch) = (player.pos, player.yaw, player.pitch);
             self.teleport(pid, pos, yaw, pitch);
         }
+        if self.players[pid].reviving {
+            self.respawn(pid);
+        }
         if self.is_alive(pid) {
             self.tick_glide(pid);
             self.tick_spin(pid);
@@ -76,6 +80,7 @@ impl Server {
         self.sync_vitals(pid);
         if let Some(player) = self.players.get_mut(pid) {
             player.trail = [player.pos, player.trail[0], player.trail[1]];
+            self.tick_passage(pid);
         }
     }
 
@@ -115,7 +120,7 @@ impl Server {
             return;
         }
         let (pos, moved) = (player.pos, player.pos != player.before);
-        if pos[1] < f64::from(MIN_Y - 64) {
+        if pos[1] < f64::from(self.world.dim.min_y() - 64) {
             self.hurt(pid, "out_of_world", 4.0, None);
             return;
         }
@@ -195,7 +200,8 @@ impl Server {
 
         let gills = |name: &&str| self.players[pid].effects.level(name) > 0;
         let breathes = ["water_breathing", "conduit_power", "breath_of_the_nautilus"].iter().any(gills);
-        if !breathes && self.eyes_in_water(pid) {
+        let bubbles = self.world.block_id_at(block_at(self.players[pid].eyes())) == self.tables.bubbles;
+        if !breathes && !bubbles && self.eyes_in_water(pid) {
             let player = &mut self.players[pid];
             let respiration = player.enchantment(&player.items[ARMOR], "respiration").max(0) as u32;
             if self.rng.below(respiration + 1) == 0 {
@@ -371,6 +377,15 @@ impl Server {
             let text = Text::translate(key, Vec::new());
             server.players[pid].out.send(packets::system_chat(&text, true));
         };
+        if self.world.dim != Dim::Overworld {
+            self.world.place(head, 0);
+            let foot = step(head, opposite(facing));
+            if data.block_of[usize::from(self.world.block(foot))] == data.block_of[usize::from(bed)] {
+                self.world.place(foot, 0);
+            }
+            self.backfire(head);
+            return;
+        }
         let player = &mut self.players[pid];
         if player.sleeping.is_some() || !player.alive() {
             return;
@@ -385,8 +400,8 @@ impl Server {
             overlay(self, "block.minecraft.bed.too_far_away");
             return;
         }
-        if player.respawn != Some(head) {
-            player.respawn = Some(head);
+        if player.respawn != Some(head) || player.respawn_dim != player.dim {
+            (player.respawn, player.respawn_dim) = (Some(head), player.dim);
             player.message(Text::translate("block.minecraft.set_spawn", Vec::new()));
         }
         if self.level.is_day() && self.level.thunder < 0.9 {
@@ -408,6 +423,72 @@ impl Server {
         player.out.send(metadata.clone());
         self.tracker.emit_from(&mut self.players, pid, &metadata);
         self.announce_sleepers();
+    }
+
+    /// A place to sleep or to return to that does not work in this dimension
+    fn backfire(&mut self, pos: BlockPos) {
+        let center = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
+        self.blast(center, 5.0, Blame::Place, true, true);
+    }
+
+    /// Charges the respawn anchor, or chooses it as the place to return to. `false` if it does nothing.
+    pub fn use_anchor(&mut self, pid: Pid, pos: BlockPos, state: u16) -> bool {
+        let charges = self.world.number(state, "charges");
+        let center = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
+        let player = &self.players[pid];
+        let fuel = |offhand: &bool| self.data.item(player.hand(*offhand).id).short_name() == "glowstone";
+        if charges < 4
+            && let Some(hand) = [false, true].into_iter().find(fuel)
+        {
+            self.world.place(pos, self.world.numbered(state, "charges", charges + 1));
+            self.sound("block.respawn_anchor.charge", sound::BLOCKS, center, 1.0, 1.0);
+            self.consume(pid, hand);
+            return true;
+        }
+        if charges == 0 {
+            return false;
+        }
+        if self.world.dim != Dim::Nether {
+            self.world.place(pos, 0);
+            self.backfire(pos);
+            return true;
+        }
+        let player = &mut self.players[pid];
+        if player.respawn != Some(pos) || player.respawn_dim != Dim::Nether {
+            (player.respawn, player.respawn_dim) = (Some(pos), Dim::Nether);
+            player.message(Text::translate("block.minecraft.set_spawn", Vec::new()));
+            self.sound("block.respawn_anchor.set_spawn", sound::BLOCKS, center, 1.0, 1.0);
+        }
+        true
+    }
+
+    /// Where someone comes back to life at their bed or anchor, which costs the latter a charge.
+    /// `None` if there is nothing left of it.
+    pub fn revival(&mut self, place: BlockPos) -> Option<[f64; 3]> {
+        let state = self.world.get(place)?;
+        if self.data.block(state).short_name() != "respawn_anchor" {
+            return self.beside_bed(place);
+        }
+        let charges = self.world.number(state, "charges");
+        if charges == 0 || self.world.dim != Dim::Nether {
+            return None;
+        }
+        let around = [(0, -1), (-1, 0), (0, 1), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)];
+        let spots = [0, -1, 1].into_iter().flat_map(|y| around.map(|(x, z)| place.offset(x, y, z)));
+        let pos = spots.chain([place.offset(0, 1, 0)]).find_map(|at| self.stand(at))?;
+        self.world.place(place, self.world.numbered(state, "charges", charges - 1));
+        let center = [place.x, place.y, place.z].map(|v| f64::from(v) + 0.5);
+        self.sound("block.respawn_anchor.deplete", sound::BLOCKS, center, 1.0, 1.0);
+        Some(pos)
+    }
+
+    /// Room for a player on firm ground in this cell
+    fn stand(&self, at: BlockPos) -> Option<[f64; 3]> {
+        let pos = [f64::from(at.x) + 0.5, f64::from(at.y), f64::from(at.z) + 0.5];
+        let free = !self.world.collides(Aabb::standing(pos, WIDTH, 1.8));
+        let firm = self.world.collides(Aabb::standing([pos[0], pos[1] - 0.1, pos[2]], WIDTH, 0.1));
+        let dry = self.data.fluid[usize::from(self.world.block(at))] == 0;
+        (free && firm && dry).then_some(pos)
     }
 
     pub fn wake(&mut self, pid: Pid) {
@@ -440,11 +521,7 @@ impl Server {
             for i in 0..9 {
                 let spot = center.offset(i % 3 - 1, 0, i / 3 - 1);
                 for y in [0, -1, 1] {
-                    let at = spot.offset(0, y, 0);
-                    let pos = [f64::from(at.x) + 0.5, f64::from(at.y), f64::from(at.z) + 0.5];
-                    let free = !self.world.collides(Aabb::standing(pos, WIDTH, 1.8));
-                    let firm = self.world.collides(Aabb::standing([pos[0], pos[1] - 0.1, pos[2]], WIDTH, 0.1));
-                    if free && firm {
+                    if let Some(pos) = self.stand(spot.offset(0, y, 0)) {
                         return Some(pos);
                     }
                 }
@@ -456,7 +533,7 @@ impl Server {
     /// Sleeping players and how many are needed for a time skip.
     fn sleepers(&self, deep: bool) -> (usize, usize) {
         let tick = self.world.tick;
-        let players = self.players.iter().filter(|(_, p)| p.mode != GameMode::Spectator);
+        let players = self.players.locals().filter(|(_, p)| p.mode != GameMode::Spectator);
         let (mut asleep, mut total) = (0, 0);
         for (_, player) in players {
             total += 1;
@@ -490,7 +567,7 @@ impl Server {
             (self.level.raining, self.level.thundering) = (false, false);
             self.level.weather_timer = 12_000 + self.rng.below(168_000) as i32;
         }
-        for pid in self.players.ids() {
+        for pid in self.players.local_ids() {
             let rested = self.players[pid].sleeping.is_some();
             self.wake(pid);
             if rested {
@@ -502,6 +579,9 @@ impl Server {
 
     /// Highest walkable place of a column, for example for `/tp` without a height.
     pub fn standing_height(&self, x: i32, z: i32) -> Option<i32> {
-        self.world.is_loaded(ChunkPos::new(x >> 4, z >> 4)).then(|| self.world.surface(x, z))?.filter(|y| *y < MAX_Y)
+        self.world
+            .is_loaded(ChunkPos::new(x >> 4, z >> 4))
+            .then(|| self.world.surface(x, z))?
+            .filter(|y| *y < self.world.dim.max_y())
     }
 }

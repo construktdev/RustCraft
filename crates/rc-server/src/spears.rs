@@ -1,15 +1,18 @@
 //! Spears: the quick jab, the lunge that follows it and the charge with a lowered spear.
 //!
 //! How far and how hard a spear stabs is in the game data. A jab hits everyone in line at once. A
-//! charge hurts through speed alone: whoever stands still with a lowered spear injures nobody.
+//! charge hurts through speed alone: whoever stands still with a lowered spear injures nobody. Monsters
+//! only charge, on foot or in the saddle.
 
+use rc_data::Rng;
 use rc_data::raw::Spear;
 use rc_world::ItemStack;
 
 use crate::boss;
 use crate::combat::Mark;
-use crate::entity::Kind;
+use crate::entity::{Entity, Kind};
 use crate::missiles::level_of;
+use crate::mobs::{Creature, Foe, Mob, distance, facing, turn};
 use crate::motion::Aabb;
 use crate::packets::{self, sound};
 use crate::play::Aim;
@@ -27,6 +30,45 @@ const CONTACT: u64 = 10;
 const PUSH: f64 = 0.4;
 /// Push of a lunge per level
 const LUNGE: f64 = 0.458;
+
+/// Monsters lower their spear at this distance and turn away at the other.
+const JOUST: (f64, f64) = (10.0, 2.0);
+/// Share of the reach and of the necessary speed that applies to monsters
+const CLUMSY: (f64, f64) = (0.5, 0.2);
+/// Ticks after which a monster no longer tries to get away for the next charge
+const PATIENCE: u32 = 100;
+
+/// Where a monster with a spear is in its attack
+#[derive(Clone, Debug, Default)]
+pub struct Joust {
+    /// Ticks since it lowered the spear
+    pub lowered: Option<u32>,
+    /// Place it withdraws to for the next charge, and the ticks left for that
+    retreat: Option<([f64; 3], u32)>,
+    /// Whom it has just hit and until when that counts
+    contacts: Vec<(i32, u64)>,
+}
+
+/// Weapon a species sometimes carries instead of its usual one
+pub fn armory(species: &str, difficulty: i32, rng: &mut Rng) -> Option<&'static str> {
+    match species {
+        "zombie" | "husk" | "zombie_villager" => {
+            let armed = rng.below(100) < if difficulty >= 3 { 5 } else { 1 };
+            armed.then(|| match rng.below(6) {
+                0 => "iron_sword",
+                1 => "iron_spear",
+                _ => "iron_shovel",
+            })
+        }
+        "zombified_piglin" => (rng.below(20) == 0).then_some("golden_spear"),
+        "piglin" => match rng.below(20) {
+            0..10 => Some("crossbow"),
+            10 => Some("golden_spear"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 /// What a hit with a spear does
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,18 +95,30 @@ fn along(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 impl Server {
-    /// Everyone in line with the held spear, the nearest first
+    /// Everyone in line with the spear of a player, the nearest first
     fn skewered(&self, pid: Pid, spear: &Spear) -> Vec<(Mark, i32)> {
         let player = &self.players[pid];
-        let (eyes, aim) = (player.eyes(), player.direction());
-        let far = f64::from(if player.mode == GameMode::Creative { spear.reach[2] } else { spear.reach[1] });
+        let far = if player.mode == GameMode::Creative { spear.reach[2] } else { spear.reach[1] };
+        let reach = [spear.reach[0], far].map(f64::from);
         let margin = f64::from(spear.margin) + LAG;
+        self.in_line((player.eyes(), player.direction()), reach, margin, (player.entity, player.vehicle))
+    }
+
+    /// Everyone on this line of sight within reach, the nearest first. `own` are the attacker and their
+    /// mount.
+    fn in_line(
+        &self,
+        (eyes, aim): ([f64; 3], [f64; 3]),
+        [near, far]: [f64; 2],
+        margin: f64,
+        own: (i32, Option<i32>),
+    ) -> Vec<(Mark, i32)> {
         let far = self.world.raycast(eyes, aim, far, Aim::Solid).map_or(far, |hit| hit.distance);
         let to: [f64; 3] = std::array::from_fn(|i| eyes[i] + aim[i] * far);
         let path =
             Aabb { min: std::array::from_fn(|i| eyes[i].min(to[i])), max: std::array::from_fn(|i| eyes[i].max(to[i])) }
                 .grown([margin; 3]);
-        let players = self.players_near(path).into_iter().filter(|other| *other != pid).map(|other| {
+        let players = self.players_near(path).into_iter().map(|other| {
             let other_player = &self.players[other];
             (Mark::Player(other), other_player.entity, other_player.vehicle, other_player.body())
         });
@@ -75,10 +129,10 @@ impl Server {
         let mut found: Vec<_> = players
             .chain(others)
             // Neither the own mount nor whoever sits on it too is in the way.
-            .filter(|(_, id, seat, _)| player.vehicle.is_none_or(|own| own != *id && *seat != Some(own)))
+            .filter(|(_, id, seat, _)| *id != own.0 && own.1.is_none_or(|mount| mount != *id && *seat != Some(mount)))
             .filter_map(|(mark, id, _, body)| {
                 let (distance, _) = body.grown([margin; 3]).ray(eyes, aim, far)?;
-                (distance + margin >= f64::from(spear.reach[0])).then_some((distance, mark, id))
+                (distance + margin >= near).then_some((distance, mark, id))
             })
             .collect();
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -254,6 +308,157 @@ impl Server {
         }
     }
 
+    // ---- Monsters --------------------------------------------------------------------
+
+    /// How far something moved in the last tick
+    fn stride(&self, index: usize) -> [f64; 3] {
+        self.entities
+            .get(index)
+            .map_or([0.0; 3], |e| if let Kind::Mob(mob) = &e.kind { mob.stride } else { e.velocity })
+    }
+
+    /// A monster with a spear approaches, lowers it, charges and withdraws again. `false` if it holds none.
+    pub fn joust(&mut self, entity: &mut Entity, mob: &mut Mob, foe: &Creature, visible: bool) -> bool {
+        let Some(spear) = self.data.item(mob.held.id).spear.as_ref().filter(|_| !mob.held.is_empty()) else {
+            return false;
+        };
+        let away = distance(foe.pos, entity.pos);
+        // Takes aim faster and more steeply than it otherwise looks around, from the saddle too.
+        let eyes = mob.eyes(entity.pos);
+        let flat = (foe.eyes[0] - eyes[0]).hypot(foe.eyes[2] - eyes[2]);
+        let steep = -(foe.eyes[1] - eyes[1]).atan2(flat).to_degrees() as f32;
+        mob.head = turn(mob.head, facing(eyes, foe.eyes), 30.0);
+        entity.pitch = turn(entity.pitch, steep, 30.0);
+        if entity.vehicle.is_some() {
+            entity.yaw = mob.head;
+        }
+        // Whoever rides needs a longer run-up.
+        let extra = if entity.vehicle.is_some() { 2.0 } else { 0.0 };
+        if let Some((goal, left)) = &mut mob.joust.retreat {
+            *left -= 1;
+            let there = (goal[0] - entity.pos[0]).hypot(goal[2] - entity.pos[2]) < 1.5;
+            if there || *left == 0 {
+                mob.joust.retreat = None;
+                mob.repath = 0;
+            }
+        }
+        match mob.joust.lowered {
+            None if mob.joust.retreat.is_none() && visible && away <= JOUST.0 => {
+                mob.joust.lowered = Some(0);
+                mob.joust.contacts.clear();
+                mob.dirty = true;
+                self.sound(&spear.sounds[1], sound::HOSTILE, entity.pos, 1.0, 1.0);
+            }
+            None => {}
+            Some(ticks) if ticks >= spear.delay + spear.harm.0 => {
+                mob.joust.lowered = None;
+                mob.dirty = true;
+                let far = 9.0 + self.rng.f64() * 2.0 + extra;
+                mob.joust.retreat = Some((self.withdrawal(entity.pos, foe.pos, far), PATIENCE));
+                mob.repath = 0;
+            }
+            Some(ticks) => {
+                mob.joust.lowered = Some(ticks + 1);
+                if let Some(held) = ticks.checked_sub(spear.delay) {
+                    self.tilt(entity, mob, spear, held);
+                }
+                if away < JOUST.1 && mob.joust.retreat.is_none() {
+                    let far = 6.0 + self.rng.f64() + extra;
+                    mob.joust.retreat = Some((self.withdrawal(entity.pos, foe.pos, far), PATIENCE));
+                    mob.repath = 0;
+                }
+            }
+        }
+        let goal = mob.joust.retreat.map_or(foe.pos, |(goal, _)| goal);
+        self.advance(entity, mob, goal);
+        true
+    }
+
+    /// Raises the spear again when there is nobody left to attack.
+    pub fn stand_down(&mut self, mob: &mut Mob) {
+        mob.dirty |= mob.joust.lowered.is_some();
+        mob.joust = Joust::default();
+    }
+
+    /// Place at this distance on the side away from the foe
+    fn withdrawal(&mut self, from: [f64; 3], foe: [f64; 3], far: f64) -> [f64; 3] {
+        let angle = (from[2] - foe[2]).atan2(from[0] - foe[0]) + (self.rng.f64() - 0.5) * 1.2;
+        [from[0] + angle.cos() * far, from[1], from[2] + angle.sin() * far]
+    }
+
+    /// Moves a creature or the mount it sits on.
+    fn advance(&mut self, entity: &Entity, mob: &mut Mob, goal: [f64; 3]) {
+        let mount = entity.vehicle.and_then(|id| self.entities.by_id(id)).and_then(|i| self.entities.get_mut(i));
+        match mount.map(|e| &mut e.kind) {
+            Some(Kind::Mob(mount)) => {
+                mob.halt();
+                let pace = match mount.species.name {
+                    "zombie_horse" => 1.4,
+                    "camel_husk" => 4.0,
+                    _ => 1.0,
+                };
+                mount.errand = Some((goal, pace));
+            }
+            Some(_) => mob.halt(),
+            None => self.go(entity, mob, goal, 1.0),
+        }
+    }
+
+    /// Drives the lowered spear of a monster into players and its target.
+    fn tilt(&mut self, entity: &Entity, mob: &mut Mob, spear: &Spear, held: u32) {
+        let tick = self.world.tick;
+        let (yaw, pitch) = (f64::from(mob.head).to_radians(), f64::from(entity.pitch).to_radians());
+        let aim = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+        let reach = [spear.reach[0], spear.reach[1]].map(|v| f64::from(v) * CLUMSY.0);
+        let mount = entity.vehicle.and_then(|id| self.entities.by_id(id));
+        let own = along(aim, mount.map_or(mob.stride, |index| self.stride(index))) * 20.0;
+        let own_side = (entity.id, entity.vehicle);
+        for (mark, id) in self.in_line((mob.eyes(entity.pos), aim), reach, f64::from(spear.margin), own_side) {
+            let wanted = match mark {
+                Mark::Player(pid) => self.players.get(pid).is_some_and(|p| p.mode.mortal()),
+                Mark::Mob(_) => mob.target == Some(id),
+            };
+            if !wanted || mob.joust.contacts.iter().any(|(other, until)| *other == id && tick < *until) {
+                continue;
+            }
+            let theirs = match mark {
+                Mark::Player(pid) => self.players.get(pid).map_or([0.0; 3], |p| p.motion()),
+                Mark::Mob(index) => self.stride(index),
+            };
+            let closing = (own - along(aim, theirs) * 20.0).max(0.0);
+            let what = thrust(spear, held, own / CLUMSY.1, closing / CLUMSY.1);
+            if !(what.harm || what.push || what.unhorse) {
+                continue;
+            }
+            mob.joust.contacts.retain(|(_, until)| tick < *until);
+            mob.joust.contacts.push((id, tick + CONTACT));
+            if what.harm {
+                let damage = mob.species.damage + momentum(spear, closing) - 1.0;
+                let culprit = Foe { id: entity.id, pos: entity.pos, name: mob.species.name };
+                let hit = match mark {
+                    Mark::Player(pid) => self.hurt_by(pid, "spear", self.scaled(damage), None, Some(culprit)),
+                    Mark::Mob(index) => self.hurt_mob(index, "spear", damage, Some(entity.id)),
+                };
+                if !hit {
+                    continue;
+                }
+                if let Mark::Mob(index) = mark {
+                    if mob.species.undead {
+                        self.infect(index);
+                    }
+                    self.strike_back(index, entity.id);
+                }
+            }
+            if what.push {
+                self.repel(mark, [aim[0], aim[2]], PUSH);
+            }
+            if what.unhorse {
+                self.unhorse(mark);
+            }
+            self.sound(&spear.sounds[2], sound::HOSTILE, entity.pos, 1.0, 1.0);
+        }
+    }
+
     /// Sound for others. The one acting hears it through their own prediction.
     fn spear_sound(&mut self, pid: Pid, name: &str) {
         if let Some(id) = self.sound_id(name) {
@@ -275,6 +480,18 @@ pub fn sharpness(weapon: &ItemStack) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monsters_rarely_carry_spears() {
+        let mut rng = Rng::new(9);
+        let mut count = |name: &str, difficulty| {
+            let drawn = (0..12_000).filter_map(|_| armory(name, difficulty, &mut rng));
+            drawn.filter(|weapon| weapon.ends_with("_spear")).count()
+        };
+        assert!((5..50).contains(&count("zombie", 2)) && (60..150).contains(&count("husk", 3)));
+        assert!((450..750).contains(&count("zombified_piglin", 1)) && (450..750).contains(&count("piglin", 1)));
+        assert_eq!((count("drowned", 3), count("skeleton", 3)), (0, 0));
+    }
 
     #[test]
     fn a_charge_loses_its_force_over_time() {

@@ -3,26 +3,42 @@
 use rc_data::loot::{self, LootContext};
 use rc_data::{Rng, state_flags};
 use rc_protocol::BlockPos;
-use rc_world::ItemStack;
-use rc_world::chunk::BlockEntity;
-use rc_world::chunk::{Chunk, ChunkPos, MIN_Y};
+use rc_world::chunk::{BlockEntity, Parcel};
+use rc_world::chunk::{Chunk, ChunkPos};
+use rc_world::{Dim, ItemStack};
 
 use crate::blocks::{Growth, Pair, Tables, face_of, step};
+use crate::motion::Aabb;
+use crate::redstone::Part;
 use crate::support::Support;
-use crate::world::{Effect, TickKind, World, around};
+use crate::world::{Act, Effect, TickKind, Update, World, around};
 
 /// Upper limit per tick. The rest follows in the next one, the server stays responsive.
-const MAX_UPDATES: usize = 60_000;
+pub const MAX_UPDATES: usize = 400_000;
 const MAX_TICKS: usize = 40_000;
+
+/// Probability that a random tick makes copper look around, and how far it looks
+const AGING: (f32, i32) = (0.056_888_89, 4);
 
 const WATER: u8 = 1;
 const LAVA: u8 = 2;
 
 impl World {
-    /// Processes due block ticks and triggered neighbors.
-    pub fn run_updates(&mut self, tables: &Tables, rng: &mut Rng) {
-        for _ in 0..MAX_TICKS {
-            let Some((pos, kind)) = self.next_due() else { break };
+    /// Lets everything react that changed since the last time.
+    pub fn calm(&mut self, tables: &Tables, rng: &mut Rng) {
+        let mut left = MAX_UPDATES;
+        self.digest(tables, rng, &mut left);
+    }
+
+    /// Gathers the block ticks due now.
+    pub fn begin_ticks(&mut self) {
+        self.collect_due(MAX_TICKS);
+    }
+
+    /// Runs due block ticks with everything they set off, until one of them has an effect outside the blocks.
+    /// `false` if none is left.
+    pub fn run_ticks(&mut self, tables: &Tables, rng: &mut Rng, left: &mut usize) -> bool {
+        while let Some((pos, kind)) = self.next_due() {
             if self.get(pos).is_none() {
                 continue;
             }
@@ -32,10 +48,38 @@ impl World {
                 TickKind::Fluid => self.tick_fluid(tables, pos, rng),
                 TickKind::Block => self.tick_block(tables, pos, rng),
             }
+            self.digest(tables, rng, left);
+            if self.effects.iter().any(|effect| matches!(effect, Effect::Act(..))) {
+                return true;
+            }
         }
-        for _ in 0..MAX_UPDATES {
-            let Some(pos) = self.neighbors.pop_front() else { break };
-            self.refresh(tables, pos, rng);
+        false
+    }
+
+    /// Lets blocks react to changes around them until calm returns or `left` is used up. Whatever a reaction
+    /// sets off runs before the next one, circuits depend on this order.
+    pub fn digest(&mut self, tables: &Tables, rng: &mut Rng, left: &mut usize) {
+        while *left > 0 {
+            for (pos, state, entity) in std::mem::take(&mut self.shattered) {
+                self.drop_loot_of(pos, state, entity.as_ref(), &ItemStack::EMPTY, rng);
+                if let Some(mut entity) = entity.filter(|entity| !matches!(entity, BlockEntity::Parcel(_))) {
+                    self.effects.extend(entity.take_items().into_iter().map(|item| Effect::Drop(pos, item)));
+                }
+                self.effects.push(Effect::Broken(pos, state));
+            }
+            self.updates.extend(self.fresh.drain(..).rev());
+            let Some(update) = self.updates.pop() else { break };
+            *left -= 1;
+            match update {
+                Update::Shape(pos) => self.refresh(tables, pos, rng),
+                Update::Near(pos) => {
+                    self.refresh(tables, pos, rng);
+                    self.poke(pos);
+                }
+                Update::Poke(pos) => self.poke(pos),
+                Update::Changed(pos, old, new) => self.changed(pos, old, new),
+                Update::Measure(pos) => self.show_measure(pos),
+            }
         }
     }
 
@@ -53,11 +97,23 @@ impl World {
             if self.fluid_kind(state) == LAVA && self.harden(pos, state) {
                 return;
             }
-            let delay = if self.fluid_kind(state) == LAVA { 30 } else { 5 };
+            let delay = if self.fluid_kind(state) == WATER { 5 } else { self.sluggishness() };
             self.schedule(pos, delay, TickKind::Fluid);
         }
         if data.is_air(state) {
             return;
+        }
+        let block = data.block_of[usize::from(state)];
+        if block == self.portal {
+            if !self.gate_holds(pos) {
+                self.place(pos, 0);
+            }
+            return;
+        }
+        if block == tables.bubbles {
+            self.schedule(pos, 5, TickKind::Block);
+        } else if (tables.drags.contains(block) || tables.lifts.contains(block)) && self.bubbles(tables, step(pos, 1)) {
+            self.schedule(pos, 20, TickKind::Block);
         }
         let traits = tables.of(data, state);
         if traits.falls && self.can_fall_into(pos.offset(0, -1, 0)) {
@@ -105,6 +161,10 @@ impl World {
             self.place(pos, data.with(state, "type", "single"));
             return;
         }
+        if self.part(state) != Part::None {
+            self.adapt_part(pos, state);
+            return;
+        }
         let next = self.connected(tables, pos, state);
         if next != state {
             // Connections only change the appearance, but stairs and walls have further effects.
@@ -118,15 +178,159 @@ impl World {
         if tables.of(data, state).falls && self.can_fall_into(pos.offset(0, -1, 0)) {
             self.place(pos, 0);
             self.effects.push(Effect::Fall(pos, state));
-        } else if data.block(state).short_name().ends_with("_button") && data.prop(state, "powered") == Some("true") {
-            self.place(pos, data.with(state, "powered", "false"));
-            self.effects.push(Effect::Sound(pos, "block.stone_button.click_off", 0.3, 0.5));
+        } else if self.part(state) != Part::None {
+            self.tick_part(pos, state);
         } else if data.block(state).short_name() == "composter" && data.prop(state, "level") == Some("7") {
             self.place(pos, data.with(state, "level", "8"));
             self.effects.push(Effect::Sound(pos, "block.composter.ready", 1.0, 1.0));
         } else if data.block(state).short_name() == "frosted_ice" {
             self.thaw(pos, state, rng);
+        } else if data.block(state).short_name() == "fire" {
+            self.burn(tables, pos, state, rng);
+        } else {
+            let block = data.block_of[usize::from(state)];
+            if block == tables.bubbles {
+                self.raise_column(tables, pos);
+            } else if tables.drags.contains(block) || tables.lifts.contains(block) {
+                self.raise_column(tables, step(pos, 1));
+            }
         }
+    }
+
+    // ---- Bubble columns -----------------------------------------------------------
+
+    /// Can a bubble column fill this cell?
+    fn bubbles(&self, tables: &Tables, pos: BlockPos) -> bool {
+        self.get(pos).is_some_and(|state| {
+            state == self.data.known.water || self.data.block_of[usize::from(state)] == tables.bubbles
+        })
+    }
+
+    /// Adapts a bubble column to what is below it, from this cell up to the surface.
+    fn raise_column(&mut self, tables: &Tables, mut pos: BlockPos) {
+        let data = self.data;
+        let below = self.block(step(pos, 0));
+        let block = data.block_of[usize::from(below)];
+        let column = |drag: bool| {
+            let base = data.blocks[usize::from(tables.bubbles)].default_state;
+            data.with(base, "drag", if drag { "true" } else { "false" })
+        };
+        let next = match () {
+            () if block == tables.bubbles => below,
+            () if tables.drags.contains(block) => column(true),
+            () if tables.lifts.contains(block) => column(false),
+            () => data.known.water,
+        };
+        while self.bubbles(tables, pos) && self.block(pos) != next {
+            self.place(pos, next);
+            pos = step(pos, 1);
+        }
+    }
+
+    /// Lets the columns of a chunk rise that nothing has set in motion yet, such as those above the magma
+    /// of a freshly generated sea floor.
+    pub fn wake_columns(&mut self, tables: &Tables, pos: ChunkPos) {
+        let data = self.data;
+        let base = |state: u16| {
+            let block = data.block_of[usize::from(state)];
+            tables.drags.contains(block) || tables.lifts.contains(block)
+        };
+        let Some(live) = self.live(pos) else { return };
+        let mut found = Vec::new();
+        for (section, i) in live.chunk.sections.iter().zip(0u32..) {
+            if section.blocks.may_contain(base) {
+                found.extend(
+                    (0..4096).filter(|cell| base(section.blocks.get(*cell as usize))).map(|cell| i << 12 | cell),
+                );
+            }
+        }
+        let found: Vec<BlockPos> = found.into_iter().map(|key| live.chunk.entity_pos(key)).collect();
+        for pos in found {
+            if self.block(step(pos, 1)) == data.known.water {
+                self.schedule(pos, 20, TickKind::Block);
+            }
+        }
+    }
+
+    /// The bubble column a body touches: does it drag down, and does it end here?
+    pub fn column(&self, tables: &Tables, body: Aabb) -> Option<(bool, bool)> {
+        let data = self.data;
+        let column = |pos: &BlockPos| data.block_of[usize::from(self.block(*pos))] == tables.bubbles;
+        let pos = body.grown([-1e-3; 3]).blocks().filter(column).max_by_key(|pos| pos.y)?;
+        let above = self.block(step(pos, 1));
+        let open = data.collision(above).is_empty() && self.fluid_kind(above) == 0;
+        Some((data.prop(self.block(pos), "drag") == Some("true"), open))
+    }
+
+    /// Vertical speed of something floating in the bubble column.
+    pub fn buoyed(&self, tables: &Tables, body: Aabb, speed: f64) -> f64 {
+        match self.column(tables, body) {
+            None => speed,
+            Some((true, false)) => (speed - 0.03).max(-0.3),
+            Some((false, false)) => (speed + 0.06).min(0.7),
+            Some((true, true)) => (speed - 0.03).max(-0.9),
+            Some((false, true)) => (speed + 0.1).min(1.8),
+        }
+    }
+
+    // ---- Fire ---------------------------------------------------------------------
+
+    /// Does rain fall on this cell right now?
+    pub fn rained_on(&self, tables: &Tables, pos: BlockPos) -> bool {
+        self.raining
+            && self.live(ChunkPos::of(pos)).is_some_and(|live| {
+                let biome = live.chunk.biome(pos.x, pos.y, pos.z);
+                pos.y >= live.chunk.top_y(pos.x, pos.z) && tables.climate.rains(biome, pos.x, pos.y, pos.z)
+            })
+    }
+
+    /// Something flammable next to this cell
+    fn tinder(&self, pos: BlockPos) -> bool {
+        (0..6).any(|face| self.data.has(self.block(step(pos, face)), state_flags::FLAMMABLE))
+    }
+
+    /// Lights a fire here. `false` if none can exist.
+    pub fn kindle(&mut self, pos: BlockPos, rng: &mut Rng) -> bool {
+        if let Some(gate) = self.gate_around(pos).filter(|_| self.get(pos).is_some_and(|state| self.data.is_air(state)))
+        {
+            self.open_gate(gate);
+            return true;
+        }
+        let ground = self.block(step(pos, 0));
+        let soul = self.data.block(ground).short_name();
+        if matches!(soul, "soul_sand" | "soul_soil") && self.get(pos).is_some_and(|state| self.data.is_air(state)) {
+            // Burns without end.
+            self.place(pos, self.data.known.soul_fire);
+            return true;
+        }
+        if !self.get(pos).is_some_and(|state| self.data.is_air(state))
+            || !self.data.is_sturdy(ground, 1) && !self.tinder(pos)
+        {
+            return false;
+        }
+        self.place(pos, self.data.known.fire);
+        self.schedule(pos, 30 + u64::from(rng.below(10)), TickKind::Block);
+        true
+    }
+
+    /// Fire goes out after a while. It does not spread and leaves what it burns on intact.
+    fn burn(&mut self, tables: &Tables, pos: BlockPos, state: u16, rng: &mut Rng) {
+        let data = self.data;
+        let ground = self.block(step(pos, 0));
+        let eternal = tables.eternal.contains(data.block_of[usize::from(ground)]);
+        let age = data.prop(state, "age").and_then(|age| age.parse::<i32>().ok()).unwrap_or(0);
+        let wet = std::iter::once(pos).chain((2..6).map(|face| step(pos, face))).any(|p| self.rained_on(tables, p));
+        let doused = wet && rng.f32() < 0.2 + age as f32 * 0.03;
+        let spent = if self.tinder(pos) { age >= 15 && rng.below(4) == 0 } else { age > 3 };
+        if !eternal && (doused || spent) {
+            self.place(pos, 0);
+            return;
+        }
+        let older = (age + rng.below(3) as i32 / 2).min(15);
+        if older != age {
+            self.set(pos, data.with(state, "age", &older.to_string()));
+        }
+        self.schedule(pos, 30 + u64::from(rng.below(10)), TickKind::Block);
     }
 
     fn frosted(&self, pos: BlockPos) -> bool {
@@ -139,7 +343,7 @@ impl World {
         let edge = around(pos).iter().filter(|p| self.frosted(**p)).count() < 4;
         let due = (edge || rng.below(3) == 0) && i32::from(self.light_above(pos)) > 11 - age(state);
         if due && age(state) >= 3 {
-            self.place(pos, self.data.known.water);
+            self.place(pos, self.melted());
             return;
         }
         if due {
@@ -149,7 +353,7 @@ impl World {
     }
 
     pub fn can_fall_into(&self, pos: BlockPos) -> bool {
-        pos.y >= MIN_Y
+        pos.y >= self.dim.min_y()
             && self.get(pos).is_some_and(|state| {
                 self.data.has(state, state_flags::AIR | state_flags::REPLACEABLE)
                     || self.data.fluid[usize::from(state)] != 0 && self.data.collision(state).is_empty()
@@ -186,6 +390,28 @@ impl World {
 
     /// Rolls the loot of a block and stores it as a consequence.
     pub fn drop_loot(&mut self, pos: BlockPos, state: u16, tool: &ItemStack, rng: &mut Rng) {
+        let entity = self.entity(pos).cloned();
+        self.drop_loot_of(pos, state, entity.as_ref(), tool, rng);
+        if matches!(entity, Some(BlockEntity::Parcel(_)))
+            && let Some(entity) = self.entity_mut(pos)
+        {
+            // It is in the item now.
+            entity.take_items();
+        }
+    }
+
+    fn drop_loot_of(
+        &mut self,
+        pos: BlockPos,
+        state: u16,
+        entity: Option<&BlockEntity>,
+        tool: &ItemStack,
+        rng: &mut Rng,
+    ) {
+        if let Some(BlockEntity::Parcel(parcel)) = entity {
+            self.effects.push(Effect::Drop(pos, self.packed(state, parcel)));
+            return;
+        }
         let Some(table) = self.data.loot_table(state) else { return };
         let enchantments = tool.enchantments();
         let context = LootContext { state, tool: tool.id, enchantments: &enchantments, ..LootContext::default() };
@@ -195,7 +421,7 @@ impl World {
             let keeps = name == "decorated_pot" || name.ends_with("_banner");
             while count > 0 {
                 let mut stack = ItemStack::new(item, count.min(max));
-                if keeps && let Some(BlockEntity::Other(tag)) = self.entity(pos) {
+                if keeps && let Some(BlockEntity::Other(tag)) = entity {
                     stack.restore_imprint(tag);
                 }
                 self.effects.push(Effect::Drop(pos, stack));
@@ -204,8 +430,26 @@ impl World {
         }
     }
 
-    /// Scatters the content of a container.
+    /// Shulker box as an item with everything in it
+    fn packed(&self, state: u16, parcel: &Parcel) -> ItemStack {
+        let mut item = ItemStack::new(self.data.block(state).item, 1);
+        item.set_contents(&parcel.items);
+        if let Some(name) = &parcel.name {
+            item.set_name_tag(name);
+        }
+        item
+    }
+
+    /// Scatters the content of a container. A shulker box stays closed and drops as a whole.
     pub fn spill(&mut self, pos: BlockPos) {
+        if let Some(BlockEntity::Parcel(parcel)) = self.entity(pos) {
+            if parcel.items.iter().any(|item| !item.is_empty()) {
+                let item = self.packed(self.block(pos), parcel);
+                self.effects.push(Effect::Drop(pos, item));
+                self.entity_mut(pos).map(BlockEntity::take_items);
+            }
+            return;
+        }
         if let Some(entity) = self.entity_mut(pos) {
             let items = entity.take_items();
             self.effects.extend(items.into_iter().map(|item| Effect::Drop(pos, item)));
@@ -257,6 +501,12 @@ impl World {
 
     /// Lava solidifies as soon as it touches water.
     fn harden(&mut self, pos: BlockPos, state: u16) -> bool {
+        let cold = |face: usize| self.block(step(pos, face)) == self.data.known.blue_ice;
+        if self.block(step(pos, 0)) == self.data.known.soul_soil && (1..6).any(cold) {
+            self.place(pos, self.data.known.basalt);
+            self.effects.push(Effect::Sound(pos, "block.lava.extinguish", 0.5, 2.2));
+            return true;
+        }
         let wet = (1..6).any(|face| self.fluid_kind(self.block(step(pos, face))) == WATER);
         if wet {
             let k = &self.data.known;
@@ -265,6 +515,25 @@ impl World {
             self.effects.push(Effect::Sound(pos, "block.lava.extinguish", 0.5, 2.2));
         }
         wet
+    }
+
+    /// Ticks lava needs from one cell to the next
+    fn sluggishness(&self) -> u64 {
+        if self.dim.is_hot() { 10 } else { 30 }
+    }
+
+    /// Pours water that someone brought along. In the heat of the Nether nothing is left of it.
+    pub fn pour(&mut self, pos: BlockPos, wet: u16) {
+        if self.dim.is_hot() {
+            self.effects.push(Effect::Sound(pos, "block.fire.extinguish", 0.5, 2.6));
+        } else {
+            self.place(pos, wet);
+        }
+    }
+
+    /// What ice leaves behind
+    pub fn melted(&self) -> u16 {
+        if self.dim.is_hot() { 0 } else { self.data.known.water }
     }
 
     /// Direction of flow in the plane, length at most 1.
@@ -303,7 +572,7 @@ impl World {
             return;
         }
         let (mut amount, source) = self.fluid_amount(state);
-        let drop = if kind == WATER { 1 } else { 2 };
+        let drop = if kind == WATER || self.dim.is_hot() { 1 } else { 2 };
         if !source {
             let next = self.settle(pos, kind, drop);
             if next != state {
@@ -407,7 +676,7 @@ impl World {
 
     /// Directions with the shortest way to a drop, otherwise all open ones.
     fn downhill(&self, tables: &Tables, pos: BlockPos, kind: u8) -> Vec<usize> {
-        let reach = if kind == WATER { 4 } else { 2 };
+        let reach = if kind == WATER || self.dim.is_hot() { 4 } else { 2 };
         let open = |at: BlockPos| {
             self.get(at)
                 .is_some_and(|s| self.floods(tables, s, kind) || self.fluid_kind(s) == kind && !self.fluid_amount(s).1)
@@ -487,9 +756,20 @@ impl World {
     fn random_tick(&mut self, tables: &Tables, pos: BlockPos, rng: &mut Rng) {
         let data = self.data;
         let state = self.block(pos);
+        if data.block_of[usize::from(state)] == self.portal {
+            if self.dim == Dim::Overworld && rng.below(2000) < 3 {
+                self.effects.push(Effect::Act(pos, Act::Haunt));
+            }
+            return;
+        }
+        if self.part(state) == Part::Ore {
+            self.place(pos, self.flagged(state, "lit", false));
+            return;
+        }
         let number = |name: &str| data.prop(state, name).and_then(|v| v.parse::<i32>().ok());
         match tables.of(data, state).growth {
             Growth::None => {}
+            Growth::Patina => self.corrode(tables, pos, state, rng),
             Growth::Leaves => {
                 if number("distance") == Some(7) && data.prop(state, "persistent") == Some("false") {
                     self.break_block(pos, true, rng);
@@ -512,6 +792,12 @@ impl World {
                 }
                 if rng.below((25.0 / speed) as u32 + 1) == 0 {
                     self.place(pos, grown);
+                }
+            }
+            Growth::Wart => {
+                let age = number("age").unwrap_or(0);
+                if age < 3 && rng.below(10) == 0 {
+                    self.place(pos, data.with(state, "age", &(age + 1).to_string()));
                 }
             }
             Growth::Sapling => {
@@ -586,9 +872,40 @@ impl World {
                     self.live(ChunkPos::of(pos)).map_or(0, |live| live.chunk.block_light(pos.x, pos.y + 1, pos.z));
                 if lit > 11 {
                     let ice = tables.of(data, state).growth == Growth::Ice;
-                    self.place(pos, if ice { data.known.water } else { 0 });
+                    self.place(pos, if ice { self.melted() } else { 0 });
                 }
             }
+        }
+    }
+
+    /// Copper ages the slower, the more younger copper is around it. A single younger block nearby holds it
+    /// back completely.
+    fn corrode(&mut self, tables: &Tables, pos: BlockPos, state: u16, rng: &mut Rng) {
+        let data = self.data;
+        let block = usize::from(data.block_of[usize::from(state)]);
+        let (Some(next), Some(own)) = (tables.older[block], tables.patina[block]) else { return };
+        let follows = tables.of(data, state).pair == Pair::Door && data.prop(state, "half") == Some("upper")
+            || data.prop(state, "type") == Some("right");
+        if follows || rng.f32() >= AGING.0 {
+            return;
+        }
+        let (mut same, mut older) = (0, 0);
+        let range = -AGING.1..=AGING.1;
+        for (dx, dy) in range.clone().flat_map(|x| range.clone().map(move |y| (x, y))) {
+            let left = AGING.1 - dx.abs() - dy.abs();
+            for dz in -left..=left {
+                let at = pos.offset(dx, dy, dz);
+                match tables.patina[usize::from(self.block_id_at(at))] {
+                    Some(_) if at == pos => {}
+                    Some(age) if age < own => return,
+                    Some(age) if age > own => older += 1,
+                    Some(_) => same += 1,
+                    None => {}
+                }
+            }
+        }
+        if rng.f32() < aging_chance(own, same, older) {
+            self.transform(pos, next);
         }
     }
 
@@ -707,6 +1024,45 @@ impl World {
     }
 }
 
+/// Probability that copper of this stage ages when it looks around and only finds copper of the same or a
+/// later stage.
+fn aging_chance(stage: u8, same: i32, older: i32) -> f32 {
+    let share = (older + 1) as f32 / (older + same + 1) as f32;
+    share * share * if stage == 0 { 0.75 } else { 1.0 }
+}
+
 fn same_name(data: &rc_data::GameData, a: u16, b: u16) -> bool {
     data.block_of[usize::from(a)] == data.block_of[usize::from(b)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copper_ages_in_company_of_its_own() {
+        assert_eq!((aging_chance(0, 0, 0), aging_chance(1, 0, 0)), (0.75, 1.0));
+        assert!(aging_chance(1, 8, 0) < 0.02, "copper of the same age slows it down");
+        assert!(aging_chance(1, 8, 8) > 0.25, "older copper carries it along");
+    }
+
+    #[test]
+    fn copper_knows_its_stages() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/26.3.rcdata");
+        let Some(data) = path.exists().then(|| rc_data::init(&path).ok()).flatten() else { return };
+        let tables = Tables::new(data);
+        for names in [
+            ["copper_block", "exposed_copper", "weathered_copper", "oxidized_copper"],
+            ["lightning_rod", "exposed_lightning_rod", "weathered_lightning_rod", "oxidized_lightning_rod"],
+        ] {
+            let ids = names.map(|name| data.block_id(name).unwrap());
+            for (stage, id) in (0u8..).zip(ids) {
+                assert_eq!(tables.patina[usize::from(id)], Some(stage));
+                assert_eq!(tables.older[usize::from(id)], ids.get(usize::from(stage) + 1).copied());
+            }
+        }
+        for name in ["waxed_copper_block", "stone", "oak_log"] {
+            assert_eq!(tables.patina[usize::from(data.block_id(name).unwrap())], None, "{name}");
+        }
+    }
 }

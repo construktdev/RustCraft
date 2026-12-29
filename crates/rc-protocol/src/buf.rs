@@ -23,6 +23,12 @@ impl BlockPos {
         Self { x: self.x + dx, y: self.y + dy, z: self.z + dz }
     }
 
+    /// Cell `steps` further in the direction of a face
+    pub const fn offset_by(self, face: usize, steps: i32) -> Self {
+        let (dx, dy, dz) = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)][face];
+        self.offset(dx * steps, dy * steps, dz * steps)
+    }
+
     /// Neighbor at a face: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east.
     #[inline]
     pub const fn step(self, face: usize) -> Self {

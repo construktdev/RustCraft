@@ -6,19 +6,23 @@ use std::sync::Arc;
 use rc_data::state_flags;
 use rc_protocol::text::Color;
 use rc_protocol::{BlockPos, Text, Uuid, Write};
-use rc_world::{ChunkPos, ItemStack};
+use rc_world::{ChunkPos, Dim, ItemStack};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::Config;
 use crate::effects::{ENDLESS, Effect};
 use crate::entity::{Entity, Kind};
+use crate::execute::{self, Hint, Scene, Who};
 use crate::inventory::OFFHAND;
 use crate::level::{self, DAY, Rules};
 use crate::net;
+use crate::orders::{self, Post};
 use crate::packets::{self, Buf};
 use crate::player::GameMode;
 use crate::pool::Priority;
 use crate::props::Prop;
+use crate::scores;
+use crate::selectors::{self, Found};
 use crate::server::Server;
 use crate::species;
 use crate::world::Pid;
@@ -29,12 +33,17 @@ const MAX_FILL: i64 = 32_768;
 const MAX_SUGGESTIONS: usize = 100;
 
 /// Who issues a command and receives the answer.
+#[derive(Clone)]
 pub enum Source {
     Console,
     /// RCON. The answer is complete once the channel is closed.
     Remote(UnboundedSender<String>),
     Player(Pid),
     Plugin,
+    /// A command block or a cart with one
+    Block(Box<Post>),
+    /// Someone or some place that `/execute` has chosen
+    Scene(Box<Scene>),
 }
 
 /// Words after the command name.
@@ -44,7 +53,7 @@ pub struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    fn new(text: &'a str) -> Self {
+    pub fn new(text: &'a str) -> Self {
         Self { words: text.split_whitespace().collect(), text }
     }
 
@@ -62,11 +71,18 @@ impl<'a> Args<'a> {
 }
 
 type Outcome = Result<(), String>;
+type Destination = (Dim, [f64; 3], Option<(f32, f32)>);
 
 /// What is expected at a position, for suggestions while typing.
 #[derive(Clone, Copy)]
-enum Arg {
+pub enum Arg {
     Player,
+    /// Players and other entities
+    Target,
+    Biome,
+    /// Name of a command
+    Command,
+    Objective,
     Item,
     Block,
     Rule,
@@ -124,17 +140,23 @@ const COMMANDS: &[Command] = commands! {
     "msg" ["tell", "w"] 0 "<player> <text>" "Sends a private message" [Arg::Player, Arg::Any] => cmd_msg;
     "say" 2 "<text>" "Message to everyone" [Arg::Any] => cmd_say;
     "gamemode" ["gm"] 2 "<mode> [player]" "Changes the game mode" [MODES, Arg::Player] => cmd_gamemode;
-    "tp" ["teleport"] 2 "[player] <target | x y z>" "Teleports players"
-        [Arg::Player, Arg::Player, Arg::Position, Arg::Position] => cmd_tp;
+    "tp" ["teleport"] 2 "[who] <target | x y z> [yaw pitch]" "Teleports players and creatures"
+        [Arg::Target, Arg::Target, Arg::Position, Arg::Position] => cmd_tp;
     "give" 2 "<player> <item[potion_contents=potion]> [count]" "Gives items" [Arg::Player, Arg::Item, Arg::Any] => cmd_give;
-    "clear" 2 "[player] [item]" "Clears an inventory" [Arg::Player, Arg::Item] => cmd_clear;
+    "clear" 2 "[player] [item] [most]" "Clears an inventory, or only counts with 0" [Arg::Player, Arg::Item, Arg::Any] => cmd_clear;
     "enchant" 2 "<player> <enchantment> [level]" "Enchants the held item"
         [Arg::Player, Arg::Enchantment, Arg::Any] => cmd_enchant;
     "effect" 2 "<give|clear> <player> [effect] [seconds|infinite] [level]" "Gives or removes status effects"
         [Arg::Choice(&["give", "clear"]), Arg::Player, Arg::Effect, Arg::Choice(&["infinite"]), Arg::Any] => cmd_effect;
-    "xp" ["experience"] 2 "<add|set> <player> <amount> [levels|points]" "Changes experience"
-        [Arg::Choice(&["add", "set"]), Arg::Player, Arg::Any, Arg::Choice(&["levels", "points"])] => cmd_xp;
-    "kill" 2 "[player | @e | creature]" "Kills players or all creatures of a kind" [Arg::Player] => cmd_kill;
+    "xp" ["experience"] 2 "<add|set|query> <player> <amount> [levels|points]" "Changes or shows experience"
+        [Arg::Choice(&["add", "query", "set"]), Arg::Player, Arg::Any, Arg::Choice(&["levels", "points"])] => cmd_xp;
+    "kill" 2 "[player | @e | creature]" "Kills players or all creatures of a kind" [Arg::Target] => cmd_kill;
+    "execute" 2 "<parts> run <command>" "Runs a command as others, elsewhere or under a condition" [Arg::Any] => cmd_execute;
+    "scoreboard" 2 "<objectives|players> ..." "Manages objectives and scores" [Arg::Any] => cmd_scoreboard;
+    "tag" 2 "<who> <add|remove|list> [tag]" "Marks players and entities"
+        [Arg::Target, Arg::Choice(&["add", "list", "remove"]), Arg::Any] => cmd_tag;
+    "trigger" 0 "<objective> [add|set <value>]" "Changes a score that was enabled for you"
+        [Arg::Objective, Arg::Choice(&["add", "set"]), Arg::Any] => cmd_trigger;
     "summon" 2 "<creature> [x y z]" "Summons an animal or monster"
         [Arg::Creature, Arg::Position, Arg::Position, Arg::Position] => cmd_summon;
     "event" 2 "<raid|patrol|trader|stop> [player] [level]" "Sends raiders or a wandering trader, or ends all raids"
@@ -142,7 +164,7 @@ const COMMANDS: &[Command] = commands! {
     "locate" 2 "<structure>" "Looks for the nearest structure" [Arg::Structure] => cmd_locate;
     "title" 2 "<player> <text> [| subtitle]" "Shows a title" [Arg::Player, Arg::Any] => cmd_title;
     "time" 2 "<set|add|query> [value]" "Sets the time of day"
-        [Arg::Choice(&["set", "add", "query"]), Arg::Choice(&["day", "noon", "night", "midnight"])] => cmd_time;
+        [Arg::Choice(&["set", "add", "query"]), Arg::Choice(&["day", "daytime", "gametime", "midnight", "night", "noon"])] => cmd_time;
     "weather" 2 "<clear|rain|thunder> [seconds]" "Changes the weather"
         [Arg::Choice(&["clear", "rain", "thunder"]), Arg::Any] => cmd_weather;
     "difficulty" 2 "[level]" "Shows or changes the difficulty" [Arg::Choice(&level::DIFFICULTIES)] => cmd_difficulty;
@@ -181,6 +203,20 @@ fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name || c.aliases.contains(&name))
 }
 
+/// What is expected after these words, the first of which is the name of a command
+fn hint(level: u8, words: &[&str]) -> Arg {
+    let Some((name, words)) = words.split_first() else { return Arg::Command };
+    match find(rc_data::short(name)).filter(|command| command.level <= level) {
+        Some(command) if command.name == "execute" => match execute::expected(words) {
+            Hint::Arg(arg) => arg,
+            Hint::Command(words) => hint(level, words),
+        },
+        Some(command) if command.name == "scoreboard" => scores::expected(words),
+        Some(command) => command.args.get(words.len()).or(command.args.last()).copied().unwrap_or(Arg::Player),
+        None => Arg::Player,
+    }
+}
+
 /// Replaces a marker in already formatted text. Color codes in `value` remain text.
 fn fill(text: &mut Text, marker: char, value: &str) {
     if text.text.contains(marker) {
@@ -193,8 +229,17 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
-fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
+pub fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
     text.parse().map_err(|_| format!("`{text}` is not a valid number"))
+}
+
+/// Position relative to a view direction: to the left, up and forward
+fn local(origin: [f64; 3], yaw: f32, pitch: f32, [left, up, forward]: [f64; 3]) -> [f64; 3] {
+    let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
+    let ahead = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    let above = [-yaw.sin() * pitch.sin(), pitch.cos(), yaw.cos() * pitch.sin()];
+    let beside = [yaw.cos(), 0.0, yaw.sin()];
+    std::array::from_fn(|i| origin[i] + ahead[i] * forward + above[i] * up + beside[i] * left)
 }
 
 impl Server {
@@ -203,6 +248,8 @@ impl Server {
     fn level_of(&self, source: &Source) -> u8 {
         match source {
             Source::Player(pid) => self.players.get(*pid).map_or(0, |p| p.level),
+            Source::Block(_) => orders::LEVEL,
+            Source::Scene(scene) => self.level_of(&scene.base),
             _ => 4,
         }
     }
@@ -213,6 +260,11 @@ impl Server {
             Source::Console => "Console".into(),
             Source::Remote(_) => "RCON".into(),
             Source::Plugin => "Extension".into(),
+            Source::Block(post) => post.name.clone(),
+            Source::Scene(scene) => match self.actor(source) {
+                Some(found) => self.described(&[found]),
+                None => self.name_of(&scene.base),
+            },
         }
     }
 
@@ -228,6 +280,8 @@ impl Server {
                 let _ = reply.send(text.plain());
             }
             Source::Console | Source::Plugin => info!("{}", text.ansi()),
+            Source::Block(post) => self.answer_block(post, &text, true),
+            Source::Scene(scene) => self.reply(&scene.base, text),
         }
     }
 
@@ -236,16 +290,42 @@ impl Server {
         self.execute(&mut Source::Player(pid), line);
     }
 
-    /// Executes a command line, with or without a leading slash.
-    pub fn execute(&mut self, source: &mut Source, line: &str) {
+    /// Executes a command line, with or without a leading slash, and reports errors. The result is the number of
+    /// commands that were successful, with `/execute` this can be several.
+    pub fn execute(&mut self, source: &mut Source, line: &str) -> u32 {
+        let message = match self.dispatch(source, line) {
+            Ok(count) => return count,
+            Err(message) => Text::new(message).color(Color::Red),
+        };
+        match source {
+            Source::Block(post) => self.answer_block(post, &message, false),
+            _ => self.reply(source, message),
+        }
+        0
+    }
+
+    /// Like [`Self::execute`], but leaves errors to the caller.
+    pub fn dispatch(&mut self, source: &mut Source, line: &str) -> Result<u32, String> {
+        let dim = match source {
+            Source::Player(pid) => self.players.get(*pid).map_or(Dim::Overworld, |player| player.dim),
+            Source::Scene(scene) => scene.dim,
+            Source::Block(_) => self.world.dim,
+            _ => Dim::Overworld,
+        };
+        self.visit(dim, |server| server.dispatch_here(source, line))
+    }
+
+    fn dispatch_here(&mut self, source: &mut Source, line: &str) -> Result<u32, String> {
         let line = line.trim().trim_start_matches('/');
         let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if name.is_empty() {
-            return;
+            return Ok(0);
         }
         let name = rc_data::short(name).to_ascii_lowercase();
         let args = Args::new(rest);
         let level = self.level_of(source);
+        // Commands that have more to tell overwrite this.
+        self.outcome = 1;
         let result = if let Some(extra) = self.plugins.commands().iter().find(|c| c.name == name).map(|c| c.level) {
             // Extensions may replace built-in commands.
             if level < extra {
@@ -255,22 +335,22 @@ impl Server {
                 self.with_plugins(|plugin, server| {
                     done = done || plugin.on_command(server, source, &name, &args.words)
                 });
-                if done { Ok(()) } else { Err(format!("/{name} did not respond")) }
+                if done { Ok(1) } else { Err(format!("/{name} did not respond")) }
             }
         } else {
             match find(&name) {
-                Some(command) if level >= command.level => (command.run)(self, source, &args),
-                Some(_) => Err("You do not have permission to do that".into()),
+                Some(command) if level < command.level => Err("You do not have permission to do that".into()),
+                Some(command) if command.name == "execute" => self.run_execute(source, &args),
+                Some(command) => (command.run)(self, source, &args).map(|()| 1),
                 None => Err(format!("Unknown command /{name}. /help shows an overview")),
             }
         };
-        if let Err(message) = result {
-            self.reply(source, Text::new(message).color(Color::Red));
-        }
+        self.world.calm(&self.tables, &mut self.rng);
+        result
     }
 
-    /// Tree of all commands usable with this permission level.
-    pub fn command_tree(&self, level: u8) -> Buf {
+    /// Names of all commands usable with this permission level.
+    fn command_names(&self, level: u8) -> Vec<&str> {
         let mut names: Vec<&str> = COMMANDS
             .iter()
             .filter(|c| c.level <= level)
@@ -279,6 +359,12 @@ impl Server {
         names.extend(self.plugins.commands().iter().filter(|c| c.level <= level).map(|c| c.name.as_str()));
         names.sort_unstable();
         names.dedup();
+        names
+    }
+
+    /// Tree of all commands usable with this permission level.
+    pub fn command_tree(&self, level: u8) -> Buf {
+        let names = self.command_names(level);
         let mut out = Vec::with_capacity(names.len() * 16);
         out.varint(self.data.packets.play_out.commands);
         out.varint(names.len() as i32 + 2);
@@ -316,11 +402,12 @@ impl Server {
     pub fn complete(&mut self, pid: Pid, id: i32, text: &str) {
         let start = text.rfind(' ').map_or(0, |i| i + 1);
         let (before, word) = text.split_at(start);
-        let mut words = before.trim_start_matches('/').split_whitespace();
-        let Some(name) = words.next() else { return };
-        let index = words.count();
-        let command = find(rc_data::short(name)).filter(|c| c.level <= self.players[pid].level);
-        let kind = command.and_then(|c| c.args.get(index).or(c.args.last()).copied()).unwrap_or(Arg::Player);
+        let words: Vec<&str> = before.trim_start_matches('/').split_whitespace().collect();
+        if words.is_empty() {
+            return;
+        }
+        let level = self.players[pid].level;
+        let kind = hint(level, &words);
         let data = self.data;
         let typed = word.to_ascii_lowercase();
         let full = typed.contains(':');
@@ -338,12 +425,16 @@ impl Server {
             first
         };
         let matching = |options: &[&str]| -> Vec<String> {
-            options.iter().filter(|o| o.starts_with(&typed)).map(|o| (*o).to_owned()).collect()
+            options.iter().filter(|o| o.to_ascii_lowercase().starts_with(&typed)).map(|o| (*o).to_owned()).collect()
         };
         let mut found = match kind {
-            Arg::Player => {
+            Arg::Objective => matching(&self.board.names().collect::<Vec<_>>()),
+            Arg::Command => matching(&self.command_names(level)),
+            Arg::Player | Arg::Target => {
                 let names = self.players.iter().map(|(_, p)| p.name());
-                let selectors = ["@a", "@p", "@r", "@s"].into_iter().filter(|_| typed.starts_with('@'));
+                let all = ["@a", "@p", "@r", "@s", "@e", "@n"];
+                let selectors = all.into_iter().take(if matches!(kind, Arg::Target) { 6 } else { 4 });
+                let selectors = selectors.filter(|_| typed.starts_with('@'));
                 let fits = |n: &&str| n.to_ascii_lowercase().starts_with(&typed);
                 names.chain(selectors).filter(fits).map(str::to_owned).collect()
             }
@@ -353,6 +444,7 @@ impl Server {
             Arg::Effect => resources(&mut data.effects.iter().map(|e| e.name.as_str())),
             Arg::Creature => resources(&mut species::names()),
             Arg::Structure => resources(&mut structures(data)),
+            Arg::Biome => resources(&mut data.registry("minecraft:worldgen/biome").iter().map(String::as_str)),
             Arg::Rule => matching(Rules::NAMES),
             Arg::Choice(options) => matching(options),
             Arg::Position => matching(&["~"]),
@@ -404,26 +496,33 @@ impl Server {
 
     /// Players for a name or a selector such as `@a`.
     pub fn targets(&mut self, source: &Source, text: &str) -> Result<Vec<Pid>, String> {
-        let me = if let Source::Player(pid) = source { Some(*pid) } else { None };
-        let found = match text {
-            "@s" => vec![me.ok_or("@s is only available to players")?],
-            "@a" | "@e" => self.players.ids(),
-            "@p" => me.or_else(|| self.players.ids().first().copied()).into_iter().collect(),
-            "@r" => {
-                let all = self.players.ids();
-                let pick = self.rng.below(all.len() as u32) as usize;
-                all.get(pick).copied().into_iter().collect()
-            }
-            name => self.players.by_name(name).into_iter().collect(),
+        let found: Vec<Pid> = if text.starts_with('@') {
+            let player = |found| if let Found::Player(pid) = found { Some(pid) } else { None };
+            self.select(source, text)?.into_iter().filter_map(player).collect()
+        } else {
+            self.players.by_name(text).into_iter().collect()
         };
         if found.is_empty() { Err(format!("No player found: {text}")) } else { Ok(found) }
     }
 
     fn targets_or_self(&mut self, source: &Source, text: Option<&str>) -> Result<Vec<Pid>, String> {
-        match (text, source) {
-            (Some(text), _) => self.targets(source, text),
-            (None, Source::Player(pid)) => Ok(vec![*pid]),
-            (None, _) => Err("Please name a player".into()),
+        match text {
+            Some(text) => self.targets(source, text),
+            None => Ok(vec![self.caller(source).ok_or("Please name a player")?]),
+        }
+    }
+
+    /// Name of a single one, otherwise how many there are
+    pub fn described(&self, found: &[Found]) -> String {
+        match found {
+            [Found::Player(pid)] => self.listed(&[*pid]),
+            [Found::Entity(index)] => self.entities.get(*index).map_or_else(String::new, |entity| {
+                selectors::given_name(entity).unwrap_or_else(|| self.kind_name(entity).replace('_', " "))
+            }),
+            many if many.iter().all(|found| matches!(found, Found::Player(_))) => {
+                count(many.len(), "player", "players")
+            }
+            many => count(many.len(), "entity", "entities"),
         }
     }
 
@@ -434,18 +533,40 @@ impl Server {
         }
     }
 
-    /// Reads three coordinates, `~` means one's own position.
-    fn coordinates(&self, source: &Source, words: &[&str]) -> Result<[f64; 3], String> {
+    /// Where a command starts. Without a place of its own that is the spawn point.
+    pub fn origin(&self, source: &Source) -> [f64; 3] {
+        match source {
+            Source::Player(pid) => self.players[*pid].pos,
+            Source::Block(post) => post.pos,
+            Source::Scene(scene) => scene.pos,
+            _ => [self.level.spawn.x, self.level.spawn.y, self.level.spawn.z].map(f64::from),
+        }
+    }
+
+    /// Reads three coordinates, `~` means one's own position and `^` one's own view direction.
+    pub fn coordinates(&self, source: &Source, words: &[&str]) -> Result<[f64; 3], String> {
         let origin = match source {
-            Source::Player(pid) => Some(self.players[*pid].pos),
+            Source::Player(_) | Source::Block(_) | Source::Scene(_) => Some(self.origin(source)),
             _ => None,
         };
+        if words.first().is_some_and(|word| word.starts_with('^')) {
+            let (yaw, pitch) = self.rotation(source);
+            origin.ok_or("^ is only available to players and command blocks")?;
+            let mut steps = [0.0; 3];
+            for (axis, value) in steps.iter_mut().enumerate() {
+                let step = words.get(axis).and_then(|word| word.strip_prefix('^'));
+                let step = step.ok_or("^ has to be used for all three coordinates")?;
+                *value = if step.is_empty() { 0.0 } else { number::<f64>(step)? };
+            }
+            let pos = local(self.anchor(source), yaw, pitch, steps);
+            return if pos.iter().all(|v| v.abs() <= 3.0e7) { Ok(pos) } else { Err("Outside the world".into()) };
+        }
         let mut out = [0.0; 3];
         for (axis, value) in out.iter_mut().enumerate() {
             let word = words.get(axis).ok_or("Coordinates missing: x y z")?;
             *value = match word.strip_prefix('~') {
                 Some(offset) => {
-                    let origin = origin.ok_or("~ is only available to players")?[axis];
+                    let origin = origin.ok_or("~ is only available to players and command blocks")?[axis];
                     origin + if offset.is_empty() { 0.0 } else { number::<f64>(offset)? }
                 }
                 // Integers mean the center of the block.
@@ -459,7 +580,7 @@ impl Server {
         Ok(out)
     }
 
-    fn block_coordinates(&self, source: &Source, words: &[&str]) -> Result<BlockPos, String> {
+    pub fn block_coordinates(&self, source: &Source, words: &[&str]) -> Result<BlockPos, String> {
         let [x, y, z] = self.coordinates(source, words)?.map(|v| v.floor() as i32);
         Ok(BlockPos::new(x, y, z))
     }
@@ -536,6 +657,7 @@ impl Server {
 
     fn cmd_list(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         let names: Vec<&str> = self.players.iter().map(|(_, p)| p.name()).collect();
+        self.outcome = names.len() as i32;
         let text = format!("{} of {} online: {}", names.len(), self.config.max_players, names.join(", "));
         self.reply(from, text);
         Ok(())
@@ -623,6 +745,7 @@ impl Server {
 
     fn cmd_seed(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
         let seed = self.level.seed;
+        self.outcome = seed as i32;
         self.reply(from, Text::from("Seed: ").push(Text::new(seed.to_string()).color(Color::Green)));
         Ok(())
     }
@@ -673,43 +796,97 @@ impl Server {
         let mode =
             args.get(0).and_then(GameMode::parse).ok_or("Possible modes: survival, creative, adventure, spectator")?;
         let targets = self.targets_or_self(from, args.get(1))?;
-        targets.iter().for_each(|pid| self.set_mode(*pid, mode));
+        targets.iter().for_each(|pid| self.beside(*pid, |server| server.set_mode(*pid, mode)));
         let names = self.listed(&targets);
         self.reply(from, format!("Game mode of {names}: {}", mode.name()));
         Ok(())
     }
 
     fn cmd_tp(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let (who, place) = match args.words.len() {
-            0 => return Err("Usage: /tp [player] <target | x y z>".into()),
-            1 | 3 => (self.targets_or_self(from, None)?, 0),
-            _ => (self.targets(from, args.words[0])?, 1),
+        let words = &args.words;
+        // Whoever left this dimension or was called into another one still counts.
+        let caller = match from {
+            Source::Scene(scene) => scene.who,
+            _ => None,
         };
-        let words = &args.words[place..];
-        let (pos, look) = if let [name] = words {
-            let target = self.targets(from, name)?[0];
-            (self.players[target].pos, Some((self.players[target].yaw, self.players[target].pitch)))
-        } else {
-            (self.coordinates(from, words)?, None)
-        };
-        for pid in &who {
-            let (yaw, pitch) = look.unwrap_or((self.players[*pid].yaw, self.players[*pid].pitch));
-            self.wake(*pid);
-            self.close_window(*pid, true);
-            self.teleport(*pid, pos, yaw, pitch);
+        if let (Some(Who::Entity(id)), 1 | 3, None) = (caller, words.len(), self.actor(from)) {
+            return self.fetch_entity(from, id, words);
         }
-        let names = self.listed(&who);
+        let (who, place) = match words.len() {
+            0 => return Err("Usage: /tp [who] <target | x y z> [yaw pitch]".into()),
+            1 | 3 => (vec![self.actor(from).ok_or("Please name a player")?], 0),
+            _ => (self.find_all(from, words[0])?, 1),
+        };
+        if who.is_empty() {
+            return Err(format!("No player found: {}", words[0]));
+        }
+        let words = &words[place..];
+        let (dim, pos, look) = self.destination(from, words)?;
+        for found in &who {
+            let Some((_, yaw, pitch)) = self.stance(*found) else { continue };
+            let (yaw, pitch) = look.unwrap_or((yaw, pitch));
+            match *found {
+                Found::Player(pid) => {
+                    self.beside(pid, |server| {
+                        server.wake(pid);
+                        server.close_window(pid, true);
+                    });
+                    self.journey(pid, dim, pos, yaw, pitch);
+                }
+                Found::Entity(index) if dim == self.world.dim => self.move_entity(index, pos, yaw, pitch)?,
+                Found::Entity(index) => {
+                    self.send_entity(index, dim, pos, yaw).ok_or("That cannot be moved there")?;
+                }
+            }
+        }
+        let names = self.described(&who);
+        self.outcome = who.len() as i32;
         self.reply(from, format!("Teleported {names} to {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
         Ok(())
     }
 
+    /// Where `/tp` leads: dimension, position and perhaps a view direction
+    fn destination(&mut self, from: &Source, words: &[&str]) -> Result<Destination, String> {
+        let here = self.world.dim;
+        Ok(match words {
+            [name] => {
+                let found = self.find_all(from, name)?.first().copied();
+                let target = found.and_then(|found| Some((self.dim_of(found), self.stance(found)?)));
+                let (dim, (pos, yaw, pitch)) = target.ok_or_else(|| format!("No player found: {name}"))?;
+                (dim, pos, Some((yaw, pitch)))
+            }
+            [_, _, _, yaw, pitch] => {
+                (here, self.coordinates(from, words)?, Some(self.parse_rotation(from, [yaw, pitch])?))
+            }
+            [_, _, _] => (here, self.coordinates(from, words)?, None),
+            _ => return Err("Usage: /tp [who] <target | x y z> [yaw pitch]".into()),
+        })
+    }
+
+    /// Moves an entity from wherever it is, for example after `/execute as @e in the_nether`.
+    fn fetch_entity(&mut self, from: &Source, id: i32, words: &[&str]) -> Outcome {
+        let (dim, pos, look) = self.destination(from, words)?;
+        let mut moved = false;
+        self.everywhere(|server| {
+            if let Some(index) = server.entities.by_id(id).filter(|_| !moved && server.world.dim != dim) {
+                let yaw = look.map_or_else(|| server.entities.get(index).map_or(0.0, |e| e.yaw), |look| look.0);
+                moved = server.send_entity(index, dim, pos, yaw).is_some();
+            }
+        });
+        if !moved {
+            return Err("That cannot be moved there".into());
+        }
+        self.reply(from, format!("Teleported to {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
+        Ok(())
+    }
+
     fn cmd_spawn(&mut self, from: &mut Source, _: &Args<'_>) -> Outcome {
-        let Source::Player(pid) = *from else { return Err("Only players can do that".into()) };
+        let pid = self.caller(from).ok_or("Only players can do that")?;
         if !self.is_alive(pid) {
             return Err("You must be alive to do that".into());
         }
-        let (pos, yaw) = (self.spawn_position(None), self.level.spawn_yaw);
-        self.teleport(pid, pos, yaw, 0.0);
+        let pos = self.visit(Dim::Overworld, |server| server.spawn_position(None));
+        self.journey(pid, Dim::Overworld, pos, self.level.spawn_yaw, 0.0);
         Ok(())
     }
 
@@ -728,10 +905,11 @@ impl Server {
                 let mut stack = sample.with_count(left.min(i32::from(self.data.item(item).max_stack)));
                 left -= stack.count;
                 self.players[*pid].collect(&mut stack);
-                self.throw(*pid, stack);
+                self.beside(*pid, |server| server.throw(*pid, stack));
             }
         }
         let names = self.listed(&targets);
+        self.outcome = targets.len() as i32;
         self.reply(from, format!("Gave {amount}x {} to {names}", self.data.item(item).short_name()));
         Ok(())
     }
@@ -766,10 +944,10 @@ impl Server {
         };
         if !give {
             for pid in targets {
-                match kind {
-                    Some(kind) => _ = self.remove_effect(pid, kind),
-                    None => _ = self.clear_effects(pid),
-                }
+                self.beside(pid, |server| match kind {
+                    Some(kind) => _ = server.remove_effect(pid, kind),
+                    None => _ = server.clear_effects(pid),
+                });
             }
             self.reply(from, format!("Removed effects from {names}"));
             return Ok(());
@@ -783,7 +961,7 @@ impl Server {
         // As in the original, the command counts the level from 0.
         let level: u8 = args.get(4).map_or(Ok(0), number)?;
         for pid in targets {
-            self.add_effect(pid, Effect::new((kind, ticks, level)), 1.0, None);
+            self.beside(pid, |server| server.add_effect(pid, Effect::new((kind, ticks, level)), 1.0, None));
         }
         self.reply(from, format!("Gave {} to {names}", self.data.effects[kind as usize].name));
         Ok(())
@@ -795,15 +973,29 @@ impl Server {
             Some(name) => Some(self.data.item_id(name).ok_or_else(|| format!("Unknown item: {name}"))?),
             None => None,
         };
+        let most: Option<i32> = args.get(2).map(number).transpose()?;
         let mut removed = 0;
         for pid in &targets {
+            let mut left = most.filter(|most| *most > 0).unwrap_or(i32::MAX);
             let player = &mut self.players[*pid];
             for slot in player.items[1..=OFFHAND].iter_mut().chain(std::iter::once(&mut player.cursor)) {
                 if !slot.is_empty() && item.is_none_or(|id| slot.id == id) {
-                    removed += slot.count;
-                    *slot = ItemStack::EMPTY;
+                    let part = slot.count.min(left);
+                    removed += part;
+                    if most != Some(0) {
+                        left -= part;
+                        slot.split(part);
+                    }
                 }
             }
+        }
+        self.outcome = removed;
+        if removed == 0 {
+            return Err("There is nothing to remove".into());
+        }
+        if most == Some(0) {
+            self.reply(from, format!("Found {removed} items"));
+            return Ok(());
         }
         self.reply(from, format!("Removed {removed} items"));
         Ok(())
@@ -825,7 +1017,7 @@ impl Server {
                 return Err("The hand is empty".into());
             }
             hand.enchant(id, level);
-            self.update_attributes(*pid);
+            self.beside(*pid, |server| server.update_attributes(*pid));
         }
         self.reply(from, format!("Applied {} {level}", rc_data::short(&full)));
         Ok(())
@@ -835,6 +1027,17 @@ impl Server {
         let (Some(action), Some(who), Some(amount)) = (args.get(0), args.get(1), args.get(2)) else {
             return Err("Usage: /xp <add|set> <player> <amount> [levels|points]".into());
         };
+        if action == "query" {
+            let pid = self.targets(from, who)?[0];
+            let player = &self.players[pid];
+            self.outcome = match amount {
+                "levels" => player.xp_level,
+                "points" => (player.xp_progress * crate::combat::level_cost(player.xp_level) as f32) as i32,
+                _ => return Err("Usage: /xp query <player> <levels|points>".into()),
+            };
+            self.reply(from, format!("{} has {} {amount}", player.name().to_owned(), self.outcome));
+            return Ok(());
+        }
         let (targets, amount) = (self.targets(from, who)?, number::<i32>(amount)?.clamp(-1_000_000, 1_000_000));
         let levels = args.get(3) == Some("levels");
         for pid in &targets {
@@ -848,7 +1051,7 @@ impl Server {
             }
             player.out.send(packets::experience(player.xp_progress, player.xp_level, player.xp_total));
             if !levels {
-                self.add_experience(*pid, amount);
+                self.beside(*pid, |server| server.add_experience(*pid, amount));
             }
         }
         let names = self.listed(&targets);
@@ -860,21 +1063,30 @@ impl Server {
         let name = args.get(0).ok_or("Usage: /summon <creature> [x y z]")?;
         let words: Vec<&str> = (1..4).filter_map(|i| args.get(i)).collect();
         let words = if words.is_empty() { vec!["~", "~", "~"] } else { words };
+        let pos = self.coordinates(from, &words)?;
+        self.summon(name, pos)?;
+        self.reply(from, format!("Summoned {}", rc_data::short(name)));
+        Ok(())
+    }
+
+    /// Creates a creature or an object. Lightning leaves nothing behind.
+    pub fn summon(&mut self, name: &str, pos: [f64; 3]) -> Result<Option<usize>, String> {
+        let unloaded = "The world is not loaded there";
         if let Some(prop) = Prop::by_name(name) {
-            let pos = self.coordinates(from, &words)?;
-            let title = prop.name();
-            self.spawn_prop(prop, pos, 0.0).ok_or("The world is not loaded there")?;
-            self.reply(from, format!("Summoned {title}"));
-            return Ok(());
+            if matches!(prop, Prop::Lightning) {
+                if !self.world.is_loaded(ChunkPos::at(pos[0], pos[2])) {
+                    return Err(unloaded.into());
+                }
+                self.lightning(pos);
+                return Ok(None);
+            }
+            return Ok(Some(self.spawn_prop(prop, pos, 0.0).ok_or(unloaded)?));
         }
         let species = species::by_name(name).ok_or_else(|| format!("The creature `{name}` does not exist here"))?;
-        let pos = self.coordinates(from, &words)?;
         if self.level.difficulty == 0 && species.monster() {
             return Err("There are no monsters on peaceful difficulty".into());
         }
-        self.spawn_mob(species, pos, |_| {}).ok_or("The world is not loaded there")?;
-        self.reply(from, format!("Summoned {}", species.name));
-        Ok(())
+        Ok(Some(self.spawn_mob(species, pos, |_| {}).ok_or(unloaded)?))
     }
 
     fn cmd_event(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
@@ -886,6 +1098,9 @@ impl Server {
         }
         let level = args.get(2).map(number::<i32>).transpose()?.unwrap_or(1).clamp(1, 5);
         for pid in self.targets_or_self(from, args.get(1))? {
+            if self.players[pid].dim != Dim::Overworld {
+                return Err("That only happens in the Overworld".into());
+            }
             let (done, problem) = match kind {
                 "raid" => (self.start_raid(pid, level), "There is no village here or raids are turned off"),
                 "patrol" => (self.send_patrol(Some(pid)), "There is no room for a patrol"),
@@ -905,10 +1120,7 @@ impl Server {
         if !structures(self.data).any(|known| known == name) {
             return Err(format!("Unknown structure `{name}`"));
         }
-        let start = match from {
-            Source::Player(pid) => self.players[*pid].block(),
-            _ => self.level.spawn,
-        };
+        let start = self.block_coordinates(from, &["~", "~", "~"]).unwrap_or(self.level.spawn);
         let source = std::mem::replace(from, Source::Plugin);
         self.seek((vec![name.clone()], start, 0), None, move |server, found| {
             let answer = match found.map(|found| found.pos) {
@@ -924,28 +1136,46 @@ impl Server {
     }
 
     fn cmd_kill(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let kind = args.get(0).filter(|word| self.players.by_name(word).is_none()).and_then(species::by_name);
-        if kind.is_some() || args.get(0) == Some("@e") {
-            let of_kind = |e: &Entity| match &e.kind {
-                Kind::Mob(mob) => mob.alive() && kind.is_none_or(|kind| kind.kind == mob.species.kind),
-                _ => kind.is_none(),
-            };
-            let found: Vec<usize> = self.entities.iter().filter(|(_, e)| of_kind(e)).map(|(i, _)| i).collect();
-            for index in &found {
-                if !self.hurt_mob(*index, "generic_kill", f32::MAX, None) {
-                    self.remove_entity(*index);
+        let found: Vec<Found> = match args.get(0) {
+            None => vec![self.actor(from).ok_or("Please name a player")?],
+            Some("@e") => {
+                let alive = |e: &Entity| !matches!(&e.kind, Kind::Mob(mob) if !mob.alive());
+                self.entities.iter().filter(|(_, e)| alive(e)).map(|(index, _)| Found::Entity(index)).collect()
+            }
+            Some(text) if text.starts_with('@') => self.select(from, text)?,
+            Some(name) => match (self.players.by_name(name), species::by_name(name)) {
+                (Some(pid), _) => vec![Found::Player(pid)],
+                (None, Some(kind)) => {
+                    let fits =
+                        |e: &Entity| matches!(&e.kind, Kind::Mob(mob) if mob.alive() && mob.species.kind == kind.kind);
+                    self.entities.iter().filter(|(_, e)| fits(e)).map(|(index, _)| Found::Entity(index)).collect()
+                }
+                (None, None) => return Err(format!("No player found: {name}")),
+            },
+        };
+        if found.is_empty() {
+            return Err("Nothing was found".into());
+        }
+        let (names, total) = (self.described(&found), found.len());
+        for found in found {
+            match found {
+                Found::Player(pid) => {
+                    self.beside(pid, |server| _ = server.hurt(pid, "generic_kill", f32::MAX, None));
+                }
+                Found::Entity(index) => {
+                    if !self.hurt_mob(index, "generic_kill", f32::MAX, None) {
+                        self.remove_entity(index);
+                    }
                 }
             }
-            self.reply(from, format!("Removed {} creatures and items", found.len()));
-            return Ok(());
         }
-        let targets = self.targets_or_self(from, args.get(0))?;
-        let names = self.listed(&targets);
-        for pid in targets {
-            self.hurt(pid, "generic_kill", f32::MAX, None);
-        }
+        self.outcome = total as i32;
         self.reply(from, format!("Killed {names}"));
         Ok(())
+    }
+
+    fn cmd_execute(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
+        self.run_execute(from, args).map(drop)
     }
 
     // ---- World ----------------------------------------------------------------------------
@@ -965,11 +1195,19 @@ impl Server {
             (Some("add"), Some(value)) => {
                 self.level.clock = (self.level.clock + number::<i64>(value)?).clamp(0, i64::from(i32::MAX));
             }
+            (Some("query"), Some("gametime")) => {
+                let age = self.level.age;
+                self.outcome = age as i32;
+                self.reply(from, format!("The world is {age} ticks old"));
+                return Ok(());
+            }
             (Some("query") | None, _) => {}
             _ => return Err("Usage: /time <set|add|query> [value]".into()),
         }
         self.broadcast(&self.time_packet());
         let clock = self.level.clock;
+        let day = args.get(0) == Some("query") && args.get(1) == Some("day");
+        self.outcome = if day { clock.div_euclid(DAY) } else { clock.rem_euclid(DAY) } as i32;
         let minutes = (clock.rem_euclid(DAY) + 6000) % DAY * 60 / 1000;
         let text = format!(
             "Day {}, {:02}:{:02} ({})",
@@ -1003,6 +1241,7 @@ impl Server {
             self.broadcast(&packets::difficulty(self.level.difficulty));
         }
         let name = level::DIFFICULTIES[self.level.difficulty as usize];
+        self.outcome = self.level.difficulty;
         self.reply(from, format!("Difficulty: {name}"));
         Ok(())
     }
@@ -1021,6 +1260,7 @@ impl Server {
             self.apply_rule(&name);
         }
         let value = self.level.rules.get(&name).ok_or_else(|| format!("Unknown game rule `{name}`"))?;
+        self.outcome = value.parse().unwrap_or_else(|_| i32::from(value == "true"));
         self.reply(from, format!("{name} = {value}"));
         Ok(())
     }
@@ -1083,12 +1323,19 @@ impl Server {
                 }
             }
         }
+        if changed == 0 {
+            return Err("No blocks were changed".into());
+        }
+        self.outcome = changed as i32;
         self.reply(from, count(changed, "block changed", "blocks changed"));
         Ok(())
     }
 
     fn cmd_setworldspawn(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
         let words: &[&str] = if args.words.is_empty() { &["~", "~", "~"] } else { &args.words };
+        if self.world.dim != Dim::Overworld {
+            return Err("The world spawn has to be in the Overworld".into());
+        }
         let pos = self.block_coordinates(from, words)?;
         if self.data.has(self.world.block(pos), state_flags::FULL_OPAQUE) {
             return Err("There is a block in the way".into());
@@ -1108,7 +1355,11 @@ impl Server {
         let targets = self.targets_or_self(from, args.get(0))?;
         let words = args.words.get(1..).filter(|w| !w.is_empty()).unwrap_or(&["~", "~", "~"]);
         let pos = self.block_coordinates(from, words)?;
-        targets.iter().for_each(|pid| self.players[*pid].respawn = Some(pos));
+        let dim = self.world.dim;
+        for pid in &targets {
+            let player = &mut self.players[*pid];
+            (player.respawn, player.respawn_dim) = (Some(pos), dim);
+        }
         self.reply(from, format!("Respawn at {pos} (only at a bed)"));
         Ok(())
     }

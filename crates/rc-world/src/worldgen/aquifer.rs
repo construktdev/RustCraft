@@ -8,7 +8,8 @@ use rustc_hash::FxHashMap;
 use super::density::Context;
 use super::noise::Volume;
 use super::random::Positional;
-use super::{LAVA_LEVEL, Router, SEA_LEVEL};
+use super::{Ground, LAVA_LEVEL, Router, SEA_LEVEL};
+use crate::dim::Dim;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fluid {
@@ -47,8 +48,34 @@ const RESTLESS: f64 = 1.0 - (144.0 - 100.0) / 25.0;
 const AROUND: [(i32, i32); 13] =
     [(0, 0), (-2, -1), (-1, -1), (0, -1), (1, -1), (-3, 0), (-2, 0), (-1, 0), (1, 0), (-2, 1), (-1, 1), (0, 1), (1, 1)];
 
-pub struct Aquifer<'a> {
-    router: &'a Router,
+/// What fills the cavities of a dimension
+pub enum Aquifer<'a> {
+    Ground(Box<Groundwater<'a>>),
+    /// Lava below this height, nothing above it
+    Sea(i32),
+}
+
+impl<'a> Aquifer<'a> {
+    pub fn new(router: &'a Router, seeds: Positional, context: &mut Context<'_>, volume: &Volume, dim: Dim) -> Self {
+        match &router.ground {
+            Some(ground) => Self::Ground(Box::new(Groundwater::new(ground, seeds, context, volume))),
+            None => Self::Sea(dim.sea_level()),
+        }
+    }
+
+    /// What fills a block of this density? `None` is stone. Also whether the fluid should start
+    /// moving after loading.
+    pub fn fill(&mut self, context: &mut Context<'_>, p: [i32; 3], density: f64) -> (Option<Fluid>, bool) {
+        match self {
+            _ if density > 0.0 => (None, false),
+            Self::Ground(ground) => ground.fill(context, p, density),
+            Self::Sea(level) => (Some(if p[1] < *level { Fluid::Lava } else { Fluid::Air }), false),
+        }
+    }
+}
+
+pub struct Groundwater<'a> {
+    ground: &'a Ground,
     seeds: Positional,
     min: [i32; 3],
     size: [i32; 3],
@@ -73,8 +100,8 @@ fn stretch(value: f64, from: [f64; 2], to: [f64; 2]) -> f64 {
     to[0] + t * (to[1] - to[0])
 }
 
-impl<'a> Aquifer<'a> {
-    pub fn new(router: &'a Router, seeds: Positional, context: &mut Context<'_>, volume: &Volume) -> Self {
+impl<'a> Groundwater<'a> {
+    fn new(ground: &'a Ground, seeds: Positional, context: &mut Context<'_>, volume: &Volume) -> Self {
         let last = [0, 1, 2].map(|i| volume.last(i));
         let min = [(volume.min[0] - 5) >> 4, (volume.min[1] + 1).div_euclid(12) - 1, (volume.min[2] - 5) >> 4];
         let max = [((last[0] - 5) >> 4) + 1, (last[1] + 1).div_euclid(12) + 1, ((last[2] - 5) >> 4) + 1];
@@ -84,21 +111,16 @@ impl<'a> Aquifer<'a> {
         let quarts = [0, 2].map(|i| (min[i] * 4, (max[i] * 16 + 9) >> 2));
         let [(x0, x1), (z0, z1)] = quarts;
         let area = Volume::new([x1 - x0 + 1, 1, z1 - z0 + 1], [x0 * 4, 0, z0 * 4], [4, 1, 4]);
-        let heights = router.surface.sample(context, &area);
+        let heights = ground.surface.sample(context, &area);
         let surface: Vec<i32> = heights.iter().map(|h| h.floor() as i32).collect();
         context.give(heights);
         let highest = surface.iter().max().copied().unwrap_or(0) + 8;
         let ceiling = ((highest + 12).div_euclid(12) + 1) * 12 + 11 - 1;
         let (centers, levels) = (vec![None; cells], vec![None; cells]);
-        Self { router, seeds, min, size, centers, levels, surface, area, outside: FxHashMap::default(), ceiling }
+        Self { ground, seeds, min, size, centers, levels, surface, area, outside: FxHashMap::default(), ceiling }
     }
 
-    /// What fills a block of this density? `None` is stone. Also whether the fluid should start
-    /// moving after loading.
-    pub fn fill(&mut self, context: &mut Context<'_>, p: [i32; 3], density: f64) -> (Option<Fluid>, bool) {
-        if density > 0.0 {
-            return (None, false);
-        }
+    fn fill(&mut self, context: &mut Context<'_>, p: [i32; 3], density: f64) -> (Option<Fluid>, bool) {
         let [x, y, z] = p;
         let global = Level::global(y).at(y);
         if y > self.ceiling || global == Fluid::Lava {
@@ -201,7 +223,7 @@ impl<'a> Aquifer<'a> {
             if inside > 0.0 { inside / 3.0 } else { inside / 10.0 }
         };
         let bumps = if (-2.0..=2.0).contains(&slope) {
-            *noise.get_or_insert_with(|| f64::from(self.router.barrier.at(context, p[0], p[1], p[2])))
+            *noise.get_or_insert_with(|| f64::from(self.ground.barrier.at(context, p[0], p[1], p[2])))
         } else {
             0.0
         };
@@ -213,7 +235,7 @@ impl<'a> Aquifer<'a> {
         match self.area.index_of([x, 0, z]) {
             Some(index) => self.surface[index],
             None => {
-                *self.outside.entry((x, z)).or_insert_with(|| self.router.surface.at(context, x, 0, z).floor() as i32)
+                *self.outside.entry((x, z)).or_insert_with(|| self.ground.surface.at(context, x, 0, z).floor() as i32)
             }
         }
     }
@@ -246,7 +268,7 @@ impl<'a> Aquifer<'a> {
         let mut fluid = global.fluid;
         if top <= -10 && top != DRY && fluid != Fluid::Lava {
             let [cx, cy, cz] = [x.div_euclid(64), y.div_euclid(40), z.div_euclid(64)];
-            if f64::from(self.router.lava.at(context, cx, cy, cz)).abs() > 0.3 {
+            if f64::from(self.ground.lava.at(context, cx, cy, cz)).abs() > 0.3 {
                 fluid = Fluid::Lava;
             }
         }
@@ -261,7 +283,7 @@ impl<'a> Aquifer<'a> {
         lowest: i32,
         submerged: bool,
     ) -> i32 {
-        if self.router.exclusion.at(context, x, y, z) > 0.0 {
+        if self.ground.exclusion.at(context, x, y, z) > 0.0 {
             return DRY;
         }
         let depth = f64::from(lowest + 8 - y);
@@ -269,7 +291,7 @@ impl<'a> Aquifer<'a> {
             true => stretch(depth.clamp(0.0, 64.0), [0.0, 64.0], [1.0, 0.0]),
             false => 0.0,
         };
-        let flood = f64::from(self.router.floodedness.at(context, x, y, z)).clamp(-1.0, 1.0);
+        let flood = f64::from(self.ground.floodedness.at(context, x, y, z)).clamp(-1.0, 1.0);
         if flood - stretch(factor, [1.0, 0.0], [-0.3, 0.8]) > 0.0 {
             return global.top;
         }
@@ -277,7 +299,7 @@ impl<'a> Aquifer<'a> {
             return DRY;
         }
         let cell = y.div_euclid(40);
-        let spread = self.router.spread.at(context, x.div_euclid(16), cell, z.div_euclid(16)) * 10.0;
+        let spread = self.ground.spread.at(context, x.div_euclid(16), cell, z.div_euclid(16)) * 10.0;
         let offset = (f64::from(spread) / 3.0).floor() as i32 * 3;
         lowest.min(cell * 40 + 20 + offset)
     }

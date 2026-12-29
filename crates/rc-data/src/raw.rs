@@ -6,11 +6,15 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// Increase on every incompatible change to these structures.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 13;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct RawData {
@@ -39,6 +43,8 @@ pub struct RawData {
     pub stews: Vec<(i32, i32, i32)>,
     /// Width and height of the paintings by ID
     pub paintings: Vec<(u8, u8)>,
+    /// Songs by ID
+    pub songs: Vec<RawSong>,
     /// Status effects by ID
     pub effects: Vec<RawEffect>,
     /// Effects per potion type by ID
@@ -63,14 +69,59 @@ pub struct RawData {
 /// they are evaluated in `rc-world`.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Worldgen {
-    /// Kind (`feature`, `noise`, ...) -> name without `minecraft:` -> content
-    pub entries: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Kind (`feature`, `noise`, ...) -> name without `minecraft:` -> content. As text, because it is
+    /// only needed at the start and takes more than ten times the memory once it is parsed.
+    pub entries: BTreeMap<String, BTreeMap<String, Box<RawValue>>>,
     /// Biome selection of the Overworld: biome and, per axis, lower and upper limit in
     /// ten-thousandths. Axes: temperature, humidity, continentalness, erosion, depth, weirdness;
     /// the offset comes last.
     pub climate: Vec<(u16, [i32; 13])>,
-    /// Structure templates as packed NBT in Base64
-    pub templates: BTreeMap<String, String>,
+    /// The same for the Nether
+    pub nether_climate: Vec<(u16, [i32; 13])>,
+    /// Structure templates as packed NBT, in the file as Base64
+    pub templates: BTreeMap<String, Packed>,
+}
+
+/// All rules of the world generation in parsed form, ordered like [`Worldgen::entries`]
+pub type Rules = BTreeMap<String, BTreeMap<String, Value>>;
+
+impl Worldgen {
+    /// Parses a single entry.
+    pub fn rule(&self, kind: &str, name: &str) -> Result<Value, String> {
+        let entry = self.entries.get(kind).and_then(|entries| entries.get(crate::short(name)));
+        parse(kind, name, entry.ok_or_else(|| format!("worldgen/{kind}/{name} is missing"))?)
+    }
+
+    /// Parses all entries of a kind.
+    pub fn section(&self, kind: &str) -> Result<BTreeMap<String, Value>, String> {
+        let entries = self.entries.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"))?;
+        entries.iter().map(|(name, entry)| Ok((name.clone(), parse(kind, name, entry)?))).collect()
+    }
+
+    /// Parses everything. The result is large and should not be kept.
+    pub fn rules(&self) -> Result<Rules, String> {
+        self.entries.keys().map(|kind| Ok((kind.clone(), self.section(kind)?))).collect()
+    }
+}
+
+fn parse(kind: &str, name: &str, entry: &RawValue) -> Result<Value, String> {
+    serde_json::from_str(entry.get()).map_err(|e| format!("worldgen/{kind}/{name}: {e}"))
+}
+
+/// Bytes that are written as Base64.
+pub struct Packed(pub Box<[u8]>);
+
+impl Serialize for Packed {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Packed {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(from)?;
+        STANDARD.decode(text).map(|bytes| Self(bytes.into())).map_err(D::Error::custom)
+    }
 }
 
 /// An effect: ID, duration in ticks, level starting at 0
@@ -141,12 +192,24 @@ pub struct RawBlock {
     pub sound_break: i32,
     pub sound_place: i32,
     pub block_entity: i32,
+    /// What a note block on top of it sounds like, such as `harp`
+    pub instrument: String,
+    /// Comparators can read it.
+    pub measurable: bool,
 }
 
 /// flags, light, light dampening, fluid, fluid amount, hardness, shape, supporting faces, color on
-/// maps
+/// maps, reaction to pistons
 #[derive(Serialize, Deserialize, Clone, Copy)]
-pub struct RawState(pub u16, pub u8, pub u8, pub u8, pub u8, pub f32, pub u16, pub u32, pub u8);
+pub struct RawState(pub u16, pub u8, pub u8, pub u8, pub u8, pub f32, pub u16, pub u32, pub u8, pub u8);
+
+/// A piece of music on a disc
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct RawSong {
+    pub seconds: f32,
+    /// Signal a comparator reads from the jukebox
+    pub signal: u8,
+}
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct RawItem {
@@ -204,6 +267,9 @@ pub struct RawItem {
     pub patterns: Vec<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spear: Option<Spear>,
+    /// Song on a disc
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song: Option<i32>,
 }
 
 /// How an item stabs and charges. Limits are the last tick of a charge and the least speed in

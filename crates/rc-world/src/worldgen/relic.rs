@@ -17,12 +17,14 @@ use super::structure::{Model, Part, Piece, Plan, Site, Works};
 use super::template::{Match, Pose, Processor, Rule, Settings, Turn};
 use super::turn::Flip;
 use super::values::{Ints, field, flag, float};
-use super::{MAX_Y, MIN_Y, SEA_LEVEL, mansion, mine, monument, stronghold};
+use super::{MAX_Y, MIN_Y, SEA_LEVEL, fortress, mansion, mine, monument, stronghold};
 
 type Result<T> = std::result::Result<T, String>;
 
 pub fn plan(data: &'static GameData, kind: &str, json: &Value) -> Result<Option<Box<dyn Plan>>> {
     Ok(Some(match kind {
+        "fortress" => Box::new(fortress::Fortress::new(data)?),
+        "nether_fossil" => Box::new(fortress::Fossils::new(data, json)?),
         "buried_treasure" => Box::new(Treasure::new(data)?),
         "igloo" => Box::new(Igloo::new(data)?),
         "swamp_hut" => Box::new(Hut(Arc::new(Drawing::parse(data, HUT)?), state(data, "oak_log")?)),
@@ -555,6 +557,7 @@ enum Depth {
     SeaFloor,
     Mountain,
     Underground,
+    Nether,
 }
 
 struct Setup {
@@ -606,6 +609,7 @@ impl Portal {
                     "on_ocean_floor" => Depth::SeaFloor,
                     "in_mountain" => Depth::Mountain,
                     "underground" => Depth::Underground,
+                    "in_nether" => Depth::Nether,
                     other => return Err(format!("Unknown placement {other}")),
                 },
                 air_pocket: float(json, "air_pocket_probability")?,
@@ -693,13 +697,17 @@ impl Plan for Portal {
         let map = if setup.depth == Depth::SeaFloor { RAW_FLOOR } else { RAW_SURFACE };
         let surface = site.world.floor(map, center.x, center.z) - 1;
 
-        let (lowest, tall) = (MIN_Y + 15, bounds.size()[1]);
+        let (lowest, tall) = (site.world.tables.dim.min_y() + 15, bounds.size()[1]);
         let random = &mut site.random;
-        let mut within =
-            |min: i32| if min < surface - tall { random.between(min, surface - tall) } else { surface - tall };
+        let within = |random: &mut Random, min: i32| {
+            if min < surface - tall { random.between(min, surface - tall) } else { surface - tall }
+        };
         let mut y = match setup.depth {
-            Depth::Mountain => within(70),
-            Depth::Underground => within(lowest),
+            Depth::Nether if air_pocket => random.between(32, 100),
+            Depth::Nether if random.f32() < 0.5 => random.between(27, 29),
+            Depth::Nether => random.between(29, 100),
+            Depth::Mountain => within(random, 70),
+            Depth::Underground => within(random, lowest),
             Depth::HalfBuried => surface - tall + random.between(2, 8),
             Depth::Surface | Depth::SeaFloor => surface,
         };
@@ -731,7 +739,7 @@ impl PortalPart {
         !tables.is(state, tables.blocks.air)
             && !tables.is(state, self.blocks.obsidian)
             && !self.blocks.keep.contains(tables.block(state))
-            && !tables.is(state, tables.blocks.lava)
+            && (self.setups[self.setup].depth == Depth::Nether || !tables.is(state, tables.blocks.lava))
     }
 
     fn scorch(&self, works: &mut Works<'_, '_>, random: &mut Random, p: BlockPos) {

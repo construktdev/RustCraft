@@ -51,6 +51,8 @@ pub struct Proto {
     pub x: i32,
     pub z: i32,
     pub blocks: Box<[u16]>,
+    /// The blocks while nobody works on the chunk: state and how often it follows itself
+    packed: Box<[(u16, u16)]>,
     pub biomes: Arc<Biomes>,
     /// The first free height per map and column
     pub heights: [[i16; 256]; 6],
@@ -89,6 +91,7 @@ impl Proto {
             x,
             z,
             blocks,
+            packed: Box::default(),
             biomes,
             heights: [[MIN_Y as i16; 256]; 6],
             marks: Vec::new(),
@@ -96,6 +99,40 @@ impl Proto {
             wakes: Vec::new(),
             entities: FxHashMap::default(),
             guests: Vec::new(),
+        }
+    }
+
+    /// Shrinks the blocks to a fraction until [`Self::unpack`].
+    pub fn pack(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        // A column consists of only a few layers, and air follows air across columns. Most cells lie
+        // in long runs, which are compared in large steps.
+        const STEP: usize = 32;
+        let mut packed = Vec::with_capacity(8192);
+        let mut rest = &self.blocks[..];
+        while let Some(state) = rest.first() {
+            let longest = rest.len().min(usize::from(u16::MAX));
+            let mut count = 1;
+            while count + STEP <= longest && rest[count..count + STEP] == [*state; STEP] {
+                count += STEP;
+            }
+            count += rest[count..longest].iter().take_while(|other| *other == state).count();
+            packed.push((*state, count as u16));
+            rest = &rest[count..];
+        }
+        self.packed = packed.into();
+        self.blocks = Box::default();
+    }
+
+    pub fn unpack(&mut self) {
+        if self.blocks.is_empty() {
+            let mut blocks = Vec::with_capacity(256 * HEIGHT as usize);
+            for (state, count) in std::mem::take(&mut self.packed) {
+                blocks.extend(std::iter::repeat_n(state, usize::from(count)));
+            }
+            self.blocks = blocks.into();
         }
     }
 
@@ -146,5 +183,25 @@ impl Proto {
 
     pub fn height(&self, map: usize, x: i32, z: i32) -> i32 {
         i32::from(self.heights[map][column(x, z)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_blocks_come_back_unchanged() {
+        let mut proto = Proto::new(0, 0, Arc::new([0; super::super::climate::CELLS]), 0);
+        // Uniform across more cells than a run can count, then alternating ones
+        proto.blocks[70_000..].iter_mut().enumerate().for_each(|(i, state)| *state = (i % 7 / 3) as u16);
+        let before = proto.blocks.clone();
+        proto.pack();
+        assert!(proto.blocks.is_empty());
+        proto.pack();
+        proto.unpack();
+        assert_eq!(proto.blocks, before);
+        proto.unpack();
+        assert_eq!(proto.blocks, before);
     }
 }

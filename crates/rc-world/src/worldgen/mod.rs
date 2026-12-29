@@ -14,6 +14,7 @@ mod dripstone;
 mod feature;
 mod field;
 mod foliage;
+mod fortress;
 mod frame;
 mod ice;
 mod jigsaw;
@@ -21,6 +22,7 @@ mod mansion;
 mod mine;
 mod monument;
 mod multiface;
+mod nether;
 mod noise;
 mod placement;
 mod plant;
@@ -48,11 +50,12 @@ use rc_data::GameData;
 use serde_json::Value;
 
 use climate::BiomeSet;
+pub use climate::Temperatures;
 use density::{Compiler, Function};
 pub use field::Field;
 pub use random::{Random, is_slime_chunk, population_seed};
 pub use tables::Tables;
-pub use terrain::Overworld;
+pub use terrain::World;
 use values::field;
 
 pub(crate) use crate::chunk::{HEIGHT, MAX_Y, MIN_Y};
@@ -62,14 +65,21 @@ pub const SEA_LEVEL: i32 = 63;
 /// Below this, lava fills all cavities.
 const LAVA_LEVEL: i32 = -54;
 
-/// The density functions of the Overworld.
+/// The density functions of a dimension.
 struct Router {
     density: Function,
-    /// Preliminary surface, coarse for the groundwater and fine for the covering
-    surface: Function,
+    /// Preliminary surface for the covering
     chunk_surface: Function,
     /// Temperature, humidity, continentalness, erosion, depth, weirdness
     climate: [Function; 6],
+    /// Missing if there is no groundwater but only a sea.
+    ground: Option<Ground>,
+}
+
+/// What determines the groundwater
+struct Ground {
+    /// Preliminary surface, coarse
+    surface: Function,
     barrier: Function,
     floodedness: Function,
     spread: Function,
@@ -80,7 +90,6 @@ struct Router {
 impl Router {
     fn new(compiler: &mut Compiler<'_>, settings: &Value) -> Result<Self, String> {
         let router = field(settings, "noise_router")?;
-        let aquifers = field(settings, "aquifers")?;
         let mut get = |json: &Value, key: &str| compiler.compile(field(json, key)?);
         Ok(Self {
             climate: [
@@ -93,12 +102,17 @@ impl Router {
             ],
             density: get(router, "final_density")?,
             chunk_surface: get(router, "chunk_surface_level")?,
-            surface: get(aquifers, "surface_level")?,
-            barrier: get(aquifers, "barrier")?,
-            floodedness: get(aquifers, "fluid_level_floodedness")?,
-            spread: get(aquifers, "fluid_level_spread")?,
-            lava: get(aquifers, "lava")?,
-            exclusion: get(aquifers, "exclusion")?,
+            ground: match settings.get("aquifers") {
+                None => None,
+                Some(rules) => Some(Ground {
+                    surface: get(rules, "surface_level")?,
+                    barrier: get(rules, "barrier")?,
+                    floodedness: get(rules, "fluid_level_floodedness")?,
+                    spread: get(rules, "fluid_level_spread")?,
+                    lava: get(rules, "lava")?,
+                    exclusion: get(rules, "exclusion")?,
+                }),
+            },
         })
     }
 }

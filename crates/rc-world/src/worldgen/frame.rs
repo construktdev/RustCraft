@@ -3,6 +3,7 @@
 use rc_data::GameData;
 use rc_protocol::BlockPos;
 
+use super::SEA_LEVEL;
 use super::cells::Bounds;
 use super::proto::RAW_FLOOR;
 use super::random::Random;
@@ -10,7 +11,6 @@ use super::shape::{EAST, NORTH, SOUTH, WEST, axis};
 use super::stone::{sealed, turn_chest};
 use super::structure::Works;
 use super::turn::{Flip, Turn};
-use super::{MIN_Y, SEA_LEVEL};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -183,7 +183,7 @@ impl<'f, 'w, 'r> Frame<'f, 'w, 'r> {
     pub fn pillar_down(&mut self, state: u16, x: i32, y: i32, z: i32) {
         let mut p = self.at(x, y, z);
         if self.inside(p) {
-            while self.yields(self.works.region.get(p)) && p.y > MIN_Y + 1 {
+            while self.yields(self.works.region.get(p)) && p.y > self.works.region.dim().min_y() + 1 {
                 self.works.region.set(p, state);
                 p.y -= 1;
             }

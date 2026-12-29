@@ -6,10 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # World generation needs floating-point numbers exact to the last bit.
-serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "raw_value"] }
 
 [lints]
 workspace = true

@@ -5,7 +5,8 @@ use rc_protocol::{BlockPos, Compound, Nbt};
 use super::climate::Zoom;
 use super::proto::{FINAL, Guest, Proto, index};
 use super::random::Random;
-use super::{MAX_Y, MIN_Y, Tables};
+use super::{MIN_Y, Tables};
+use crate::dim::Dim;
 
 /// Heights at which a cavity ends at the top and bottom.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +48,11 @@ impl<'a> Region<'a> {
     }
 
     #[inline]
+    pub const fn dim(&self) -> Dim {
+        self.tables.dim
+    }
+
+    #[inline]
     const fn slot(&self, x: i32, z: i32) -> Option<usize> {
         let (dx, dz) = ((x >> 4) - self.x + 1, (z >> 4) - self.z + 1);
         if dx >= 0 && dx < 3 && dz >= 0 && dz < 3 { Some((dx + dz * 3) as usize) } else { None }
@@ -55,7 +61,7 @@ impl<'a> Region<'a> {
     /// Outside the window everything is air.
     #[inline]
     pub fn get(&self, p: BlockPos) -> u16 {
-        if p.y < MIN_Y || p.y >= MAX_Y {
+        if !self.dim().holds(p.y) {
             return self.tables.blocks.void_air;
         }
         self.slot(p.x, p.z).map_or(self.tables.blocks.air, |i| self.chunks[i].get(p.x, p.y, p.z))
@@ -79,7 +85,7 @@ impl<'a> Region<'a> {
         let Some(slot) = self.slot(p.x, p.z) else { return false };
         #[cfg(test)]
         self.writes.push((p, self.get(p), state));
-        if p.y < MIN_Y || p.y >= MAX_Y {
+        if !self.dim().holds(p.y) {
             return true;
         }
         let chunk = &mut *self.chunks[slot];
@@ -93,7 +99,7 @@ impl<'a> Region<'a> {
     /// First free height of a map.
     #[inline]
     pub fn height(&self, map: usize, x: i32, z: i32) -> i32 {
-        self.slot(x, z).map_or(MIN_Y, |i| self.chunks[i].height(map, x, z))
+        self.slot(x, z).map_or(self.dim().min_y(), |i| self.chunks[i].height(map, x, z))
     }
 
     pub fn biome(&self, p: BlockPos) -> u8 {
@@ -135,7 +141,7 @@ impl<'a> Region<'a> {
     }
 
     fn at(&mut self, p: BlockPos) -> Option<(&mut Proto, u32)> {
-        let slot = self.slot(p.x, p.z).filter(|_| (MIN_Y..MAX_Y).contains(&p.y))?;
+        let slot = self.slot(p.x, p.z).filter(|_| self.dim().holds(p.y))?;
         Some((&mut *self.chunks[slot], index(p.x, p.y, p.z) as u32))
     }
 
@@ -256,7 +262,7 @@ impl<'a> Region<'a> {
     /// Does snow stay at this position?
     pub fn snows(&self, biome: u8, p: BlockPos) -> bool {
         let (state, snow) = (self.get(p), self.tables.blocks.snow);
-        (MIN_Y..MAX_Y).contains(&p.y)
+        self.dim().holds(p.y)
             && (self.tables.data.is_air(state) || self.tables.is(state, snow))
             && self.tables.temperatures.snows(biome, p.x, p.y, p.z)
             && self.survives(snow, p)

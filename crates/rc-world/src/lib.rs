@@ -4,6 +4,7 @@
 //! background threads and tested individually.
 
 pub mod chunk;
+pub mod dim;
 pub mod generator;
 pub mod item;
 pub mod light;
@@ -13,4 +14,5 @@ pub mod storage;
 pub mod worldgen;
 
 pub use chunk::{Chunk, ChunkPos};
+pub use dim::Dim;
 pub use item::ItemStack;

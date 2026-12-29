@@ -47,6 +47,12 @@ thread_local! {
     static UNPACKER: RefCell<Option<Decompress>> = const { RefCell::new(None) };
 }
 
+/// Frees the compression memory of this thread until it is needed again.
+pub fn rest() {
+    PACKER.set(None);
+    UNPACKER.set(None);
+}
+
 impl Packer {
     fn run(&mut self, payload: &[u8]) -> Result<(), FrameError> {
         self.scratch.clear();

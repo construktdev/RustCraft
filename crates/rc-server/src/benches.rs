@@ -35,6 +35,8 @@ pub struct Bench {
     pub levels: i32,
     /// Size and lock of the maps within reach, by number
     pub sheets: Vec<(i32, u8, bool)>,
+    /// Locked slots of a crafter
+    pub closed: u16,
 }
 
 impl Bench {

@@ -2,8 +2,8 @@
 
 use rc_data::{GameData, state_flags};
 use rc_protocol::{BlockPos, Text};
-use rc_world::chunk::{BlockEntity, HEIGHT, MIN_Y};
-use rc_world::{ChunkPos, ItemStack};
+use rc_world::chunk::BlockEntity;
+use rc_world::{ChunkPos, Dim, ItemStack};
 
 use crate::blocks::{Cut, Pair, Placing, Usage, face_of, opposite, step};
 use crate::effects::Effect;
@@ -13,7 +13,9 @@ use crate::inventory::{HOTBAR, OFFHAND};
 use crate::motion::{Aabb, entry_face};
 use crate::packets::{self, sound};
 use crate::player::{Consuming, Digging, GameMode, Pose, WIDTH};
+use crate::redstone::Part;
 use crate::server::Server;
+use crate::vibrations::frequency;
 use crate::world::{Pid, TickKind, World};
 
 /// Bonus on the reach because the server lags slightly behind the client
@@ -32,7 +34,11 @@ impl Server {
                 if self.players.get(pid).is_none() {
                     break;
                 }
-                self.handle_packet(pid, packet);
+                self.beside(pid, |server| {
+                    server.handle_packet(pid, packet);
+                    // Circuits notice every single action, even several within a tick.
+                    server.world.calm(&server.tables, &mut server.rng);
+                });
             }
         }
     }
@@ -130,6 +136,9 @@ impl Server {
             Inbound::MountWindow => self.open_mount(pid),
             Inbound::SelectTrade(index) => self.select_trade(pid, index),
             Inbound::Button { window, button } => self.press(pid, window, button),
+            Inbound::Order { pos, command, mode, flags } => self.write_order(pid, pos, command, mode, flags),
+            Inbound::CartOrder { entity, command, track } => self.write_cart_order(pid, entity, command, track),
+            Inbound::SlotState { slot, window, open } => self.lock_slot(pid, window, slot, open),
             Inbound::Rename(name) => self.rename(pid, &name),
             Inbound::Beacon { primary, secondary } => self.set_beacon(pid, primary, secondary),
             Inbound::Book { slot, pages, title } => self.edit_book(pid, slot, &pages, title.as_deref()),
@@ -225,7 +234,9 @@ impl Server {
             self.set_back(pid);
             return;
         }
-        if !self.path_is_free(from, delta) {
+        // Clients let pistons push them a little earlier or later than the server.
+        let pushed = player.pushed > 0 && tick - player.pushed < 10 && delta.iter().all(|v| v.abs() < 1.5);
+        if !pushed && !self.path_is_free(from, delta) {
             self.set_back(pid);
             return;
         }
@@ -422,12 +433,12 @@ impl Server {
     /// Is building allowed here?
     pub fn may_edit(&self, pid: Pid, pos: BlockPos) -> bool {
         let player = &self.players[pid];
-        if !player.mode.may_build() || !(MIN_Y..MIN_Y + HEIGHT).contains(&pos.y) {
+        if !player.mode.may_build() || !self.world.dim.holds(pos.y) {
             return false;
         }
         let radius = self.config.spawn_protection;
         let spawn = self.level.spawn;
-        let near = (pos.x - spawn.x).abs().max((pos.z - spawn.z).abs()) <= radius;
+        let near = self.world.dim == Dim::Overworld && (pos.x - spawn.x).abs().max((pos.z - spawn.z).abs()) <= radius;
         // Without a single operator there would be nobody who could build there.
         !(radius > 0 && near && player.level == 0 && !self.access.read().ops.is_empty())
     }
@@ -475,8 +486,14 @@ impl Server {
         if self.data.is_air(state) {
             return;
         }
+        if self.is_reserved(state) && !self.commands_blocks(pid) {
+            self.stop_digging(pid);
+            self.resend_block(pid, pos);
+            return;
+        }
         let speed = self.dig_speed(pid, state);
         if !finish {
+            self.touch_part(pos, state);
             self.stop_digging(pid);
             if self.players[pid].mode == GameMode::Creative || speed >= 1.0 {
                 self.destroy(pid, pos);
@@ -597,9 +614,27 @@ impl Server {
         // The one mining already sees particles and sound through their own prediction.
         let effect = packets::level_event(2001, pos, i32::from(state));
         self.tracker.emit_from(&mut self.players, pid, &effect);
+        if self.guarded(state) {
+            self.enrage_piglins(pid, false);
+        }
         let creative = self.players[pid].mode == GameMode::Creative;
         let tool = self.players[pid].hand(false).clone();
         let harvest = !creative && self.tool_against(&tool, state).1;
+        match self.world.part(state) {
+            // Shears cut a tripwire without setting it off.
+            Part::Tripwire if self.data.item(tool.id).short_name() == "shears" => {
+                self.world.set(pos, self.world.flagged(state, "disarmed", true));
+            }
+            Part::PistonHead if creative => {
+                let base = step(pos, opposite(self.world.facing(state)));
+                if self.world.part_at(base) == Part::Piston {
+                    self.world.place(base, 0);
+                }
+            }
+            _ => {}
+        }
+        let state = self.world.block(pos);
+        self.world.vibrate_block(pos, frequency::DESTROY, true);
         if harvest {
             self.world.drop_loot(pos, state, &tool, &mut self.rng);
             self.ore_experience(pid, state, &tool);
@@ -611,6 +646,7 @@ impl Server {
         let melts = matches!(self.data.block(state).short_name(), "ice" | "frosted_ice")
             && !creative
             && self.players[pid].enchantment(&tool, "silk_touch") == 0
+            && !self.world.dim.is_hot()
             && !self.data.is_air(self.world.block(pos.offset(0, -1, 0)));
         if melts {
             self.world.place(pos, self.data.known.water);
@@ -722,7 +758,7 @@ impl Server {
         }
         let player = &self.players[pid];
         let busy = !player.hand(false).is_empty() || !player.hand(true).is_empty();
-        if !(player.sneaking && busy) && !offhand && self.use_block(pid, pos) {
+        if !(player.sneaking && busy) && !offhand && self.use_block(pid, pos, face, cursor) {
             return;
         }
         let item = self.players[pid].hand(offhand).clone();
@@ -738,17 +774,18 @@ impl Server {
     }
 
     /// Reaction of the clicked block. `false` if it does nothing.
-    fn use_block(&mut self, pid: Pid, pos: BlockPos) -> bool {
+    fn use_block(&mut self, pid: Pid, pos: BlockPos, face: usize, cursor: [f32; 3]) -> bool {
         let data = self.data;
         let state = self.world.block(pos);
         match self.tables.of(data, state).usage {
-            Usage::None => return false,
+            Usage::None => return self.use_part(pid, pos, state, face, cursor),
             Usage::Toggle => self.toggle(Some(pid), pos, state),
             Usage::Lever => self.pull_lever(Some(pid), pos, state),
             Usage::Button if data.prop(state, "powered") != Some("true") => self.press_button(Some(pid), pos, state),
             Usage::Button => {}
             Usage::Crafting | Usage::Container | Usage::Furnace | Usage::EnderChest => self.open_block(pid, pos, state),
             Usage::Bed => self.sleep(pid, pos, state),
+            Usage::Anchor => return self.use_anchor(pid, pos, state),
             Usage::Sign => {
                 if self.may_edit(pid, pos) {
                     let back = self.behind_sign(pid, pos, state);
@@ -835,14 +872,17 @@ impl Server {
         let on = self.data.prop(state, "powered") != Some("true");
         self.world.place(pos, self.data.with(state, "powered", if on { "true" } else { "false" }));
         self.click_sound(by, "block.lever.click", pos, 0.3, if on { 0.6 } else { 0.5 });
+        self.world.vibrate_block(pos, if on { frequency::OPEN } else { frequency::CLOSE }, by.is_some());
     }
 
     pub fn press_button(&mut self, by: Option<Pid>, pos: BlockPos, state: u16) {
         let stone = self.data.block(state).short_name().contains("stone");
         self.world.place(pos, self.data.with(state, "powered", "true"));
         self.world.schedule(pos, if stone { 20 } else { 30 }, TickKind::Block);
-        let click = if stone { "block.stone_button.click_on" } else { "block.wooden_button.click_on" };
-        self.click_sound(by, click, pos, 0.3, 0.6);
+        let name = self.data.block(state).short_name();
+        let kind = if stone { "stone_".into() } else { crate::machines::wood_sound(name) };
+        self.click_sound(by, &format!("block.{kind}button.click_on"), pos, 0.3, 0.6);
+        self.world.vibrate_block(pos, frequency::OPEN, by.is_some());
     }
 
     /// Opens or closes doors, trapdoors and gates. Without a player it was the wind.
@@ -883,24 +923,12 @@ impl Server {
         };
         let action = if open { "open" } else { "close" };
         self.click_sound(by, &format!("block.{wood}{kind}.{action}"), pos, 1.0, 1.0);
+        self.world.vibrate_block(pos, if open { frequency::OPEN } else { frequency::CLOSE }, by.is_some());
     }
 
-    /// Transforms a block including its second half (doors, double chests) and keeps the content.
+    /// A player transforms a block. The others see the effect, their own client shows it by itself.
     fn transform(&mut self, pid: Pid, pos: BlockPos, block: u16, event: Option<i32>) {
-        let data = self.data;
-        let half = match data.prop(self.world.block(pos), "half") {
-            Some("upper") => Some(pos.offset(0, -1, 0)),
-            Some("lower") => Some(pos.offset(0, 1, 0)),
-            _ => self.world.chest_partner(pos),
-        };
-        let same = |other: &BlockPos| self.world.block_id_at(*other) == self.world.block_id_at(pos);
-        for pos in [Some(pos), half.filter(same)].into_iter().flatten() {
-            let content = self.world.entity(pos).cloned();
-            let next = data.copy_props(self.world.block(pos), data.blocks[usize::from(block)].default_state);
-            self.world.place(pos, next);
-            if let Some(content) = content {
-                self.world.set_entity(pos, content);
-            }
+        for pos in self.world.transform(pos, block) {
             if let Some(event) = event {
                 self.tracker.emit_from(&mut self.players, pid, &packets::level_event(event, pos, 0));
             }
@@ -957,7 +985,10 @@ impl Server {
         }
         if let Some(species) = name.strip_suffix("_spawn_egg").and_then(crate::species::by_name) {
             let at = if data.collision(state).is_empty() { pos } else { step(pos, placing.face) };
-            if self.may_edit(pid, at) {
+            if self.may_edit(pid, pos) && self.is_spawner(pos) {
+                self.imprint_spawner(pos, species);
+                self.consume(pid, offhand);
+            } else if self.may_edit(pid, at) {
                 let at = [f64::from(at.x) + 0.5, f64::from(at.y), f64::from(at.z) + 0.5];
                 self.spawn_mob(species, at, |_| {});
                 self.consume(pid, offhand);
@@ -1001,15 +1032,11 @@ impl Server {
                 } else if data.prop(state, "lit") == Some("false") && data.prop(state, "waterlogged") != Some("true") {
                     self.world.place(pos, data.with(state, "lit", "true"));
                 } else if data.is_air(self.world.block(target))
-                    && (data.is_sturdy(self.world.block(target.offset(0, -1, 0)), 1)
+                    && (self.world.gate_around(target).is_some()
+                        || data.is_sturdy(self.world.block(target.offset(0, -1, 0)), 1)
                         || data.has(state, state_flags::FLAMMABLE))
                 {
-                    self.world.place(target, data.known.fire);
-                    let eternal = data.block_set("infiniburn_overworld");
-                    let ground = self.world.block(target.offset(0, -1, 0));
-                    if !eternal.contains(data.block_of[usize::from(ground)]) {
-                        self.world.schedule(target, 60 + u64::from(self.rng.below(100)), TickKind::Block);
-                    }
+                    self.world.kindle(target, &mut self.rng);
                 } else {
                     return false;
                 }
@@ -1050,7 +1077,9 @@ impl Server {
             refused(self);
             return;
         };
-        if parts.iter().any(|(pos, state)| self.occupied(*pos, *state)) {
+        if parts.iter().any(|(pos, state)| self.occupied(*pos, *state))
+            || self.is_reserved(parts[0].1) && !self.commands_blocks(pid)
+        {
             refused(self);
             return;
         }
@@ -1066,10 +1095,11 @@ impl Server {
         for (pos, state) in &parts {
             self.world.place(*pos, *state);
         }
-        if let Some(imprint) = item.imprint() {
-            self.world.set_entity(pos, BlockEntity::Other(imprint));
+        if let Some(entity) = BlockEntity::from_item(data.block(state).short_name(), item) {
+            self.world.set_entity(pos, entity);
         }
         self.world.join_rails(pos);
+        self.world.vibrate_block(pos, frequency::PLACE, true);
         self.awaken(pos);
         // The second half of a chest has to adapt.
         if let Some(partner) = self.world.chest_partner(pos) {
@@ -1269,6 +1299,7 @@ impl Server {
             }
             return;
         }
+        self.world.vibrate(self.players[pid].pos, frequency::EAT, true);
         let player = &mut self.players[pid];
         if let Some(food) = &info.food {
             player.food = (player.food + food.nutrition).min(20);
@@ -1334,7 +1365,10 @@ impl Server {
                 self.resend_block(pid, target);
                 return;
             }
-            if soaks {
+            if water && self.world.dim.is_hot() {
+                self.world.pour(target, data.known.water);
+                self.resend_block(pid, target);
+            } else if soaks {
                 self.world.place(target, data.with(state, "waterlogged", "true"));
             } else if data.has(there, state_flags::REPLACEABLE | state_flags::AIR) {
                 self.world.place(target, if water { data.known.water } else { data.known.lava });
@@ -1351,6 +1385,7 @@ impl Server {
             _ => "item.bucket.empty",
         };
         self.sound_for_others(pid, sound, pos, 1.0, 1.0);
+        self.world.vibrate_block(pos, if name == "bucket" { frequency::DESTROY } else { frequency::PLACE }, true);
         self.exchange(pid, offhand, ItemStack::new(data.item_id(result).unwrap_or(0), 1));
     }
 

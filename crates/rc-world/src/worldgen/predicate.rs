@@ -4,12 +4,13 @@ use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::BlockPos;
 use serde_json::Value;
 
+use super::block_state;
 use super::noise::Layers;
 use super::random::Random;
 use super::region::Region;
 use super::shape::{ALL, AXES, FACES, axis, face_of};
 use super::values::{Ints, Weighted, anchor, field, float, int, kind, list, text};
-use super::{MAX_Y, MIN_Y, block_state};
+use crate::dim::Dim;
 
 type Result<T> = std::result::Result<T, String>;
 type Shift = [i32; 3];
@@ -79,8 +80,13 @@ pub enum Test {
     Sturdy(usize, Shift),
     Replaceable(Shift),
     Inside(Shift),
-    Volume { min: Shift, max: Shift, test: Box<Test> },
-    Heights(i32, i32),
+    Volume {
+        min: Shift,
+        max: Shift,
+        test: Box<Test>,
+    },
+    /// Lowest and highest block per dimension
+    Heights([[i32; 2]; 2]),
 }
 
 impl Test {
@@ -111,7 +117,11 @@ impl Test {
                 test: Box::new(Self::parse(data, field(json, "match").or_else(|_| field(json, "predicate"))?)?),
             },
             "height_range" => {
-                Self::Heights(anchor(field(json, "min_inclusive")?)?, anchor(field(json, "max_inclusive")?)?)
+                let limits = |dim| -> Result<[i32; 2]> {
+                    let [min, max] = ["min_inclusive", "max_inclusive"].map(|key| anchor(field(json, key)?, dim));
+                    Ok([min?, max?])
+                };
+                Self::Heights([limits(Dim::Overworld)?, limits(Dim::Nether)?])
             }
             other => return Err(format!("Unknown condition {other}")),
         })
@@ -144,10 +154,13 @@ impl Test {
             Self::Solid(by) => region.has(moved(p, *by), state_flags::SOLID),
             Self::Sturdy(face, by) => region.is_sturdy(moved(p, *by), *face),
             Self::Replaceable(by) => region.has(moved(p, *by), state_flags::REPLACEABLE),
-            Self::Inside(by) => (MIN_Y..MAX_Y).contains(&(p.y + by[1])),
+            Self::Inside(by) => region.dim().holds(p.y + by[1]),
             Self::Volume { min, max, test } => (min[0]..=max[0])
                 .all(|x| (min[2]..=max[2]).all(|z| (min[1]..=max[1]).all(|y| test.holds(region, p.offset(x, y, z))))),
-            Self::Heights(min, max) => (*min..=*max).contains(&p.y),
+            Self::Heights(limits) => {
+                let [min, max] = limits[region.dim() as usize];
+                (min..=max).contains(&p.y)
+            }
         }
     }
 }
@@ -214,8 +227,7 @@ pub enum Provider {
 impl Provider {
     pub fn parse(data: &GameData, json: &Value) -> Result<Self> {
         if let Some(name) = json.as_str() {
-            let named = data.worldgen.entries.get("block_state_provider").and_then(|e| e.get(rc_data::short(name)));
-            return Self::parse(data, named.ok_or_else(|| format!("Unknown state provider {name}"))?);
+            return Self::parse(data, &data.worldgen.rule("block_state_provider", name)?);
         }
         if json.get("type").is_none() {
             return block_state(data, json).map(Self::State);

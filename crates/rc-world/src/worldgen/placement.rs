@@ -14,7 +14,6 @@ use super::random::Random;
 use super::region::Region;
 use super::shape::face_of;
 use super::values::{Heights, Ints, field, float, int, int_or, kind, list, text};
-use super::{MAX_Y, MIN_Y};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -63,6 +62,8 @@ enum Modifier {
         min: i32,
         max: i32,
     },
+    /// So many on every floor, one below the other
+    Layers(Ints),
     OneOf(Vec<Modifier>),
     Cuboid {
         width: Ints,
@@ -96,12 +97,13 @@ impl Modifier {
                 factor: double("noise_factor")?,
                 offset: json["noise_offset"].as_f64().unwrap_or(0.0),
             },
+            "count_on_every_layer" => Self::Layers(ints("count")?),
             "biome" => Self::Biome(biomes),
             "in_square" => Self::Square,
             "block_predicate_filter" => Self::Filter(Test::parse(data, field(json, "predicate")?)?),
             "heightmap" => Self::Surface(map("heightmap")?),
             "offset" => Self::Offset([ints("x")?, ints("y")?, ints("z")?]),
-            "height_range" => Self::Height(Heights::parse(field(json, "height")?)?),
+            "height_range" => Self::Height(Heights::parse(field(json, "height")?, library.tables.dim)?),
             "rarity_filter" => Self::Chance(1.0 / int(json, "chance")? as f32),
             "random_chance" => Self::Chance(float(json, "chance")?),
             "surface_water_depth_filter" => Self::WaterDepth(int(json, "max_water_depth")?),
@@ -155,7 +157,7 @@ impl Modifier {
             }
             Self::Filter(test) => keep(test.holds(region, p)),
             Self::Surface(map) => match region.height(*map, p.x, p.z) {
-                y if y > MIN_Y => Places::One(BlockPos::new(p.x, y, p.z)),
+                y if y > region.dim().min_y() => Places::One(BlockPos::new(p.x, y, p.z)),
                 _ => Places::None,
             },
             Self::Offset([x, y, z]) => {
@@ -175,7 +177,7 @@ impl Modifier {
                         return Places::One(p);
                     }
                     p = p.step(*face);
-                    if !(MIN_Y..MAX_Y).contains(&p.y) {
+                    if !region.dim().holds(p.y) {
                         return Places::None;
                     }
                     if !through.holds(region, p) {
@@ -187,6 +189,25 @@ impl Modifier {
             Self::NearSurface { map, min, max } => {
                 let depth = i64::from(p.y) - i64::from(region.height(*map, p.x, p.z));
                 keep((i64::from(*min)..=i64::from(*max)).contains(&depth))
+            }
+            Self::Layers(count) => {
+                let mut places = Vec::new();
+                for layer in 0.. {
+                    let before = places.len();
+                    // The game rolls the count anew before every step.
+                    let mut i = 0;
+                    while i < count.get(random) {
+                        let x = p.x + random.below(16);
+                        let z = p.z + random.below(16);
+                        let top = region.height(MOTION, x, z);
+                        places.extend(floor_below(region, BlockPos::new(x, top, z), layer));
+                        i += 1;
+                    }
+                    if places.len() == before {
+                        break;
+                    }
+                }
+                Places::Many(places)
             }
             Self::OneOf(parts) => random.pick(parts).apply(region, random, p),
             Self::Cuboid { width, height, edges, interior } => {
@@ -204,6 +225,25 @@ impl Modifier {
             }
         }
     }
+}
+
+/// The free place above the floor of the given number, counted from `p` downwards.
+fn floor_below(region: &Region<'_>, p: BlockPos, layer: i32) -> Option<BlockPos> {
+    let tables = region.tables;
+    let free = |state: u16| tables.data.is_air(state) || tables.is_liquid(state);
+    let mut above = region.get(p);
+    let mut passed = 0;
+    for y in (region.dim().min_y()..p.y).rev() {
+        let below = region.get(BlockPos::new(p.x, y, p.z));
+        if !free(below) && free(above) && !tables.is(below, tables.blocks.bedrock) {
+            if passed == layer {
+                return Some(BlockPos::new(p.x, y + 1, p.z));
+            }
+            passed += 1;
+        }
+        above = below;
+    }
+    None
 }
 
 /// Positions of a cuboid, z runs fastest, then y, then x.
@@ -255,13 +295,13 @@ pub struct Growth {
 }
 
 impl Growth {
-    /// `possible` lists the biomes of the Overworld in the order of their climate ranges.
-    pub fn new(library: &mut Library<'_>, possible: &[u8]) -> Result<Self> {
-        let entries = &library.data.worldgen.entries;
+    /// `possible` lists the biomes of the dimension in the order of their climate ranges.
+    pub fn new<'a>(library: &mut Library<'a>, possible: &[u8]) -> Result<Self> {
+        let entries = library.rules;
         let biomes = entries.get("biome").ok_or("worldgen/biome is missing")?;
         let placed = entries.get("placed_feature").ok_or("worldgen/placed_feature is missing")?;
-        let biomes: Vec<&Value> = biomes.values().collect();
-        let steps_of = |biome: u8| -> Result<Vec<Vec<&'static str>>> {
+        let biomes: Vec<&'a Value> = biomes.values().collect();
+        let steps_of = |biome: u8| -> Result<Vec<Vec<&'a str>>> {
             list(biomes[usize::from(biome)], "features")?
                 .iter()
                 .map(|step| library.names("placed_feature", step))

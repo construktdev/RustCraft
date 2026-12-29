@@ -57,6 +57,10 @@ pub enum Attack {
     Spell,
     /// Charges a beam.
     Beam,
+    /// Shoots salvos of small fireballs.
+    Embers,
+    /// Shoots exploding fireballs.
+    Fireball,
 }
 
 /// Members of raids and patrols
@@ -139,7 +143,7 @@ impl Species {
         let tagged = |tag: &str| data.tag("minecraft:entity_type", &format!("minecraft:{tag}")).contains(&kind);
         let gait = match name {
             "slime" | "magma_cube" | "sulfur_cube" => Gait::Hop,
-            "bat" | "bee" | "parrot" | "allay" | "vex" | "phantom" | "ghast" | "happy_ghast" | "blaze" | "wither"
+            "bat" | "bee" | "parrot" | "allay" | "vex" | "phantom" | "ghast" | "happy_ghast" | "wither"
             | "ender_dragon" => Gait::Fly,
             "squid" | "glow_squid" | "cod" | "salmon" | "tropical_fish" | "pufferfish" | "dolphin" | "tadpole"
             | "guardian" | "elder_guardian" | "nautilus" | "zombie_nautilus" => Gait::Swim,
@@ -162,6 +166,8 @@ impl Species {
             "witch" => Attack::Brew,
             "evoker" => Attack::Spell,
             "guardian" | "elder_guardian" => Attack::Beam,
+            "blaze" => Attack::Embers,
+            "ghast" => Attack::Fireball,
             "snow_golem" => Attack::None,
             _ => Attack::Melee,
         };
@@ -175,6 +181,9 @@ impl Species {
             "iron_golem" => (0.6, 1.0, 1.0),
             "villager" | "wandering_trader" => (0.5, 0.75, 0.5),
             "cat" | "ocelot" => (0.8, 1.5, 0.6),
+            "piglin" | "piglin_brute" => (0.6, 1.0, 1.0),
+            "hoglin" | "zoglin" => (0.4, 1.3, 0.6),
+            "strider" => (1.0, 1.65, 1.4),
             _ => (1.0, 1.5, 1.1),
         };
         let food = data.tag(
@@ -197,6 +206,7 @@ impl Species {
             "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => data.field("Zombie.DATA_BABY_ID"),
             "piglin" => data.field("Piglin.DATA_BABY_ID"),
             "zoglin" => data.field("Zoglin.DATA_BABY_ID"),
+            "hoglin" => data.field("AgeableMob.DATA_BABY_ID"),
             _ if group == MONSTER
                 || matches!(gait, Gait::Swim) && !matches!(name, "squid" | "glow_squid" | "dolphin") =>
             {
@@ -226,7 +236,7 @@ impl Species {
             step: value("step_height", 0.6),
             safe_fall: (!tagged("fall_damage_immune")
                 && gait != Gait::Fly
-                && !matches!(name, "chicken" | "ocelot" | "cat"))
+                && !matches!(name, "chicken" | "ocelot" | "cat" | "blaze"))
             .then(|| value("safe_fall_distance", 3.0)),
             gait,
             temper,
@@ -240,7 +250,10 @@ impl Species {
             food: food.to_vec(),
             prey: match name {
                 "zombie" | "husk" | "drowned" | "zombie_villager" => &["villager", "wandering_trader", "iron_golem"],
-                "skeleton" | "stray" | "bogged" | "parched" | "slime" | "spider" | "cave_spider" => &["iron_golem"],
+                "skeleton" | "stray" | "bogged" | "parched" | "slime" | "spider" | "cave_spider" | "magma_cube" => {
+                    &["iron_golem"]
+                }
+                "wither_skeleton" => &["piglin", "piglin_brute", "iron_golem"],
                 "vindicator" | "pillager" | "evoker" | "ravager" => &["villager", "wandering_trader", "iron_golem"],
                 "wolf" => &["sheep", "rabbit", "fox", "skeleton", "stray", "bogged"],
                 "fox" => &["chicken", "rabbit"],
@@ -265,6 +278,14 @@ impl Species {
                     "ravager",
                     "silverfish",
                     "endermite",
+                    "blaze",
+                    "magma_cube",
+                    "wither_skeleton",
+                    "piglin",
+                    "piglin_brute",
+                    "zombified_piglin",
+                    "hoglin",
+                    "zoglin",
                 ],
                 _ => &[],
             },
@@ -307,6 +328,16 @@ impl Species {
 
     pub fn monster(&self) -> bool {
         self.group == MONSTER
+    }
+
+    /// Its young never grow up.
+    pub fn ageless(&self) -> bool {
+        self.monster() && self.name != "hoglin"
+    }
+
+    /// Water and rain hurt it.
+    pub fn dreads_water(&self) -> bool {
+        matches!(self.name, "enderman" | "blaze" | "strider" | "snow_golem")
     }
 
     /// Cannot drown.

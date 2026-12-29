@@ -72,7 +72,7 @@ outbound!(PlayOut = "play/clientbound" {
     swing_animation, system_chat, tab_list, take_item_entity, update_attributes,
     pong_response, open_sign_editor, update_recipes, open_book, clear_titles, explode,
     set_passengers, set_entity_link, merchant_offers, mount_screen_open, move_vehicle,
-    map_item_data, level_particles,
+    map_item_data, level_particles, set_objective, set_display_objective, set_score, reset_score,
 });
 
 inbound!(LoginIn = "login/serverbound" {
@@ -106,6 +106,7 @@ inbound!(PlayIn = "play/serverbound" {
     ContainerButtonClick = "container_button_click",
     ContainerClick = "container_click",
     ContainerClose = "container_close",
+    ContainerSlotStateChanged = "container_slot_state_changed",
     CustomPayload = "custom_payload",
     EditBook = "edit_book",
     Interact = "interact",
@@ -128,6 +129,8 @@ inbound!(PlayIn = "play/serverbound" {
     SelectTrade = "select_trade",
     SetBeacon = "set_beacon",
     SetCarriedItem = "set_carried_item",
+    SetCommandBlock = "set_command_block",
+    SetCommandMinecart = "set_command_minecart",
     SetCreativeModeSlot = "set_creative_mode_slot",
     SignUpdate = "sign_update",
     UseItemOn = "use_item_on",

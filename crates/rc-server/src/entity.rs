@@ -2,7 +2,7 @@
 
 use rc_data::state_flags;
 use rc_protocol::{BlockPos, Compound, Nbt, Uuid};
-use rc_world::chunk::{LOOSE, MIN_Y};
+use rc_world::chunk::LOOSE;
 use rc_world::{ChunkPos, ItemStack};
 use rustc_hash::FxHashMap;
 
@@ -12,10 +12,12 @@ use crate::mobs::Mob;
 use crate::motion::Aabb;
 use crate::packets::{self, Buf, Meta, Spawn};
 use crate::player::Relay;
+use crate::portals::Passage;
 use crate::props::Prop;
 use crate::server::Server;
 use crate::species;
 use crate::tracker::{Body, Tracker};
+use crate::vibrations::frequency;
 use crate::world::Pid;
 
 #[derive(Clone, Debug)]
@@ -56,6 +58,10 @@ pub struct Entity {
     pub riders: Vec<i32>,
     /// What it sits on itself
     pub vehicle: Option<i32>,
+    /// Marks from `/tag`
+    pub tags: Vec<String>,
+    /// Way through a portal
+    pub passage: Passage,
     /// Lies still and only needs checking occasionally.
     resting: bool,
 }
@@ -136,6 +142,11 @@ impl Entity {
         Aabb::standing(self.pos, width, height)
     }
 
+    /// Does it lie still, so that it only needs a look now and then?
+    pub fn dozes(&self) -> bool {
+        self.resting && !(self.age + self.id as u32).is_multiple_of(20)
+    }
+
     pub fn set_resting(&mut self, resting: bool) {
         self.resting = resting;
     }
@@ -152,7 +163,7 @@ impl Entity {
                 None => match missile.bolt {
                     None => meta.item(8, &missile.item),
                     Some(Bolt::Skull { charged }) => meta.boolean(8, charged),
-                    Some(Bolt::Breath | Bolt::Gust) => meta,
+                    Some(Bolt::Breath | Bolt::Gust | Bolt::Ember | Bolt::Fireball) => meta,
                     Some(Bolt::Float(float)) => {
                         meta.varint(8, float.hooked.map_or(0, |id| id + 1)).boolean(9, float.nibble > 0)
                     }
@@ -184,11 +195,14 @@ impl Entity {
     fn to_nbt(&self) -> Option<Nbt> {
         let doubles = |v: [f64; 3]| v.into_iter().map(Nbt::Double).collect::<Vec<_>>();
         let tag = Compound::new()
+            .with("UUID", crate::tame::uuid_nbt(self.uuid))
+            .with("Tags", crate::scores::tags_to_nbt(&self.tags))
             .with("Pos", doubles(self.pos))
             .with("Motion", doubles(self.velocity))
             .with("Rotation", vec![Nbt::Float(self.yaw), Nbt::Float(self.pitch)])
             .with("Riding", self.vehicle.is_some())
-            .with("Age", self.age as i32);
+            .with("Age", self.age as i32)
+            .with("PortalCooldown", self.passage.rest);
         let data = rc_data::data();
         let tag = match &self.kind {
             Kind::Item { stack, delay } => {
@@ -229,6 +243,12 @@ impl Server {
     }
 
     pub fn spawn_turned(&mut self, kind: Kind, pos: [f64; 3], velocity: [f64; 3], yaw: f32) -> Option<usize> {
+        let uuid = Uuid(u128::from(self.rng.next_u64()) << 64 | u128::from(self.rng.next_u64()));
+        self.spawn_known(uuid, kind, pos, velocity, yaw)
+    }
+
+    /// Places an entity that already has an ID.
+    fn spawn_known(&mut self, uuid: Uuid, kind: Kind, pos: [f64; 3], velocity: [f64; 3], yaw: f32) -> Option<usize> {
         let cell = ChunkPos::at(pos[0], pos[2]);
         if !self.world.is_loaded(cell) || pos.iter().any(|v| !v.is_finite()) {
             return None;
@@ -237,9 +257,19 @@ impl Server {
             self.enforce_item_limit(cell);
         }
         let pitch = if matches!(kind, Kind::Missile(_)) { heading(velocity).1 } else { 0.0 };
+        match &kind {
+            Kind::Missile(missile)
+                if self.players.by_entity(missile.owner).is_none_or(|p| !self.players[p].sneaking) =>
+            {
+                let player = self.players.by_entity(missile.owner).is_some();
+                self.world.vibrate(pos, frequency::USE, player);
+            }
+            Kind::Tnt { owner, .. } => self.world.vibrate(pos, frequency::OPEN, owner.is_some()),
+            _ => {}
+        }
         let entity = Entity {
             id: self.next_entity_id(),
-            uuid: Uuid(u128::from(self.rng.next_u64()) << 64 | u128::from(self.rng.next_u64())),
+            uuid,
             kind,
             pos,
             velocity,
@@ -251,6 +281,8 @@ impl Server {
             relay: Relay::new(pos, yaw, pitch, false),
             riders: Vec::new(),
             vehicle: None,
+            tags: Vec::new(),
+            passage: Passage::default(),
             resting: false,
         };
         let dragon = matches!(&entity.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon");
@@ -272,15 +304,33 @@ impl Server {
         Some(index)
     }
 
+    /// Removes an entity for good.
     pub fn remove_entity(&mut self, index: usize) {
+        if let Some(entity) = self.entities.get(index) {
+            self.board.reset(&entity.uuid.to_string(), None);
+        }
+        self.withdraw(index);
+    }
+
+    fn withdraw(&mut self, index: usize) {
+        self.uproot(index);
+    }
+
+    /// Takes an entity out of the world.
+    pub fn uproot(&mut self, index: usize) -> Option<Entity> {
         self.part(index);
-        let Some(entity) = self.entities.slots.get_mut(index).and_then(Option::take) else { return };
+        let entity = self.entities.slots.get_mut(index).and_then(Option::take)?;
         self.entities.free.push(index);
         if let Kind::Missile(missile) = &entity.kind
             && matches!(missile.bolt, Some(Bolt::Float(_)))
             && let Some(player) = self.players.by_entity(missile.owner).and_then(|pid| self.players.get_mut(pid))
         {
             player.hook = None;
+        }
+        if let Kind::Prop(prop) = &entity.kind
+            && let Prop::Frame(frame) = &**prop
+        {
+            self.world.show_frame(crate::mobs::block_at(entity.pos), frame.face, None);
         }
         self.entities.ids.remove(&entity.id);
         if matches!(&entity.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon") {
@@ -289,6 +339,19 @@ impl Server {
         self.tracker.emit(entity.cell, &packets::remove_entities(&[entity.id]));
         self.tracker.remove(entity.cell, Body::Entity(index));
         self.world.touch(entity.cell);
+        Some(entity)
+    }
+
+    /// Puts an entity from another dimension into this one. Marks, name and traits stay.
+    pub fn replant(&mut self, mut old: Entity, pos: [f64; 3], yaw: f32) -> Option<usize> {
+        if let Kind::Mob(mob) = &mut old.kind {
+            (mob.head, mob.goal, mob.target) = (yaw, None, None);
+            mob.path.clear();
+        }
+        let index = self.spawn_known(old.uuid, old.kind, pos, [0.0; 3], yaw)?;
+        let entity = self.entities.get_mut(index)?;
+        (entity.age, entity.tags, entity.pitch) = (old.age, old.tags, old.pitch);
+        Some(index)
     }
 
     /// Too many loose items in a chunk: the oldest disappear.
@@ -301,6 +364,20 @@ impl Server {
         let oldest = items.filter(|(_, e)| matches!(e.kind, Kind::Item { .. })).max_by_key(|(_, e)| e.age);
         if let Some((index, _)) = oldest {
             self.remove_entity(index);
+        }
+    }
+
+    /// Name of the entity type without a namespace
+    pub fn kind_name(&self, entity: &Entity) -> &'static str {
+        match &entity.kind {
+            Kind::Item { .. } => "item",
+            Kind::Falling { .. } => "falling_block",
+            Kind::Tnt { .. } => "tnt",
+            Kind::Missile(missile) => {
+                self.data.registry_name("minecraft:entity_type", missile.kind).map_or("", rc_data::short)
+            }
+            Kind::Mob(mob) => rc_data::short(mob.species.name),
+            Kind::Prop(prop) => prop.name(),
         }
     }
 
@@ -403,7 +480,7 @@ impl Server {
             let Some(entity) = &mut self.entities.slots[index] else { continue };
             entity.age += 1;
             // Items lying around almost never need computing time.
-            if entity.resting && !(entity.age + entity.id as u32).is_multiple_of(20) {
+            if entity.dozes() {
                 if let Kind::Item { delay, .. } = &mut entity.kind {
                     *delay = (*delay - 1).max(0);
                 }
@@ -431,6 +508,7 @@ impl Server {
                 if !alive && (age == 1 || (age + id) % 20 == 0) {
                     self.relay_entity(index);
                 }
+                self.send_through(index);
             } else {
                 self.remove_entity(index);
             }
@@ -460,7 +538,9 @@ impl Server {
         if let Kind::Item { delay, .. } = &mut entity.kind {
             *delay = (*delay - 1).max(0);
         }
-        if entity.age > self.config.settings.game.item_despawn_seconds * 20 || entity.pos[1] < f64::from(MIN_Y - 64) {
+        if entity.age > self.config.settings.game.item_despawn_seconds * 20
+            || entity.pos[1] < f64::from(self.world.dim.min_y() - 64)
+        {
             return false;
         }
         let before = entity.pos;
@@ -469,6 +549,7 @@ impl Server {
         let fluid = self.data.fluid[usize::from(self.world.block(inside))];
         if fluid == 2 && !self.fireproof(entity) {
             self.sound("entity.generic.burn", packets::sound::BLOCKS, entity.pos, 0.4, 2.0);
+            self.unpack_item(entity);
             return false;
         }
         let gravity = if fluid == 0 {
@@ -480,6 +561,7 @@ impl Server {
             let flow = self.world.flow(inside);
             entity.velocity[0] += flow[0] * 0.014;
             entity.velocity[2] += flow[1] * 0.014;
+            entity.velocity[1] = self.world.buoyed(&self.tables, entity.body(), entity.velocity[1]);
             if entity.velocity[1] < 0.06 { -5e-4 } else { 0.0 }
         };
         self.drift(entity, gravity);
@@ -500,10 +582,19 @@ impl Server {
         }
         entity.resting = settled;
         if self.data.block(self.world.block(self.block_under(entity.pos))).short_name() == "cactus" {
+            self.unpack_item(entity);
             return false;
         }
         self.rehome(index, entity);
         !entity.age.is_multiple_of(10) || self.merge_items(index, entity)
+    }
+
+    /// When a shulker box is destroyed as an item, its content comes to light.
+    pub fn unpack_item(&mut self, entity: &Entity) {
+        let Kind::Item { stack, .. } = &entity.kind else { return };
+        for stack in stack.contents().into_iter().filter(|stack| !stack.is_empty()) {
+            self.spawn(Kind::Item { stack, delay: 0 }, entity.pos, [0.0, 0.1, 0.0]);
+        }
     }
 
     fn fireproof(&self, entity: &Entity) -> bool {
@@ -564,7 +655,7 @@ impl Server {
         );
         let powder = self.data.block(state).short_name().ends_with("concrete_powder");
         let wet = powder && self.data.fluid[usize::from(self.world.block(at))] == 1;
-        if entity.pos[1] < f64::from(MIN_Y - 64) {
+        if entity.pos[1] < f64::from(self.world.dim.min_y() - 64) {
             return false;
         }
         if !entity.ground && !wet {
@@ -634,7 +725,7 @@ impl Server {
     }
 
     /// Synchronizes position and momentum with the clients. In between they compute on their own.
-    fn relay_entity(&mut self, index: usize) {
+    pub fn relay_entity(&mut self, index: usize) {
         let Some(entity) = self.entities.get_mut(index) else { return };
         if matches!(entity.kind, Kind::Missile(_)) && !entity.resting {
             (entity.yaw, entity.pitch) = heading(entity.velocity);
@@ -749,9 +840,14 @@ impl Server {
             };
             let turned = tag.list("Rotation").and_then(|r| r.first()).and_then(Nbt::as_f64);
             let yaw = turned.map_or(0.0, |yaw| yaw as f32);
-            if let Some(index) = self.spawn_turned(kind, at, vector("Motion").unwrap_or_default(), yaw)
+            let known = crate::tame::uuid_from(tag.get("UUID"));
+            let uuid =
+                known.unwrap_or_else(|| Uuid(u128::from(self.rng.next_u64()) << 64 | u128::from(self.rng.next_u64())));
+            if let Some(index) = self.spawn_known(uuid, kind, at, vector("Motion").unwrap_or_default(), yaw)
                 && let Some(entity) = self.entities.get_mut(index)
             {
+                entity.tags = crate::scores::tags_from_nbt(tag);
+                entity.passage.rest = tag.int("PortalCooldown").unwrap_or(0) as i32;
                 // Creatures count their childhood under this name.
                 if !matches!(entity.kind, Kind::Mob(_)) {
                     entity.age = tag.int("Age").unwrap_or(0).clamp(0, i64::from(i32::MAX)) as u32;
@@ -769,7 +865,7 @@ impl Server {
     /// Clears away entities of unloaded chunks. They are saved with the chunk.
     pub fn forget_entities(&mut self, pos: ChunkPos) {
         for index in self.tracker.entities(pos).to_vec() {
-            self.remove_entity(index);
+            self.withdraw(index);
         }
     }
 }

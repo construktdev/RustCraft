@@ -10,6 +10,7 @@ use crossbeam_channel::{Sender, unbounded};
 use parking_lot::RwLock;
 use rc_data::GameData;
 use rc_protocol::crypto::ServerKey;
+use rc_world::Dim;
 use rc_world::chunk::AntiXray;
 use rc_world::generator::Generator;
 use rc_world::storage::Storage;
@@ -247,18 +248,27 @@ fn serve(options: Options, plugins: Vec<Box<dyn Plugin>>) -> Result<(), String> 
         config.view_distance,
         config.simulation_distance
     );
-    let world = World::new(
-        data,
-        Setup {
+    let pool = Arc::new(pool);
+    let xray = hidden_blocks(data, &config)?.map(Arc::new);
+    let build = |dim: Dim, generator: Generator| {
+        let setup = Setup {
+            dim,
             storage: storage.clone(),
             generator: Arc::new(generator),
             events: sender.clone(),
-            pool,
-            xray: hidden_blocks(data, &config)?,
+            pool: pool.clone(),
+            xray: xray.clone(),
             threshold: config.compression_threshold,
             level: config.settings.network.compression_level,
-        },
-    );
+        };
+        World::new(data, setup)
+    };
+    let world = build(Dim::Overworld, generator);
+    let mut others = Vec::new();
+    if config.allow_nether {
+        others.push(build(Dim::Nether, Generator::nether(data, level.seed, level.structures)?));
+    }
+    drop(pool);
     let plugins = Plugins::new(plugins);
     let mut server = Server::new(Parts {
         data,
@@ -269,6 +279,7 @@ fn serve(options: Options, plugins: Vec<Box<dyn Plugin>>) -> Result<(), String> 
         storage,
         events,
         world,
+        others,
         level,
         plugins,
     })?;

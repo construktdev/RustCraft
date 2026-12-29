@@ -162,9 +162,8 @@ impl Branch {
 }
 
 impl BiomeTree {
-    pub fn new(worldgen: &Worldgen) -> Result<Self, String> {
-        let leaves: Vec<Branch> = worldgen
-            .climate
+    pub fn new(climate: &[(u16, [i32; 13])]) -> Result<Self, String> {
+        let leaves: Vec<Branch> = climate
             .iter()
             .map(|(biome, v)| Branch {
                 limits: std::array::from_fn(|i| if i < 6 { [v[i * 2], v[i * 2 + 1]] } else { [v[12]; 2] }),
@@ -313,7 +312,8 @@ pub struct Temperatures {
 
 impl Temperatures {
     pub fn new(worldgen: &Worldgen) -> Result<Self, String> {
-        let biomes = worldgen.entries["biome"]
+        let biomes = worldgen
+            .section("biome")?
             .values()
             .map(|json| {
                 Ok(Weather {
@@ -360,6 +360,11 @@ impl Temperatures {
     /// Does snow fall here instead of rain?
     pub fn is_cold(&self, biome: u8, x: i32, y: i32, z: i32) -> bool {
         self.at(biome, x, y, z) < 0.15
+    }
+
+    /// Does rain fall here in bad weather?
+    pub fn rains(&self, biome: u8, x: i32, y: i32, z: i32) -> bool {
+        self.biomes[usize::from(biome)].wet && !self.is_cold(biome, x, y, z)
     }
 
     pub fn snows(&self, biome: u8, x: i32, y: i32, z: i32) -> bool {

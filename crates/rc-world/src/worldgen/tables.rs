@@ -6,6 +6,7 @@ use super::climate::Temperatures;
 use super::proto::Opaque;
 use super::shape::{FACES, Shapes};
 use super::turn::Turns;
+use crate::dim::Dim;
 
 macro_rules! blocks {
     ($($name:ident),* $(,)?) => {
@@ -27,11 +28,14 @@ blocks! {
     blue_ice, bamboo, hopper, hay_block, big_dripleaf, big_dripleaf_stem, vine, pale_moss_carpet, pale_hanging_moss,
     sculk, sculk_vein, sculk_sensor, sculk_shrieker, sculk_catalyst, moving_piston, cobblestone, mossy_cobblestone,
     chest, spawner, magma_block, dripstone_block, pointed_dripstone, cocoa, bee_nest, creaking_heart, shelf_mushroom,
-    dirt_path, tube_coral_block, sea_pickle, jigsaw, structure_void,
+    dirt_path, tube_coral_block, sea_pickle, jigsaw, structure_void, bedrock, weeping_vines, weeping_vines_plant,
+    nether_wart_block,
 }
 
 pub struct Tables {
     pub data: &'static GameData,
+    /// The dimension this world generates
+    pub dim: Dim,
     pub blocks: Blocks,
     pub(super) opaque: Opaque,
     pub(super) temperatures: Temperatures,
@@ -58,10 +62,11 @@ pub struct Tables {
 }
 
 impl Tables {
-    pub fn new(data: &'static GameData) -> Result<Self, String> {
+    pub fn new(data: &'static GameData, dim: Dim) -> Result<Self, String> {
         let blocks = Blocks::new(data)?;
         Ok(Self {
             data,
+            dim,
             blocks,
             opaque: Opaque::new(data),
             temperatures: Temperatures::new(&data.worldgen)?,

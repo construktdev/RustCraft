@@ -253,9 +253,10 @@ impl Server {
     /// Shows a bar to everyone who fits, and takes it away from everyone else.
     pub fn show_bar(&mut self, bar: &mut Bar, title: &Text, share: f32, color: i32, fits: impl Fn(&Player) -> bool) {
         let update = packets::boss_bar_update(bar.id, title, share, color);
+        let here = self.world.dim;
         for (_, player) in self.players.iter_mut() {
             let known = bar.seen.contains(&player.entity);
-            match (known, fits(player)) {
+            match (known, player.dim == here && fits(player)) {
                 (false, true) => {
                     player.out.send(packets::boss_bar_show(bar.id, title, share, color));
                     bar.seen.push(player.entity);
@@ -272,7 +273,7 @@ impl Server {
 
     pub fn hide_bar(&mut self, bar: &mut Bar) {
         for id in std::mem::take(&mut bar.seen) {
-            if let Some(pid) = self.players.by_entity(id) {
+            if let Some(pid) = self.players.anywhere(id) {
                 self.players[pid].out.send(packets::boss_bar_hide(bar.id));
             }
         }
@@ -351,7 +352,7 @@ impl Server {
     }
 
     fn someone(&mut self) -> Option<Pid> {
-        let present: Vec<Pid> = self.players.iter().filter(|(_, p)| p.present()).map(|(pid, _)| pid).collect();
+        let present: Vec<Pid> = self.players.locals().filter(|(_, p)| p.present()).map(|(pid, _)| pid).collect();
         (!present.is_empty()).then(|| present[self.rng.below(present.len() as u32) as usize])
     }
 
@@ -404,7 +405,7 @@ impl Server {
         let Some(holder) = arrived.and_then(|i| self.entities.get(i)).map(|e| e.id) else { return false };
         for _ in 0..2 {
             let place = self.landing(spot, (1.0, 4.0)).unwrap_or(spot);
-            self.spawn_mob(llama, place, |mob| (mob.leash, mob.kept) = (Some(holder), true));
+            self.spawn_mob(llama, place, |mob| (mob.rope.holder, mob.kept) = (Some(holder), true));
         }
         self.sound("entity.wandering_trader.reappeared", sound::NEUTRAL, spot, 1.0, 1.0);
         true
@@ -607,7 +608,7 @@ impl Server {
         }
         // Everyone on the battlefield hears from which direction they come.
         if let Some(horn) = self.sound_id("event.raid.horn") {
-            for (_, player) in self.players.iter_mut().filter(|(_, p)| distance(p.pos, middle) < BATTLEFIELD) {
+            for (_, player) in self.players.locals_mut().filter(|(_, p)| distance(p.pos, middle) < BATTLEFIELD) {
                 let away = distance(spot, player.pos).max(1.0);
                 let from = std::array::from_fn(|i| player.pos[i] + (spot[i] - player.pos[i]) / away * 13.0);
                 player.out.send(packets::sound(horn, sound::NEUTRAL, from, 64.0, 1.0, 0));
@@ -632,7 +633,7 @@ impl Server {
         raid.ticks = 0;
         let Some(hero) = self.data.effect_id("hero_of_the_village") else { return };
         let level = (raid.omen - 1).clamp(0, 4) as u8;
-        for pid in self.players.ids() {
+        for pid in self.players.local_ids() {
             if self.players[pid].present() && raid.heroes.contains(&self.players[pid].profile.id) {
                 self.add_effect(pid, Effect::new((hero, 48_000, level)), 1.0, None);
             }

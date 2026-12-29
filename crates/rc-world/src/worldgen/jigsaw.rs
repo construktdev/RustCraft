@@ -17,7 +17,6 @@ use super::shape::{DOWN, SOUTH, UP, opposite};
 use super::structure::{Model, Part, Piece, Plan, Site, Works, raw_map};
 use super::template::{Pose, Processor, Settings, Turn};
 use super::values::{Heights, Weighted, field, flag, int, list, text};
-use super::{MAX_Y, MIN_Y};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -75,7 +74,7 @@ struct Standard {
 }
 
 impl Element {
-    fn parse(library: &mut Library<'_>, json: &'static Value) -> Result<Self> {
+    fn parse<'a>(library: &mut Library<'a>, json: &'a Value) -> Result<Self> {
         let rigid = json["projection"].as_str() != Some("terrain_matching");
         let kind = rc_data::short(text(json, "element_type")?);
         let shape = match kind {
@@ -264,7 +263,7 @@ pub struct Jigsaw {
 }
 
 impl Jigsaw {
-    pub fn parse(library: &mut Library<'_>, json: &'static Value) -> Result<Self> {
+    pub fn parse<'a>(library: &mut Library<'a>, json: &'a Value) -> Result<Self> {
         let data = library.data;
         let range = field(json, "max_distance_from_center")?;
         let range = match range.as_i64() {
@@ -288,7 +287,7 @@ impl Jigsaw {
             start: rc_data::short(text(json, "start_pool")?).into(),
             anchor: json["start_jigsaw_name"].as_str().map(Into::into),
             depth: int(json, "size")?,
-            height: Heights::parse(field(json, "start_height")?)?,
+            height: Heights::parse(field(json, "start_height")?, library.tables.dim)?,
             expands: flag(json, "use_expansion_hack"),
             map: raw_map(json, "project_start_to_heightmap")?,
             range,
@@ -307,7 +306,7 @@ pub type Pools = Arc<FxHashMap<Name, Pool>>;
 
 pub fn load_pools(library: &mut Library<'_>) -> Result<Pools> {
     let mut pools = FxHashMap::default();
-    let entries = library.data.worldgen.entries.get("template_pool").ok_or("worldgen/template_pool is missing")?;
+    let entries = library.rules.get("template_pool").ok_or("worldgen/template_pool is missing")?;
     for (name, json) in entries {
         let mut elements = Vec::new();
         for entry in list(json, "elements")? {
@@ -525,7 +524,9 @@ impl Plan for Jigsaw {
         let up = bottom - (bounds.min.y + GROUND);
         let bounds = Bounds { min: bounds.min.offset(0, up, 0), max: bounds.max.offset(0, up, 0) };
         let [below, above] = self.padding;
-        if self.padding != [0, 0] && (bounds.min.y < MIN_Y + below || bounds.max.y > MAX_Y - 1 - above) {
+        let dim = site.world.tables.dim;
+        let (lowest, highest) = (dim.min_y(), dim.max_y() - 1);
+        if self.padding != [0, 0] && (bounds.min.y < lowest + below || bounds.max.y > highest - above) {
             return Vec::new();
         }
         let y = bottom + anchor.y;
@@ -535,8 +536,8 @@ impl Plan for Jigsaw {
 
         let [wide, high] = self.range;
         let outer = Bounds {
-            min: BlockPos::new(x - wide, (y - high).max(MIN_Y + below), z - wide),
-            max: BlockPos::new(x + wide, (y + high).min(MAX_Y - 1 - above), z + wide),
+            min: BlockPos::new(x - wide, (y - high).max(lowest + below), z - wide),
+            max: BlockPos::new(x + wide, (y + high).min(highest - above), z + wide),
         };
         let first = Block { element, p: p.offset(0, up, 0), turn, bounds, ground: GROUND, junctions: Vec::new() };
         let mut builder = Builder {

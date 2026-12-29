@@ -3,7 +3,6 @@
 use std::io::Read;
 use std::sync::Arc;
 
-use base64::Engine;
 use flate2::read::GzDecoder;
 use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::{BlockPos, Compound, Nbt, buf::Reader};
@@ -32,6 +31,13 @@ pub struct Block {
     pub nbt: Option<Arc<Compound>>,
 }
 
+/// Block of a template at rest. Loaded templates stay in memory, so it takes only eight bytes.
+#[derive(Clone, Copy)]
+struct Brick {
+    p: [i16; 3],
+    state: u16,
+}
+
 /// Creature or item that comes with the template.
 struct Guest {
     pos: [f64; 3],
@@ -42,7 +48,9 @@ struct Guest {
 pub struct Template {
     pub size: [i32; 3],
     /// Versions of the same piece, such as ships made of different wood
-    versions: Vec<Vec<Block>>,
+    versions: Vec<Box<[Brick]>>,
+    /// The few blocks with content: number of the block, ascending, the same in all versions
+    contents: Box<[(u32, Arc<Compound>)]>,
     /// The connectors per version
     joints: Vec<Vec<Joint>>,
     guests: Vec<Guest>,
@@ -85,9 +93,8 @@ fn read_state(data: &GameData, nbt: &Compound) -> u16 {
 impl Template {
     pub fn load(data: &GameData, name: &str) -> Result<Self> {
         let packed = data.worldgen.templates.get(name).ok_or_else(|| format!("The template {name} is missing"))?;
-        let packed = base64::engine::general_purpose::STANDARD.decode(&**packed).map_err(|e| format!("{name}: {e}"))?;
         let mut raw = Vec::new();
-        GzDecoder::new(&packed[..]).read_to_end(&mut raw).map_err(|e| format!("{name}: {e}"))?;
+        GzDecoder::new(&packed.0[..]).read_to_end(&mut raw).map_err(|e| format!("{name}: {e}"))?;
         let nbt = Nbt::read_named(&mut Reader::new(&raw)).map_err(|e| format!("{name}: {e}"))?;
         let root = nbt.as_compound().ok_or_else(|| format!("{name}: no valid content"))?;
 
@@ -100,24 +107,20 @@ impl Template {
             }
             None => vec![palette(root.list("palette").unwrap_or_default())],
         };
-        let blocks: Vec<(BlockPos, usize, Option<Arc<Compound>>)> = root
-            .list("blocks")
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Nbt::as_compound)
-            .map(|block| {
-                let state = block.int("state").unwrap_or_default() as usize;
-                (cell(block.list("pos")), state, block.compound("nbt").map(|nbt| Arc::new(nbt.clone())))
-            })
-            .collect();
+        let blocks = || root.list("blocks").unwrap_or_default().iter().filter_map(Nbt::as_compound);
         let versions = palettes.iter().map(|palette| {
-            let block = |(p, state, nbt): &(BlockPos, usize, Option<Arc<Compound>>)| Block {
-                p: *p,
-                state: palette.get(*state).copied().unwrap_or(data.known.air),
-                nbt: nbt.clone(),
+            let brick = |block: &Compound| {
+                let state = palette.get(block.int("state").unwrap_or_default() as usize);
+                Brick {
+                    p: triple(block.list("pos")).map(|v| v as i16),
+                    state: state.copied().unwrap_or(data.known.air),
+                }
             };
-            blocks.iter().map(block).collect()
+            blocks().map(brick).collect()
         });
+        let versions = versions.collect();
+        let content = |(i, block): (u32, &Compound)| Some((i, Arc::new(block.compound("nbt")?.clone())));
+        let contents = (0..).zip(blocks()).filter_map(content).collect();
         let guests =
             root.list("entities").unwrap_or_default().iter().filter_map(Nbt::as_compound).filter_map(|guest| {
                 let pos = guest.list("pos")?;
@@ -127,17 +130,19 @@ impl Template {
                     nbt: guest.compound("nbt")?.clone(),
                 })
             });
-        let versions: Vec<Vec<Block>> = versions.collect();
+        let mut template =
+            Self { size: triple(root.list("size")), versions, contents, joints: Vec::new(), guests: guests.collect() };
         let jigsaw = data.block_id("jigsaw");
-        let joints = versions.iter().map(|blocks| {
-            let own = blocks.iter().filter(|b| Some(data.block_of[usize::from(b.state)]) == jigsaw);
-            own.filter_map(|block| read_joint(data, block)).collect()
+        let joints = template.versions.iter().map(|bricks| {
+            let own = template.blocks(bricks).filter(|b| Some(data.block_of[usize::from(b.state)]) == jigsaw);
+            own.filter_map(|block| read_joint(data, &block)).collect()
         });
-        Ok(Self { size: triple(root.list("size")), joints: joints.collect(), versions, guests: guests.collect() })
+        template.joints = joints.collect();
+        Ok(template)
     }
 
-    pub const fn empty() -> Self {
-        Self { size: [0; 3], versions: Vec::new(), joints: Vec::new(), guests: Vec::new() }
+    pub fn empty() -> Self {
+        Self { size: [0; 3], versions: Vec::new(), contents: Box::default(), joints: Vec::new(), guests: Vec::new() }
     }
 
     /// Connectors of the template when it stands rotated at `p`.
@@ -163,12 +168,12 @@ impl Template {
         if self.versions.is_empty() {
             return Vec::new();
         }
-        let marker = |block: &Block| {
+        let marker = |block: Block| {
             let nbt = block.nbt.as_ref().filter(|nbt| nbt.string("mode") == Some("DATA"))?;
             let by = pose.apply(block.p);
             Some((nbt.string("metadata")?.to_owned(), p.offset(by.x, by.y, by.z)))
         };
-        self.version(&mut own_random(p)).iter().filter_map(marker).collect()
+        self.version(&mut own_random(p)).filter_map(marker).collect()
     }
 
     /// What takes the place of the connectors when the template stands at `p`.
@@ -177,13 +182,13 @@ impl Template {
             return Vec::new();
         }
         let jigsaw = data.block_id("jigsaw");
-        let plug = |block: &Block| {
+        let plug = |block: Block| {
             let nbt = block.nbt.as_ref().filter(|_| Some(data.block_of[usize::from(block.state)]) == jigsaw)?;
             let by = pose.apply(block.p);
             let state = data.parse_state(nbt.string("final_state").unwrap_or("air")).unwrap_or(0);
             Some((p.offset(by.x, by.y, by.z), state))
         };
-        self.version(&mut own_random(p)).iter().filter_map(plug).collect()
+        self.version(&mut own_random(p)).filter_map(plug).collect()
     }
 
     /// Occupied space when the template stands at `p`.
@@ -198,8 +203,18 @@ impl Template {
     }
 
     /// The version chosen at this position.
-    pub fn version(&self, random: &mut Random) -> &[Block] {
-        &self.versions[random.below(self.versions.len() as i32) as usize]
+    fn version<'a>(&'a self, random: &mut Random) -> impl ExactSizeIterator<Item = Block> + use<'a> {
+        self.blocks(&self.versions[random.below(self.versions.len() as i32) as usize])
+    }
+
+    /// The blocks of a version together with their content.
+    fn blocks(&self, bricks: &[Brick]) -> impl ExactSizeIterator<Item = Block> {
+        let mut contents = self.contents.iter().peekable();
+        bricks.iter().enumerate().map(move |(i, Brick { p: [x, y, z], state })| Block {
+            p: BlockPos::new((*x).into(), (*y).into(), (*z).into()),
+            state: *state,
+            nbt: contents.next_if(|(at, _)| *at as usize == i).map(|(_, nbt)| nbt.clone()),
+        })
     }
 
     /// Places the template at `p`. Ranges in the rules measure their distance from `reference`.
@@ -215,7 +230,7 @@ impl Template {
             return false;
         }
         let version = if settings.shares_random { self.version(random) } else { self.version(&mut own_random(p)) };
-        if version.is_empty() && (!settings.guests || self.guests.is_empty()) || self.size.iter().any(|s| *s < 1) {
+        if version.len() == 0 && (!settings.guests || self.guests.is_empty()) || self.size.iter().any(|s| *s < 1) {
             return false;
         }
         let site = Site { p, reference, settings };
@@ -362,7 +377,12 @@ struct Site<'a, 's> {
 
 impl Site<'_, '_> {
     /// Converts the blocks to world positions and runs them through all rules.
-    fn process(&self, region: &Region<'_>, random: &mut Random, blocks: &[Block]) -> Vec<Block> {
+    fn process(
+        &self,
+        region: &Region<'_>,
+        random: &mut Random,
+        blocks: impl ExactSizeIterator<Item = Block>,
+    ) -> Vec<Block> {
         let whole = self.settings.processors.iter().any(|p| matches!(p, Processor::Capped(..)));
         let mut out = Vec::with_capacity(blocks.len());
         let mut heights = Vec::with_capacity(blocks.len());
@@ -372,14 +392,15 @@ impl Site<'_, '_> {
             if !whole && !self.settings.reaches(p) {
                 continue;
             }
-            let mut result = Some(Block { p, ..block.clone() });
+            let y = block.p.y;
+            let mut result = Some(Block { p, ..block });
             for processor in &self.settings.processors {
                 let Some(block_now) = result else { break };
-                result = self.apply(processor, region, random, block.p.y, block_now);
+                result = self.apply(processor, region, random, y, block_now);
             }
             if let Some(result) = result {
                 out.push(result);
-                heights.push(block.p.y);
+                heights.push(y);
             }
         }
         for processor in &self.settings.processors {

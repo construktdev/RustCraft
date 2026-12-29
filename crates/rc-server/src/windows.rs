@@ -6,7 +6,7 @@ use rc_world::chunk::{BlockEntity, Furnace};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::benches::{Bench, Work};
-use crate::blocks::Usage;
+use crate::blocks::{Usage, step};
 use crate::entity::Kind as Holder;
 use crate::inbound::Click;
 use crate::inventory::{ARMOR, Board, Gear, Kind, MAIN, OFFHAND, SLOTS, Window};
@@ -15,6 +15,7 @@ use crate::player::{GameMode, Player};
 use crate::props::{Load, Prop};
 use crate::recipes::furnace_kind;
 use crate::server::Server;
+use crate::vibrations::frequency;
 use crate::world::{Pid, World};
 
 /// Stands for "the client may be showing something else here" and equals no stack.
@@ -24,8 +25,10 @@ const UNKNOWN: ItemStack = ItemStack { id: -1, count: 0, components: None };
 fn stored(world: &World, pos: BlockPos) -> Option<&[ItemStack]> {
     match world.entity(pos)? {
         BlockEntity::Container(items) if !items.is_empty() => Some(items),
+        BlockEntity::Parcel(parcel) if !parcel.items.is_empty() => Some(&parcel.items),
         BlockEntity::Furnace(furnace) => Some(&furnace.items),
         BlockEntity::Brewing(stand) => Some(&stand.items),
+        BlockEntity::Crafter(crafter) => Some(&crafter.items),
         _ => None,
     }
 }
@@ -86,6 +89,7 @@ impl Server {
                 let pos = window.blocks[slot / each];
                 match self.world.entity_mut(pos) {
                     Some(BlockEntity::Container(items)) if items.len() == each => items[slot % each] = new,
+                    Some(BlockEntity::Parcel(parcel)) => parcel.items[slot] = new,
                     Some(BlockEntity::Furnace(furnace)) => {
                         // A different raw material starts over.
                         if slot == 0 && !furnace.items[0].matches(&new) {
@@ -98,6 +102,7 @@ impl Server {
                         stand.items[slot] = new;
                         self.stands.insert(pos);
                     }
+                    Some(BlockEntity::Crafter(crafter)) => crafter.items[slot] = new,
                     _ => {}
                 }
             }
@@ -154,6 +159,9 @@ impl Server {
             bench.sheets = maps.into_iter().filter_map(sheet).collect();
         }
         let source = self.players[pid].window.as_ref().map(|w| w.source.0);
+        if let Some(BlockEntity::Crafter(crafter)) = source.and_then(|pos| self.world.entity(pos)) {
+            bench.closed = crafter.locked;
+        }
         let player = &mut self.players[pid];
         let mut drag = std::mem::take(&mut player.drag);
         let mut board = Board {
@@ -305,6 +313,9 @@ impl Server {
         if window != 0 {
             slots.pop();
         }
+        if player.window.as_ref().is_some_and(|w| w.kind == Kind::Crafter) {
+            slots.push(self.recipes.make(&slots[..9], 3));
+        }
         if player.window.as_ref().is_some_and(|w| w.kind == Kind::Lectern) {
             slots.truncate(1);
         }
@@ -322,7 +333,7 @@ impl Server {
 
     /// Synchronizes all windows with the actual content.
     pub fn sync_windows(&mut self) {
-        for pid in self.players.ids() {
+        for pid in self.players.local_ids() {
             if self.players[pid].window.is_none() {
                 let player = &mut self.players[pid];
                 let Player { items, shown, state, out, .. } = player;
@@ -360,6 +371,9 @@ impl Server {
             return;
         };
         slots.pop();
+        if self.window_kind(pid) == Kind::Crafter {
+            slots.push(self.recipes.make(&slots[..9], 3));
+        }
         let readings = self.readings(pid);
         let Player { window, state, out, .. } = &mut self.players[pid];
         let Some(window) = window else { return };
@@ -471,6 +485,7 @@ impl Server {
             }
             Usage::Container => match name {
                 "hopper" => (Kind::Hopper, "container.hopper"),
+                "crafter" => (Kind::Crafter, "container.crafter"),
                 "dispenser" => (Kind::Dispenser, "container.dispenser"),
                 "dropper" => (Kind::Dispenser, "container.dropper"),
                 "barrel" => (Kind::Chest(3), "container.barrel"),
@@ -505,6 +520,9 @@ impl Server {
         if chest && (shut(pos) || blocks.iter().any(|b| shut(*b))) {
             return;
         }
+        if kind == Kind::Shulker && self.lid_viewers(pos) == 0 && self.lid_blocked(pos, state) {
+            return;
+        }
         // Containers without an entry come from foreign worlds and get their place here.
         for block in &blocks {
             if !kind.loose() && kind != Kind::Lectern && stored(&self.world, *block).is_none() {
@@ -512,13 +530,21 @@ impl Server {
             }
         }
         self.close_window(pid, true);
+        if self.guarded(state) {
+            self.enrage_piglins(pid, true);
+        }
         let menu = data.registry_id("minecraft:menu", kind.menu()).unwrap_or(0);
         let grid = vec![ItemStack::EMPTY; if kind.loose() { kind.size() } else { 0 }];
         let container = kind.lidded();
         let player = &mut self.players[pid];
         player.windows = player.windows % 100 + 1;
         let id = player.windows;
-        player.out.send(packets::open_screen(id, menu, &Text::translate(title, Vec::new())));
+        let name = match self.world.entity(pos) {
+            Some(BlockEntity::Parcel(parcel)) => parcel.name.as_ref().and_then(rc_world::item::plain_text),
+            _ => None,
+        };
+        let title = name.map_or_else(|| Text::translate(title, Vec::new()), Text::new);
+        player.out.send(packets::open_screen(id, menu, &title));
         let source = (pos, data.block_of[usize::from(state)]);
         let lids = if blocks.is_empty() { vec![pos] } else { blocks.clone() };
         let (host, choice) = (None, 0);
@@ -540,11 +566,20 @@ impl Server {
         }
     }
 
+    /// Is something in the way of the lid of a shulker box? It rises by half a block.
+    fn lid_blocked(&self, pos: BlockPos, state: u16) -> bool {
+        let facing = self.world.facing(state);
+        let axis = [1, 2, 0][facing / 2];
+        let front = self.world.block(step(pos, facing));
+        let near = |shape: &[f32; 6]| if facing % 2 == 1 { shape[axis] < 0.5 } else { shape[axis + 3] > 0.5 };
+        self.data.collision(front).iter().any(near)
+    }
+
     /// Number of players who have this container open.
     fn lid_viewers(&self, pos: BlockPos) -> usize {
         let at = |w: &Window| w.host.is_none() && (w.source.0 == pos || w.blocks.contains(&pos));
         let open = |p: &Player| p.window.as_ref().is_some_and(at);
-        self.players.iter().filter(|(_, p)| open(p)).count()
+        self.players.locals().filter(|(_, p)| open(p)).count()
     }
 
     /// Moves lids and plays the sound on the first opening and the last closing.
@@ -554,6 +589,15 @@ impl Server {
             let block = self.data.block_of[usize::from(state)];
             let name = self.data.block(state).short_name();
             let viewers = self.lid_viewers(*pos);
+            if name == "trapped_chest" {
+                let before = self.world.watched.remove(pos).unwrap_or(0);
+                if viewers > 0 {
+                    self.world.watched.insert(*pos, viewers.min(255) as u8);
+                }
+                if usize::from(before) != viewers {
+                    self.world.poke_both(*pos, state);
+                }
+            }
             let kind = match name {
                 "barrel" => "barrel",
                 "ender_chest" => "ender_chest",
@@ -572,7 +616,22 @@ impl Server {
                 let action = if opened { "open" } else { "close" };
                 let pitch = 0.9 + self.rng.f32() * 0.1;
                 self.sound(&format!("block.{kind}.{action}"), sound::BLOCKS, at, 0.5, pitch);
+                self.world.vibrate(at, if opened { frequency::OPEN } else { frequency::CLOSE }, true);
             }
+        }
+    }
+
+    /// A player locks or opens a slot of a crafter.
+    pub fn lock_slot(&mut self, pid: Pid, window: i32, slot: i32, open: bool) {
+        let Some(shown) = &self.players[pid].window else { return };
+        if shown.id != window || shown.kind != Kind::Crafter || self.players[pid].mode == GameMode::Spectator {
+            return;
+        }
+        let (pos, Ok(slot @ 0..9)) = (shown.source.0, usize::try_from(slot)) else { return };
+        if let Some(BlockEntity::Crafter(crafter)) = self.world.entity_mut(pos)
+            && (open || crafter.items[slot].is_empty())
+        {
+            crafter.locked = crafter.locked & !(1 << slot) | u16::from(!open) << slot;
         }
     }
 

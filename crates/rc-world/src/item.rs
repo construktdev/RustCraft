@@ -13,7 +13,8 @@ use rc_protocol::{Compound, Nbt, Reader, Text, Write};
 
 /// The server does not accept more components per stack.
 const MAX_COMPONENTS: usize = 128;
-const MAX_COMPONENT_BYTES: usize = 64 * 1024;
+/// A box full of written books is large.
+const MAX_COMPONENT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Components {
@@ -96,6 +97,7 @@ struct Ids {
     map_goals: i32,
     map_change: i32,
     charged: i32,
+    contents: i32,
     rocket: i32,
     star: i32,
     ghost: i32,
@@ -130,6 +132,7 @@ fn ids() -> &'static Ids {
             map_goals: id("minecraft:map_decorations"),
             map_change: id("minecraft:map_post_processing"),
             charged: id("minecraft:charged_projectiles"),
+            contents: id("minecraft:container"),
             rocket: id("minecraft:fireworks"),
             star: id("minecraft:firework_explosion"),
             ghost: id("minecraft:intangible_projectile"),
@@ -150,6 +153,7 @@ enum Form {
     Text,
     Texts,
     Potion,
+    Items,
 }
 
 fn readable() -> &'static [(i32, &'static str, Form)] {
@@ -166,6 +170,7 @@ fn readable() -> &'static [(i32, &'static str, Form)] {
             ("minecraft:lore", Form::Texts),
             ("minecraft:potion_contents", Form::Potion),
             ("minecraft:map_id", Form::Number),
+            ("minecraft:container", Form::Items),
             // Not text, but likewise a tag in both forms
             ("minecraft:map_decorations", Form::Text),
         ]
@@ -206,6 +211,14 @@ impl Form {
                 }
                 Nbt::Compound(out)
             }
+            Self::Items => {
+                let slot = |(slot, item): (usize, &ItemStack)| {
+                    Nbt::from(Compound::new().with("slot", slot as i32).with("item", item.to_nbt()))
+                };
+                let items = read_contents(raw);
+                let filled = items.iter().enumerate().filter(|(_, item)| !item.is_empty());
+                Nbt::List(filled.map(slot).collect())
+            }
             Self::Texts => {
                 let count = r.len(256).ok()?;
                 Nbt::List((0..count).map(|_| Nbt::read_network(&mut r).ok()?).collect::<Option<_>>()?)
@@ -241,6 +254,17 @@ impl Form {
                 color.into_iter().for_each(|color| out.extend_from_slice(&(color as i32).to_be_bytes()));
                 out.varint(0);
                 out.boolean(false);
+            }
+            Self::Items => {
+                let Nbt::List(list) = tag else { return None };
+                let mut items = Vec::new();
+                for tag in list.iter().filter_map(Nbt::as_compound) {
+                    let slot =
+                        tag.int("slot").and_then(|slot| usize::try_from(slot).ok()).filter(|slot| *slot < 256)?;
+                    items.resize(items.len().max(slot + 1), ItemStack::EMPTY);
+                    items[slot] = tag.compound("item").map(ItemStack::from_nbt).unwrap_or_default();
+                }
+                return write_contents(&items);
             }
             Self::Text => tag.write_network(&mut out),
             Self::Texts => {
@@ -629,11 +653,7 @@ impl ItemStack {
 
     /// Name given in an anvil without its formatting
     pub fn plain_name(&self) -> Option<String> {
-        match self.custom_name()? {
-            Nbt::String(text) => Some(text),
-            Nbt::Compound(parts) => parts.string("text").map(str::to_owned),
-            _ => None,
-        }
+        plain_text(&self.custom_name()?)
     }
 
     pub fn clear_name(&mut self) {
@@ -697,7 +717,7 @@ impl ItemStack {
         let count = r.len(MAX_COMPONENTS).unwrap_or(0);
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            let Ok((item, whole)) = Self::read_template(&mut r) else { break };
+            let Ok((item, whole)) = Self::read_template(&mut r, 0) else { break };
             out.push(item);
             // Behind an unknown component it is not clear where the next item begins.
             if !whole {
@@ -713,6 +733,15 @@ impl ItemStack {
         out.varint(items.len() as i32);
         items.iter().for_each(|item| item.write_template(&mut out));
         self.set_component(ids().charged, (!items.is_empty()).then_some(out));
+    }
+
+    /// What lies in a shulker box, by slot. Empty slots at the end are missing.
+    pub fn contents(&self) -> Vec<Self> {
+        self.component(ids().contents).map(read_contents).unwrap_or_default()
+    }
+
+    pub fn set_contents(&mut self, items: &[Self]) {
+        self.set_component(ids().contents, write_contents(items));
     }
 
     /// Sides of a decorated pot: back, left, right, front
@@ -733,7 +762,7 @@ impl ItemStack {
         let mut sides = [None; 4];
         for side in &mut sides {
             if r.bool().ok()? {
-                *side = Some(Self::read_template(&mut r).ok()?.0.id);
+                *side = Some(Self::read_template(&mut r, 0).ok()?.0.id);
             }
         }
         Some(sides)
@@ -867,8 +896,12 @@ impl ItemStack {
     }
 
     pub fn set_name(&mut self, name: &Text) {
+        self.set_name_tag(&name.to_nbt());
+    }
+
+    pub fn set_name_tag(&mut self, name: &Nbt) {
         let mut out = Vec::new();
-        name.write(&mut out);
+        name.write_network(&mut out);
         self.set_component(ids().custom_name, Some(out));
     }
 
@@ -892,7 +925,10 @@ impl ItemStack {
 
     /// Reads a nested item. The length of unknown components is not known, so they end the item, and
     /// the second value is `false`.
-    fn read_template(r: &mut Reader<'_>) -> Result<(Self, bool)> {
+    fn read_template(r: &mut Reader<'_>, depth: usize) -> Result<(Self, bool)> {
+        if depth > MAX_DEPTH {
+            return Err(DecodeError::Invalid("Item depth"));
+        }
         let (id, count) = (r.varint()?, r.varint()?);
         if id < 0 || id as usize >= data().items.len() {
             return Err(DecodeError::Invalid("Item-ID"));
@@ -902,14 +938,15 @@ impl ItemStack {
         for _ in 0..add {
             let kind = r.varint()?;
             let mut start = r.clone();
-            if skip_component(kind, r).is_none() {
+            if skip_component(kind, r, depth).is_none() {
                 return Ok((item, false));
             }
             let raw = start.take(start.remaining() - r.remaining())?;
             item.set_component(kind, Some(raw.to_vec()));
         }
-        for _ in 0..remove {
-            r.varint()?;
+        let remove = (0..remove).map(|_| r.varint()).collect::<Result<Vec<i32>>>()?;
+        if !remove.is_empty() {
+            item.components.get_or_insert_default().remove = remove;
         }
         Ok((item, true))
     }
@@ -1047,6 +1084,48 @@ impl ItemStack {
     }
 }
 
+/// Text of a name without its formatting
+pub fn plain_text(name: &Nbt) -> Option<String> {
+    match name {
+        Nbt::String(text) => Some(text.clone()),
+        Nbt::Compound(parts) => parts.string("text").map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn read_contents(raw: &[u8]) -> Vec<ItemStack> {
+    let mut r = Reader::new(raw);
+    let count = r.len(256).unwrap_or(0);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        match r.bool() {
+            Ok(false) => out.push(ItemStack::EMPTY),
+            Ok(true) => {
+                let Ok((item, whole)) = ItemStack::read_template(&mut r, 0) else { break };
+                out.push(item);
+                if !whole {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn write_contents(items: &[ItemStack]) -> Option<Vec<u8>> {
+    let count = items.iter().rposition(|item| !item.is_empty())? + 1;
+    let mut out = Vec::new();
+    out.varint(count as i32);
+    for item in &items[..count] {
+        out.boolean(!item.is_empty());
+        if !item.is_empty() {
+            item.write_template(&mut out);
+        }
+    }
+    Some(out)
+}
+
 /// Sides of a decorated pot in files, in the order of the network
 const SIDES: [&str; 4] = ["back", "left", "right", "front"];
 
@@ -1081,36 +1160,118 @@ fn generation_at(raw: &[u8]) -> Option<usize> {
     Some(raw.len() - r.remaining())
 }
 
-/// Moves past a component that projectiles commonly have. `None` for all others.
-fn skip_component(kind: i32, r: &mut Reader<'_>) -> Option<()> {
-    let ids = ids();
-    match kind {
-        _ if kind == ids.ghost => {
-            Nbt::read_network(r).ok()?;
-        }
-        _ if kind == ids.rocket => {
-            r.varint().ok()?;
-            for _ in 0..r.len(256).ok()? {
-                Star::read(r).ok()?;
+/// Structure of components in the network form. `v` number, `i` four bytes, `b` truth value, `s` text,
+/// `n` tag, `h` registry entry, `t` item, `e` status effect, `[…]` list, `?` only after a `true`
+const SHAPES: &[(&str, &str)] = &[
+    ("damage", "v"),
+    ("max_damage", "v"),
+    ("max_stack_size", "v"),
+    ("unbreakable", ""),
+    ("glider", ""),
+    ("custom_data", "n"),
+    ("custom_name", "n"),
+    ("item_name", "n"),
+    ("item_model", "s"),
+    ("lore", "[n]"),
+    ("rarity", "v"),
+    ("repair_cost", "v"),
+    ("tooltip_display", "b[v]"),
+    ("enchantments", "[vv]"),
+    ("stored_enchantments", "[vv]"),
+    ("enchantment_glint_override", "b"),
+    ("custom_model_data", "[i][b][s][i]"),
+    ("dyed_color", "i"),
+    ("map_color", "i"),
+    ("map_id", "v"),
+    ("map_decorations", "n"),
+    ("map_post_processing", "v"),
+    ("charged_projectiles", "[t]"),
+    ("bundle_contents", "[t]"),
+    ("container", "[?t]"),
+    ("potion_contents", "?v?i[e]?s"),
+    ("potion_duration_scale", "i"),
+    ("suspicious_stew_effects", "[vv]"),
+    ("ominous_bottle_amplifier", "v"),
+    ("writable_book_content", "[s?s]"),
+    ("written_book_content", "s?ssv[n?n]b"),
+    ("trim", "hh"),
+    ("firework_explosion", "v[i][i]bb"),
+    ("fireworks", "v[v[i][i]bb]"),
+    ("intangible_projectile", "n"),
+    ("pot_decorations", "?t?t?t?t"),
+    ("banner_patterns", "[hv]"),
+    ("base_color", "v"),
+    ("block_state", "[ss]"),
+    ("bucket_entity_data", "n"),
+    ("note_block_sound", "s"),
+    ("recipes", "n"),
+    ("container_loot", "n"),
+    ("painting/variant", "h"),
+];
+
+/// Items may be nested this deep.
+const MAX_DEPTH: usize = 8;
+
+/// Moves past a component. `None` if its structure is not known.
+fn skip_component(kind: i32, r: &mut Reader<'_>, depth: usize) -> Option<()> {
+    static KNOWN: OnceLock<Vec<(i32, &'static [u8])>> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| {
+        let id = |name: &str| data().registry_id("minecraft:data_component_type", &format!("minecraft:{name}"));
+        SHAPES.iter().filter_map(|(name, shape)| Some((id(name)?, shape.as_bytes()))).collect()
+    });
+    let (_, shape) = known.iter().find(|(id, _)| *id == kind)?;
+    walk(shape, r, depth)
+}
+
+/// Length of the first part of a structure
+fn span(shape: &[u8]) -> usize {
+    match shape[0] {
+        b'?' => 1 + span(&shape[1..]),
+        b'[' => {
+            let mut end = 1;
+            while shape[end] != b']' {
+                end += span(&shape[end..]);
             }
+            end + 1
         }
-        _ if kind == ids.custom_name || kind == ids.title => _ = Nbt::read_network(r).ok()?,
-        _ if kind == ids.potion => {
-            if r.bool().ok()? {
+        _ => 1,
+    }
+}
+
+fn walk(mut shape: &[u8], r: &mut Reader<'_>, depth: usize) -> Option<()> {
+    while let Some(first) = shape.first() {
+        let len = span(shape);
+        match first {
+            b'v' => _ = r.varint().ok()?,
+            // A 0 introduces an entry defined on the spot.
+            b'h' => _ = r.varint().ok().filter(|id| *id > 0)?,
+            b'i' => _ = r.i32().ok()?,
+            b'b' => _ = r.bool().ok()?,
+            b's' => _ = r.string(32767).ok()?,
+            b'n' => _ = Nbt::read_network(r).ok()?,
+            b't' => _ = ItemStack::read_template(r, depth + 1).ok().filter(|(_, whole)| *whole)?,
+            b'e' => {
                 r.varint().ok()?;
+                // Behind an effect there may be a weaker one that lasts longer.
+                loop {
+                    walk(b"vvbbb", r, depth)?;
+                    if !r.bool().ok()? {
+                        break;
+                    }
+                }
             }
-            if r.bool().ok()? {
-                r.i32().ok()?;
+            b'?' => {
+                if r.bool().ok()? {
+                    walk(&shape[1..len], r, depth)?;
+                }
             }
-            // Self-mixed potions are too intricate.
-            if r.varint().ok()? != 0 {
-                return None;
-            }
-            if r.bool().ok()? {
-                r.string(32767).ok()?;
+            _ => {
+                for _ in 0..r.len(MAX_COMPONENT_BYTES).ok()? {
+                    walk(&shape[1..len - 1], r, depth)?;
+                }
             }
         }
-        _ => return None,
+        shape = &shape[len..];
     }
     Some(())
 }

@@ -11,14 +11,12 @@ use serde_json::Value;
 use super::random::{Random, origin_random};
 use super::values::{Floats, Heights, Ints, between, field, flag, float, int, kind};
 use super::{HEIGHT, MIN_Y};
+use crate::dim::Dim;
 
 type Result<T> = std::result::Result<T, String>;
 
 const RANGE: i32 = 8;
 const REACH: i32 = 112;
-/// Lowest and highest block that may be carved out
-const LOWEST: i32 = MIN_Y + 1;
-const HIGHEST: i32 = MIN_Y + HEIGHT - 1 - 7;
 
 /// The game computes trigonometric functions through a table, and tunnels follow it.
 static SINE: LazyLock<Box<[f32]>> = LazyLock::new(|| (0..65_536).map(|i| (f64::from(i) / TURN).sin() as f32).collect());
@@ -138,6 +136,8 @@ fn sway(random: &mut Random, strength: f32) -> f32 {
 struct Target {
     x: i32,
     z: i32,
+    /// Lowest and highest block that may be carved out
+    limits: [i32; 2],
     mask: Mask,
 }
 
@@ -160,8 +160,8 @@ impl Target {
         let floor = |v: f64| v.floor() as i32;
         let span =
             |center: f64, min: i32| (floor(center - wide) - min - 1).max(0)..=(floor(center + wide) - min).min(15);
-        let low = (floor(y - tall) - 1).max(LOWEST);
-        let high = (floor(y + tall) + 1).min(HIGHEST);
+        let low = (floor(y - tall) - 1).max(self.limits[0]);
+        let high = (floor(y + tall) + 1).min(self.limits[1]);
         for ix in span(x, self.x) {
             let dx = (f64::from(self.x + ix) + 0.5 - x) / wide;
             for iz in span(z, self.z) {
@@ -182,8 +182,9 @@ impl Target {
 
 /// Collects everything that tunnels from the surroundings carve out in the chunk. `carvers` names
 /// the kinds possible in each origin chunk.
-pub fn carve<'c>(seed: i64, x: i32, z: i32, mut carvers: impl FnMut(i32, i32) -> &'c [Carver]) -> Mask {
-    let mut target = Target { x: x * 16, z: z * 16, mask: Mask::new() };
+pub fn carve<'c>(seed: i64, dim: Dim, x: i32, z: i32, mut carvers: impl FnMut(i32, i32) -> &'c [Carver]) -> Mask {
+    let limits = [dim.min_y() + 1, dim.roof() - 1 - 7];
+    let mut target = Target { x: x * 16, z: z * 16, limits, mask: Mask::new() };
     for sx in x - RANGE..=x + RANGE {
         for sz in z - RANGE..=z + RANGE {
             for (carver, index) in carvers(sx, sz).iter().zip(0..) {
@@ -198,7 +199,7 @@ pub fn carve<'c>(seed: i64, x: i32, z: i32, mut carvers: impl FnMut(i32, i32) ->
 }
 
 impl Carver {
-    pub fn parse(json: &Value) -> Result<Self> {
+    pub fn parse(json: &Value, dim: Dim) -> Result<Self> {
         let floats = |json: &Value, key: &str| Floats::parse(field(json, key)?);
         let shape = match kind(json)? {
             "cave" | "nether_cave" => Shape::Cave {
@@ -229,7 +230,7 @@ impl Carver {
             }
             other => return Err(format!("Unknown cave type {other}")),
         };
-        Ok(Self { probability: float(json, "probability")?, y: Heights::parse(field(json, "y")?)?, shape })
+        Ok(Self { probability: float(json, "probability")?, y: Heights::parse(field(json, "y")?, dim)?, shape })
     }
 
     fn start(&self, random: &mut Random, x: i32, z: i32, target: &mut Target) {

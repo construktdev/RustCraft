@@ -15,6 +15,7 @@ use super::proto::{Proto, RAW, RAW_SURFACE};
 use super::random::{Positional, Random};
 use super::values::{anchor, field, flag, float, int, kind, list, text};
 use super::{MAX_Y, MIN_Y, Router, SEA_LEVEL, Tables, biome_set, block_state};
+use crate::dim::Dim;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -98,6 +99,7 @@ pub struct Surface {
 
 struct Builder<'a, 'b> {
     data: &'a GameData,
+    dim: Dim,
     compiler: &'b mut Compiler<'a>,
     seeds: Positional,
     veins: Vec<Vein>,
@@ -111,7 +113,7 @@ impl<'a> Builder<'a, '_> {
         'a: 'v,
     {
         let Some(name) = json.as_str() else { return Ok(json) };
-        let entries: &'a _ = &self.data.worldgen.entries[section];
+        let entries: &'a _ = &self.compiler.rules[section];
         entries.get(rc_data::short(name)).ok_or_else(|| format!("Unknown: {section} {name}"))
     }
 
@@ -168,11 +170,11 @@ impl<'a> Builder<'a, '_> {
             }
             "vertical_gradient" => Test::Gradient {
                 seeds: self.seeds.named(text(json, "random_name")?).positional(),
-                full: anchor(field(json, "true_at_and_below")?)?,
-                none: anchor(field(json, "false_at_and_above")?)?,
+                full: anchor(field(json, "true_at_and_below")?, self.dim)?,
+                none: anchor(field(json, "false_at_and_above")?, self.dim)?,
             },
             "y_above" => Test::Height {
-                y: anchor(field(json, "anchor")?)?,
+                y: anchor(field(json, "anchor")?, self.dim)?,
                 depth: int(json, "surface_depth_multiplier")?,
                 stone: flag(json, "add_stone_depth"),
             },
@@ -376,13 +378,19 @@ impl<'a> Site<'a> {
 }
 
 impl Surface {
-    pub fn new<'a>(data: &'a GameData, compiler: &mut Compiler<'a>, seeds: Positional, rule: &Value) -> Result<Self> {
+    pub fn new<'a>(
+        data: &'a GameData,
+        dim: Dim,
+        compiler: &mut Compiler<'a>,
+        seeds: Positional,
+        rule: &Value,
+    ) -> Result<Self> {
         let mut noise = |name: &str| compiler.noise(&Value::from(format!("minecraft:{name}")));
         let [depth, secondary, band_offset] =
             [noise("surface")?, noise("surface_secondary")?, noise("clay_bands_offset")?];
         let pillars = [noise("badlands_surface")?, noise("badlands_pillar")?, noise("badlands_pillar_roof")?];
         let icebergs = [noise("iceberg_surface")?, noise("iceberg_pillar")?, noise("iceberg_pillar_roof")?];
-        let mut builder = Builder { data, compiler, seeds, veins: Vec::new(), noises: Vec::new() };
+        let mut builder = Builder { data, dim, compiler, seeds, veins: Vec::new(), noises: Vec::new() };
         let rule = builder.rule(rule)?;
         let frozen = ["minecraft:frozen_ocean", "minecraft:deep_frozen_ocean"];
         Ok(Self {
@@ -445,7 +453,7 @@ impl Surface {
                         let gap = below
                             .iter()
                             .rposition(|s| tables.data.is_air(*s) || tables.data.fluid[usize::from(*s)] != 0);
-                        ceiling = MIN_Y + gap.map_or(0, |i| i as i32 + 1);
+                        ceiling = gap.map_or(tables.dim.min_y(), |i| MIN_Y + i as i32 + 1);
                     }
                     above += 1;
                     site.enter_block(y, above, y - ceiling + 1, water);

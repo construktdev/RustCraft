@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use crate::orders::Mode;
 use rc_data::GameData;
 use rc_data::ids::PlayIn;
 use rc_protocol::buf::{DecodeError, Result};
@@ -116,6 +117,24 @@ pub enum Inbound {
         ground: bool,
     },
     SelectTrade(i32),
+    /// A slot of a crafter is locked or opened.
+    /// Entries of a command block. The flags are: note the answer, conditional, always active.
+    Order {
+        pos: BlockPos,
+        command: String,
+        mode: Mode,
+        flags: u8,
+    },
+    CartOrder {
+        entity: i32,
+        command: String,
+        track: bool,
+    },
+    SlotState {
+        slot: i32,
+        window: i32,
+        open: bool,
+    },
     /// Button in a window: recipe, enchantment, page
     Button {
         window: i32,
@@ -265,6 +284,9 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
             ground: r.bool()?,
         },
         PlayIn::SelectTrade => Inbound::SelectTrade(r.varint()?),
+        PlayIn::ContainerSlotStateChanged => {
+            Inbound::SlotState { slot: r.varint()?, window: r.varint()?, open: r.bool()? }
+        }
         PlayIn::ContainerButtonClick => Inbound::Button { window: r.varint()?, button: r.varint()? },
         PlayIn::RenameItem => Inbound::Rename(r.string(32767)?.to_owned()),
         PlayIn::SetBeacon => {
@@ -280,6 +302,14 @@ pub fn parse(data: &GameData, raw: &[u8]) -> Result<Option<Inbound>> {
         }
         PlayIn::Punch => Inbound::Swing,
         PlayIn::SetCarriedItem => Inbound::Hotbar(r.i16()?),
+        PlayIn::SetCommandBlock => {
+            let (pos, command) = (r.position()?, r.string(32767)?.to_owned());
+            let mode = Mode::by_id(r.varint()?).ok_or(DecodeError::Invalid("Command block mode"))?;
+            Inbound::Order { pos, command, mode, flags: r.u8()? }
+        }
+        PlayIn::SetCommandMinecart => {
+            Inbound::CartOrder { entity: r.varint()?, command: r.string(32767)?.to_owned(), track: r.bool()? }
+        }
         PlayIn::SetCreativeModeSlot => Inbound::Creative { slot: r.i16()?, item: ItemStack::read_delimited(r)? },
         PlayIn::SignUpdate => {
             let pos = r.position()?;

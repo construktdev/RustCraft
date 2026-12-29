@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use super::random::Random;
-use super::{MAX_Y, MIN_Y, SEA_LEVEL};
+use crate::dim::Dim;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -256,19 +256,19 @@ impl Floats {
 }
 
 /// Height specification, relative to zero, the bottom, the top or sea level.
-pub fn anchor(json: &Value) -> Result<i32> {
+pub fn anchor(json: &Value, dim: Dim) -> Result<i32> {
     if let Some(value) = json.as_i64() {
         return Ok(value as i32);
     }
-    let known: [(&str, fn(i32) -> i32); 4] = [
-        ("absolute", |v| v),
-        ("above_bottom", |v| MIN_Y + v),
-        ("below_top", |v| MAX_Y - 1 - v),
-        ("relative_to_sea_level", |v| SEA_LEVEL + v),
+    let known: [(&str, i32, i32); 4] = [
+        ("absolute", 0, 1),
+        ("above_bottom", dim.min_y(), 1),
+        ("below_top", dim.roof() - 1, -1),
+        ("relative_to_sea_level", dim.sea_level(), 1),
     ];
     known
         .iter()
-        .find_map(|(key, resolve)| json[key].as_i64().map(|v| resolve(v as i32)))
+        .find_map(|(key, base, sign)| json[key].as_i64().map(|v| base + sign * v as i32))
         .ok_or_else(|| format!("Unknown height {json}"))
 }
 
@@ -283,18 +283,19 @@ pub enum Heights {
 }
 
 impl Heights {
-    pub fn parse(json: &Value) -> Result<Self> {
+    pub fn parse(json: &Value, dim: Dim) -> Result<Self> {
         if json.get("type").is_none() {
-            return anchor(json).map(Self::Const);
+            return anchor(json, dim).map(Self::Const);
         }
         let kind = kind(json)?;
         if kind == "constant" {
-            return anchor(field(json, "value")?).map(Self::Const);
+            return anchor(field(json, "value")?, dim).map(Self::Const);
         }
         if kind == "weighted_list" {
-            return Weighted::parse(list(json, "distribution")?, Self::parse).map(Self::Weighted);
+            return Weighted::parse(list(json, "distribution")?, |json| Self::parse(json, dim)).map(Self::Weighted);
         }
-        let (min, max) = (anchor(field(json, "min_inclusive")?)?, anchor(field(json, "max_inclusive")?)?);
+        let [min, max] = ["min_inclusive", "max_inclusive"].map(|key| anchor(field(json, key)?, dim));
+        let (min, max) = (min?, max?);
         let inner = int_or(json, "inner", 1);
         Ok(match kind {
             "uniform" => Self::Uniform(min, max),
@@ -349,8 +350,9 @@ mod tests {
 
     #[test]
     fn anchors_refer_to_the_world_limits() {
-        assert_eq!(anchor(&json!({"above_bottom": 8})), Ok(-56));
-        assert_eq!(anchor(&json!({"below_top": 0})), Ok(319));
-        assert!(anchor(&json!({"beside": 1})).is_err());
+        assert_eq!(anchor(&json!({"above_bottom": 8}), Dim::Overworld), Ok(-56));
+        assert_eq!(anchor(&json!({"below_top": 0}), Dim::Overworld), Ok(319));
+        assert_eq!(anchor(&json!({"below_top": 4}), Dim::Nether), Ok(123));
+        assert!(anchor(&json!({"beside": 1}), Dim::Overworld).is_err());
     }
 }

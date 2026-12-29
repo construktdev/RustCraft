@@ -3,12 +3,13 @@
 use rc_data::GameData;
 use rc_protocol::BlockPos;
 
+use crate::combat::Blame;
 use crate::entity::{Entity, Kind};
 use crate::mobs::block_at;
 use crate::motion::Aabb;
 use crate::props::{Load, Prop};
 use crate::server::Server;
-use crate::world::World;
+use crate::world::{World, around};
 
 /// Course of a rail: both ends as seen from the center of its block
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,7 +99,8 @@ impl World {
             .collect()
     }
 
-    fn aligned(&self, pos: BlockPos, state: u16) -> u16 {
+    /// Shape of a rail that fits its neighbors. Where three meet, a signal switches it over.
+    fn aligned(&self, pos: BlockPos, state: u16, powered: bool) -> u16 {
         let joints = self.joints(pos);
         let rise = |side: [i32; 3]| joints.iter().find(|(s, _)| *s == side).map(|(_, y)| *y);
         let [n, s, w, e] = [NORTH, SOUTH, WEST, EAST].map(rise);
@@ -115,10 +117,18 @@ impl World {
                     "north_south"
                 }
             }
-            (true, true) if s.is_some() && e.is_some() => "south_east",
-            (true, true) if s.is_some() && w.is_some() => "south_west",
-            (true, true) if n.is_some() && w.is_some() => "north_west",
-            (true, true) => "north_east",
+            (true, true) => {
+                let mut bends = [
+                    ("south_east", s.is_some() && e.is_some()),
+                    ("south_west", s.is_some() && w.is_some()),
+                    ("north_east", n.is_some() && e.is_some()),
+                    ("north_west", n.is_some() && w.is_some()),
+                ];
+                if powered {
+                    bends.reverse();
+                }
+                bends.iter().find(|(_, fits)| *fits).map_or(own, |(name, _)| name)
+            }
         };
         if name == "north_south" {
             name = if n == Some(1) {
@@ -140,18 +150,30 @@ impl World {
         self.data.with(state, "shape", name)
     }
 
+    /// A signal changes the course of a rail where three others meet.
+    pub fn switch_rail(&mut self, pos: BlockPos, state: u16) {
+        if self.joints(pos).len() != 3 {
+            return;
+        }
+        let powered = self.powered(pos);
+        let beside = |at: BlockPos| self.data.has(self.block(at), rc_data::state_flags::SIGNAL);
+        if powered || around(pos).into_iter().any(beside) || state == self.aligned(pos, state, true) {
+            self.join_rails(pos);
+        }
+    }
+
     /// Joins a freshly laid rail with its neighbors.
     pub fn join_rails(&mut self, pos: BlockPos) {
         let state = self.block(pos);
         if shape(self.data, state).is_none() {
             return;
         }
-        let next = self.aligned(pos, state);
+        let next = self.aligned(pos, state, self.powered(pos));
         self.set(pos, next);
         for side in [NORTH, SOUTH, WEST, EAST] {
             let Some(rail) = self.rail_near(pos.offset(side[0], 0, side[2])) else { continue };
             if self.leads_to(pos, rail) && !self.leads_to(rail, pos) {
-                let state = self.aligned(rail, self.block(rail));
+                let state = self.aligned(rail, self.block(rail), self.powered(rail));
                 self.set(rail, state);
             }
         }
@@ -194,7 +216,7 @@ impl Server {
                 let speed = entity.velocity[0].hypot(entity.velocity[2]).min(5.0);
                 let power = 4.0 + self.rng.f64() * 1.5 * speed;
                 self.unload(entity);
-                self.blast(entity.pos, power as f32, None, true, None);
+                self.blast(entity.pos, power as f32, Blame::Nobody, true, false);
                 return false;
             }
         }
@@ -205,7 +227,11 @@ impl Server {
         entity.velocity[1] -= if wet { 0.005 } else { 0.04 };
         let top = if wet { 0.2 } else { 0.4 } * if load == Load::Furnace { 0.5 } else { 1.0 };
         if let Some((block, shape)) = self.track(entity.pos) {
+            let rail = self.world.block(block);
             self.roll(entity, block, shape, top, wet, push, load);
+            if self.data.block(rail).short_name() == "activator_rail" {
+                self.activate_cart(entity, self.world.flag(rail, "powered"));
+            }
         } else {
             for axis in [0, 2] {
                 entity.velocity[axis] = entity.velocity[axis].clamp(-top, top);
@@ -229,8 +255,10 @@ impl Server {
         self.rehome(index, entity);
         self.carry(entity);
         self.relay_prop(entity, false);
-        if load == Load::Hopper && entity.age.is_multiple_of(4) {
-            self.gather(entity);
+        if load == Load::Hopper
+            && matches!(&entity.kind, Kind::Prop(prop) if matches!(&**prop, Prop::Cart(cart) if !cart.locked))
+        {
+            self.hungry.push(index);
         }
         true
     }
@@ -371,37 +399,6 @@ impl Server {
                 let push = (1.0 / far).min(1.0) * strength;
                 entity.velocity[0] += dx / far * push;
                 entity.velocity[2] += dz / far * push;
-            }
-        }
-    }
-
-    /// A hopper on wheels collects what lies around.
-    fn gather(&mut self, entity: &mut Entity) {
-        let area = entity.body().grown([0.25, 0.0, 0.25]);
-        for index in self.tracker.entities(entity.cell).to_vec() {
-            let Some(found) = self.entities.get_mut(index) else { continue };
-            if !found.body().touches(&area) {
-                continue;
-            }
-            let Kind::Item { stack, .. } = &mut found.kind else { continue };
-            let Kind::Prop(prop) = &mut entity.kind else { return };
-            let Prop::Cart(cart) = &mut **prop else { return };
-            let before = stack.count;
-            for fill in [true, false] {
-                for slot in cart.items.iter_mut().filter(|slot| slot.is_empty() != fill) {
-                    if !stack.is_empty() {
-                        slot.absorb(stack, 64);
-                    }
-                }
-            }
-            let (left, cell, meta) = (stack.count, found.cell, found.metadata());
-            if left == 0 {
-                self.remove_entity(index);
-            } else if left != before {
-                self.tracker.emit(cell, &meta);
-            }
-            if left != before {
-                self.world.touch(entity.cell);
             }
         }
     }

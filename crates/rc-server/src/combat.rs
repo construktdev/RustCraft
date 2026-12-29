@@ -1,7 +1,8 @@
 //! Combat, damage, death and explosions.
 
+use rc_data::state_flags;
 use rc_protocol::{BlockPos, Text};
-use rc_world::{ChunkPos, ItemStack};
+use rc_world::{ChunkPos, Dim, ItemStack};
 use rustc_hash::FxHashSet;
 
 use crate::boss;
@@ -17,6 +18,7 @@ use crate::play::Aim;
 use crate::player::{GameMode, MAX_HEALTH, Player};
 use crate::server::Server;
 use crate::spears::sharpness;
+use crate::vibrations::frequency;
 use crate::world::Pid;
 
 /// Bonus on the reach of attacks, since both players keep moving
@@ -38,6 +40,15 @@ const PRICKED: [&str; 7] = ["player_attack", "mob_attack", "mace_smash", "spear"
 pub enum Mark {
     Player(Pid),
     Mob(usize),
+}
+
+/// Who or what is behind an explosion
+pub enum Blame {
+    Nobody,
+    Player(String),
+    Mob(Foe),
+    /// A bed or respawn anchor in the wrong dimension
+    Place,
 }
 
 impl Server {
@@ -89,6 +100,12 @@ impl Server {
                 let Some(entity) = self.entities.get(index) else { return };
                 let Kind::Mob(mob) = &entity.kind else {
                     let reach = if me.mode == GameMode::Creative { 5.0 } else { 3.0 } + REACH_TOLERANCE;
+                    let within = me.present() && entity.body().grown([0.4; 3]).distance(me.eyes()) <= reach;
+                    if within && me.mode != GameMode::Spectator && self.deflect(pid, index) {
+                        return;
+                    }
+                    let Some(entity) = self.entities.get(index) else { return };
+                    let me = &self.players[pid];
                     let near = me.present() && me.mode.may_build() && entity.body().distance(me.eyes()) <= reach;
                     if near && matches!(entity.kind, Kind::Prop(_)) {
                         let force = 1.0 + self.data.item(me.hand(false).id).attack_damage;
@@ -335,7 +352,7 @@ impl Server {
     }
 
     /// Netherite armor makes it harder to push someone.
-    fn steadiness(&self, player: &Player) -> f64 {
+    pub fn steadiness(&self, player: &Player) -> f64 {
         let armor = player.items[ARMOR..ARMOR + 4].iter();
         let heavy =
             armor.filter(|i| !i.is_empty() && self.data.item(i.id).short_name().starts_with("netherite")).count();
@@ -383,7 +400,7 @@ impl Server {
     }
 
     /// Does the shield block an attack from this direction?
-    fn shielded(&self, pid: Pid, from: [f64; 3]) -> bool {
+    pub fn shielded(&self, pid: Pid, from: [f64; 3]) -> bool {
         let player = &self.players[pid];
         let Some((since, _)) = player.blocking else { return false };
         if self.world.tick < since + 5 {
@@ -437,6 +454,7 @@ impl Server {
             return false;
         }
 
+        self.world.vibrate(self.players[pid].pos, frequency::DAMAGE, true);
         let resistible = !absolute && !is("bypasses_effects") && !is("bypasses_resistance");
         let enchanted = !absolute && !is("bypasses_effects") && !is("bypasses_enchantments");
         let breach = if is("is_player_attack") { self.breach(attacker) } else { 0.0 };
@@ -558,6 +576,11 @@ impl Server {
     fn death_message(&self, pid: Pid, kind: &str, attacker: Option<Pid>, foe: Option<Foe>) -> Text {
         let player = &self.players[pid];
         let name = |name: &str| Text::new(name);
+        if kind == "bad_respawn_point" {
+            let link = Text::translate("death.attack.badRespawnPoint.link", Vec::new());
+            let link = Text::new("[").push(link).push(Text::new("]"));
+            return Text::translate("death.attack.badRespawnPoint.message", vec![name(player.name()), link]);
+        }
         let id = self.data.damage.get(self.damage_type(kind) as usize).map_or("generic", |(message, _)| message);
         if let Some(killer) = attacker.and_then(|a| self.players.get(a)) {
             return Text::translate(&format!("death.attack.{id}"), vec![name(player.name()), name(killer.name())]);
@@ -581,6 +604,7 @@ impl Server {
 
     fn die(&mut self, pid: Pid, kind: &str, attacker: Option<Pid>, foe: Option<Foe>) {
         let message = self.death_message(pid, kind, attacker, foe);
+        self.world.vibrate(self.players[pid].pos, frequency::DIE, true);
         let player = &mut self.players[pid];
         player.dead = Some(self.world.tick);
         player.health = 0.0;
@@ -608,6 +632,11 @@ impl Server {
             self.tracker.emit(cell, &packets::entity_event(entity, 3));
         }
         self.tracker.emit_from(&mut self.players, pid, &metadata);
+        let name = self.players[pid].name().to_owned();
+        self.board.tally(&name, "deathCount");
+        if let Some(killer) = attacker.filter(|killer| *killer != pid) {
+            self.count_kill(killer, true);
+        }
         let killer = attacker.and_then(|a| self.players.get(a)).map(|a| a.name().to_owned());
         let blamed = killer.or(foe.map(|foe| foe.name.to_owned())).map(|name| format!(", opponent: {name}"));
         info!("{} died ({kind}{})", self.players[pid].name(), blamed.unwrap_or_default());
@@ -643,10 +672,27 @@ impl Server {
         if player.alive() {
             return;
         }
-        let bed = player.respawn;
-        let pos = self.spawn_position(bed);
+        let from = player.dim;
+        let choice = (player.respawn, player.respawn_dim);
+        if let (Some(bed), dim) = choice
+            && self.has_dim(dim)
+            && !self.visit(dim, |server| server.world.gather(bed, 2))
+        {
+            self.players[pid].reviving = true;
+            return;
+        }
+        let player = &mut self.players[pid];
+        player.reviving = false;
+        let player = &self.players[pid];
+        let bed = player.respawn.filter(|_| self.has_dim(player.respawn_dim));
+        let home = bed.map_or(Dim::Overworld, |_| player.respawn_dim);
+        let (found, lost) = self.visit(home, |server| {
+            let found = bed.and_then(|bed| server.revival(bed));
+            (found, bed.is_some() && found.is_none())
+        });
+        let home = if found.is_some() { home } else { Dim::Overworld };
+        let pos = found.unwrap_or_else(|| self.visit(home, |server| server.spawn_position(None)));
         let yaw = self.level.spawn_yaw;
-        let lost = bed.is_some_and(|bed| self.beside_bed(bed).is_none() && self.world.is_loaded(ChunkPos::of(bed)));
         let hardcore = self.level.hardcore;
         let player = &mut self.players[pid];
         player.dead = None;
@@ -661,11 +707,15 @@ impl Server {
             player.respawn = None;
             player.message(Text::translate("block.minecraft.spawn.not_valid", Vec::new()));
         }
-        self.send_respawn(pid);
-        self.teleport(pid, pos, yaw, 0.0);
-        let abilities = self.players[pid].abilities();
-        self.players[pid].out.send(abilities);
-        self.refresh_player(pid);
+        if home == from {
+            self.send_respawn(pid, false);
+            self.teleport(pid, pos, yaw, 0.0);
+            let abilities = self.players[pid].abilities();
+            self.players[pid].out.send(abilities);
+            self.refresh_player(pid);
+        } else {
+            self.journey(pid, home, pos, yaw, 0.0);
+        }
         if hardcore {
             let mut packet = packets::info_update(4, 1);
             rc_protocol::Write::uuid(&mut packet, self.players[pid].profile.id);
@@ -721,18 +771,29 @@ impl Server {
 
     /// Blasts away blocks and injures everything nearby.
     pub fn explode(&mut self, center: [f64; 3], power: f32, owner: Option<String>) {
-        self.blast(center, power, owner, true, None);
+        self.blast(center, power, owner.map_or(Blame::Nobody, Blame::Player), true, false);
     }
 
-    /// Like [`Self::explode`]. Without `breaks` all blocks stay intact.
-    pub fn blast(&mut self, center: [f64; 3], power: f32, owner: Option<String>, breaks: bool, foe: Option<Foe>) {
-        let mut blocks = if breaks { self.blast_area(center, power) } else { Vec::new() };
+    /// Like [`Self::explode`]. Without `breaks` all blocks stay intact, with `fire` some of it burns afterwards.
+    pub fn blast(&mut self, center: [f64; 3], power: f32, blame: Blame, breaks: bool, fire: bool) {
+        let (owner, foe) = match &blame {
+            Blame::Player(name) => (Some(name.clone()), None),
+            Blame::Mob(foe) => (None, Some(*foe)),
+            Blame::Nobody | Blame::Place => (None, None),
+        };
+        let kind = match blame {
+            Blame::Nobody => "explosion",
+            Blame::Player(_) | Blame::Mob(_) => "player_explosion",
+            Blame::Place => "bad_respawn_point",
+        };
+        self.world.vibrate(center, frequency::DIE, owner.is_some());
+        let mut blocks = if breaks || fire { self.blast_area(center, power) } else { Vec::new() };
         // Random order, so that the loot is spread evenly.
         for i in (1..blocks.len()).rev() {
             blocks.swap(i, self.rng.below(i as u32 + 1) as usize);
         }
-        self.hit_by_blast(center, power, owner.as_deref(), foe, None);
-        for pos in blocks {
+        self.hit_by_blast(center, power, (owner.as_deref(), foe, kind), None);
+        for pos in blocks.iter().copied().filter(|_| breaks) {
             let state = self.world.block(pos);
             if self.data.block(state).short_name() == "tnt" {
                 self.world.place(pos, 0);
@@ -743,6 +804,12 @@ impl Server {
             self.world.drop_loot(pos, state, &ItemStack::EMPTY, &mut self.rng);
             self.world.spill(pos);
             self.world.place(pos, 0);
+        }
+        for pos in blocks.into_iter().filter(|_| fire) {
+            let ground = self.world.block(pos.offset(0, -1, 0));
+            if self.data.has(ground, state_flags::FULL_OPAQUE) && self.rng.below(3) == 0 {
+                self.world.kindle(pos, &mut self.rng);
+            }
         }
     }
 
@@ -785,17 +852,26 @@ impl Server {
 
     /// Fraction of the body that is freely visible from the center.
     fn exposure(&self, center: [f64; 3], body: Aabb) -> f64 {
-        let steps = [2.0, 3.0, 2.0];
+        let size: [f64; 3] = std::array::from_fn(|a| body.max[a] - body.min[a]);
+        let step = size.map(|s| 1.0 / (s * 2.0 + 1.0));
+        let count = step.map(|s| (1.0 / s).floor() as i32);
+        // The grid is centered, except for the height.
+        let start = [0, 1, 2].map(|a| {
+            let margin = (1.0 - f64::from(count[a]) * step[a]) / 2.0;
+            body.min[a] + if a == 1 { 0.0 } else { margin }
+        });
         let (mut open, mut total) = (0, 0);
-        for i in 0..18 {
-            let share = [i % 3, i / 9 * 2, i / 3 % 3].map(f64::from);
-            let point: [f64; 3] =
-                std::array::from_fn(|a| body.min[a] + (body.max[a] - body.min[a]) * (share[a] / steps[a]).min(1.0));
-            let delta: [f64; 3] = std::array::from_fn(|a| point[a] - center[a]);
+        for (x, y, z) in
+            (0..=count[0]).flat_map(|x| (0..=count[1]).flat_map(move |y| (0..=count[2]).map(move |z| (x, y, z))))
+        {
+            let share = [x, y, z].map(f64::from);
+            // Seen from the body, so that the ground it stands on does not cover it.
+            let point: [f64; 3] = std::array::from_fn(|a| start[a] + size[a] * share[a] * step[a]);
+            let delta: [f64; 3] = std::array::from_fn(|a| center[a] - point[a]);
             let distance = delta.iter().map(|d| d * d).sum::<f64>().sqrt();
             total += 1;
             let blocked = distance > 1e-6
-                && self.world.raycast(center, delta.map(|d| d / distance), distance, Aim::Solid).is_some();
+                && self.world.raycast(point, delta.map(|d| d / distance), distance, Aim::Solid).is_some();
             open += i32::from(!blocked);
         }
         f64::from(open) / f64::from(total)
@@ -803,10 +879,16 @@ impl Server {
 
     /// A gust of wind: it pushes everyone away but hurts nobody.
     pub fn blow(&mut self, center: [f64; 3], power: f32, force: f64) {
-        self.hit_by_blast(center, power, None, None, Some(force));
+        self.hit_by_blast(center, power, (None, None, "explosion"), Some(force));
     }
 
-    fn hit_by_blast(&mut self, center: [f64; 3], power: f32, owner: Option<&str>, foe: Option<Foe>, wind: Option<f64>) {
+    fn hit_by_blast(
+        &mut self,
+        center: [f64; 3],
+        power: f32,
+        (owner, foe, kind): (Option<&str>, Option<Foe>, &str),
+        wind: Option<f64>,
+    ) {
         let force = wind.unwrap_or(1.0);
         let reach = f64::from(power) * 2.0;
         let impact = |body: Aabb, pos: [f64; 3], server: &Self| -> f64 {
@@ -828,7 +910,9 @@ impl Server {
             }
             if matches!(entity.kind, Kind::Item { .. }) && wind.is_none() {
                 if damage(strength) >= 5.0 {
+                    let entity = entity.clone();
                     self.remove_entity(index);
+                    self.unpack_item(&entity);
                 }
                 continue;
             }
@@ -861,11 +945,10 @@ impl Server {
             let length = away.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
             let flying = player.flying;
             let force = force * (1.0 - 0.15 * f64::from(player.plated("blast_protection"))).max(0.0);
-            let kind = if owner.is_some() || foe.is_some() { "player_explosion" } else { "explosion" };
             // Whoever blows themselves up was not killed "by" an attacker.
             let other = blame.filter(|b| *b != pid);
             let harm = damage(strength);
-            let harm = if foe.is_some() { self.scaled(harm) } else { harm };
+            let harm = if foe.is_some() || kind == "bad_respawn_point" { self.scaled(harm) } else { harm };
             if wind.is_none() {
                 self.hurt_by(pid, kind, harm, None, foe);
             }
@@ -880,7 +963,7 @@ impl Server {
         }
         let far = 64.0 * 64.0;
         let near = |p: &Player| (0..3).map(|i| (p.pos[i] - center[i]).powi(2)).sum::<f64>() < far;
-        for (pid, player) in self.players.iter_mut().filter(|(_, p)| near(p)) {
+        for (pid, player) in self.players.locals_mut().filter(|(_, p)| near(p)) {
             let knock = pushed.iter().find(|(p, _)| *p == pid).map(|(_, v)| *v);
             if let Some(knock) = knock {
                 player.budget += 20.0 * knock.iter().map(|v| v.abs()).sum::<f64>();
@@ -897,7 +980,7 @@ fn plunge(height: f64, density: i32) -> f32 {
 }
 
 /// Points a level needs to reach the next.
-fn level_cost(level: i32) -> i32 {
+pub fn level_cost(level: i32) -> i32 {
     match level {
         30.. => 112 + (level - 30) * 9,
         15.. => 37 + (level - 15) * 5,

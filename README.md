@@ -9,8 +9,8 @@ administration features you know from there. Players connect with the unmodified
 RustCraft is written from scratch based on the publicly documented network protocol. It contains no code and no game
 files from Mojang or PaperMC and is not affiliated with either.
 
-> **Up front:** The focus is on building, survival and player versus player in the Overworld. There is no redstone,
-> Nether or End, and Bukkit or Paper plugins (`.jar`) do not run here.
+> **Up front:** The focus is on building, survival and player versus player in the Overworld and the Nether,
+> including redstone. There is no End, and Bukkit or Paper plugins (`.jar`) do not run here.
 > Everything else is listed under [Limitations](#limitations).
 
 ## Quick start
@@ -48,17 +48,18 @@ If you open the server to others, the
 | Area | Scope |
 |---|---|
 | **World** | Vanilla seeds: the same seed gives the same Overworld as in the game, including biomes, caves, ores, plants and structures such as villages, mineshafts, strongholds, ocean monuments and woodland mansions; flat worlds; sky and block light; storage in the game's region format |
-| **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, ender dragon (through `/summon`), elder guardian and evoker |
+| **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, ender dragon (through `/summon`), elder guardian and evoker; monsters that charge with spears, on foot or mounted |
 | **Maps** | Drawing while held, with players, banners and item frames as markers; enlarging, locking and copying in the cartography table or crafting grid; explorer maps from chests and cartographers that lead to the real structure; `/locate` |
-| **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, boats and rafts, also with a chest, armor stands, item frames and paintings; carts and stands also appear in generated structures |
+| **Redstone** | Wire, torches with burnout, repeaters with locking, comparators, observers, pistons with slime and honey, quasi-connectivity and short pulses, dispensers with their special behaviors, droppers, hoppers, crafters, note blocks, jukeboxes, lamps, copper bulbs, targets, daylight detectors, tripwires, pressure plates, trapped chests, lightning rods, sculk sensors, shelves, all rails and the hopper and TNT minecarts; command blocks (impulse, repeating, chain, conditional) and their minecart |
+| **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, boats and rafts, also with a chest or on a leash, armor stands, item frames and paintings; carts and stands also appear in generated structures |
 | **Survival** | Mining with tools and enchantments, loot tables, hunger, healing, fall damage, drowning, fire, lava, beds, death and respawning, experience |
-| **Crafting** | 1185 crafting recipes and all with rules of their own, such as dyeing, repairing, fireworks, tipped arrows and copying banners or books; crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes |
+| **Crafting** | 1185 crafting recipes and all with rules of their own, such as dyeing, repairing, fireworks, tipped arrows and copying banners or books; crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes that keep their contents and name as an item |
 | **Workstations** | Stonecutter, smithing table with armor trims, loom, anvil, grindstone, enchanting table with bookshelves, brewing stand, beacon, lectern with books, cauldron; each one gives a villager its profession |
 | **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, crossbows, tridents with all their enchantments, maces with smash attacks, spears with jab, charge and lunge, snowballs, ender pearls, wind charges, splash and lingering potions, totem of undying, TNT |
 | **Flying and fishing** | Elytra with firework rockets, colorful fireworks, fishing rods with the catch of the game including treasure in open water |
 | **Effects** | Status effects from food, potions, arrows and `/effect`, including their modifiers |
-| **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, time of day, weather |
-| **Administration** | 43 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
+| **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, aging copper, bubble columns, time of day, weather, thunderstorms with lightning that seeks out rods, sets fires and transforms creatures |
+| **Administration** | 47 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
 | **Protection** | Movement checks (speed, flying, through walls), reach checks, anti-xray, packet, connection and chat limits |
 | **Network** | Encrypted login with a Microsoft account, compression, Velocity forwarding |
 
@@ -72,8 +73,9 @@ If you open the server to others, the
   are kept and only rebuilt after a change.
 - **Copy only when needed.** For saving, the background threads receive a snapshot without the world being paused or
   duplicated.
-- **Memory goes back.** Buffers, generator caches and maps nobody looks at are freed after a while. Without players, a
-  freshly started server settles at about 70 MiB.
+- **Memory goes back.** Buffers, generator caches and maps nobody looks at are freed after a while. Chunks the
+  generator has begun but not finished wait in packed form. Without players, a freshly started server settles at about
+  55 MiB.
 - **Metered chunks.** Each client receives as many chunks as it reports it can process.
 
 ### Measurements
@@ -82,14 +84,15 @@ A tick may take at most 50 ms for the game to run at 20 TPS. In all cases it was
 
 | Test clients | Mobs and other entities | Average tick | 95% below | Maximum | Memory |
 |---|---:|---:|---:|---:|---:|
-| 300 milling about in a small area | 456 | 4.44 ms | 6.08 ms | 8.28 ms | 247 MiB |
-| 100 flying into new terrain | 960 | 11.00 ms | 15.39 ms | 18.40 ms | 290 MiB |
+| 300 milling about in a small area | 601 | 4.15 ms | 5.16 ms | 12.80 ms | 205 MiB |
+| 100 flying into new terrain | 1030 | 10.50 ms | 12.70 ms | 15.93 ms | 342 MiB |
 
 View distance was 10. In the second case, the median join took 0.6 seconds until the full view was in place.
 
 Measured on a Ryzen 5 7500F with 32 GB running Windows 11. Server and test clients ran on the same machine, with no real
-network involved. I have not measured a comparison with Paper. It would also be skewed, because Paper computes redstone,
-the full behavior of mobs and much more that is missing here.
+network involved. I have not measured a comparison with Paper. It would also be skewed, because Paper computes the full
+behavior of mobs and much more that is missing here. Memory is the highest value of three samples; short
+peaks were up to 40 MiB higher.
 
 To measure it yourself, with a test server on the same machine using `online-mode=false`, `gamemode=creative` and
 `max-players=300`:
@@ -107,13 +110,18 @@ unknown entries are left untouched.
 
 **`server.properties`** contains the usual: `server-ip`, `server-port`, `motd`, `max-players`, `online-mode`,
 `white-list`, `level-name`, `level-seed`, `level-type` (`normal` or `flat`), `generator-settings` (layers and biome of
-the flat world, such as `bedrock,2*dirt,grass_block;plains`), `generate-structures`, `gamemode`, `difficulty`, `hardcore`, `pvp`,
-`spawn-protection`, `view-distance`, `simulation-distance`, `player-idle-timeout`, `enable-rcon` and more. World settings
+the flat world, such as `bedrock,2*dirt,grass_block;plains`), `generate-structures`, `allow-nether`, `gamemode`, `difficulty`, `hardcore`, `pvp`,
+`spawn-protection`, `view-distance`, `simulation-distance`, `player-idle-timeout`, `enable-command-block`, `enable-rcon` and more. World settings
 such as `level-seed`, `generate-structures`, `difficulty` and `hardcore` only apply when the world is created; after that, what is stored in the
 world counts.
 
 Without `server-ip`, the server accepts players on all of the machine's addresses, over IPv4 and IPv6. Separate multiple
 addresses with commas. A `server-icon.png` of 64 by 64 pixels in the server folder appears in the server list.
+
+**Command blocks** are off by default. Turn them on with `enable-command-block=true` and restart. They run with
+permission level 2, so they cannot use `op`, `ban` or `stop`. Only operators in creative mode can place, edit and remove
+them. The game rule `command_blocks_work` pauses them while the server is running, and `command_block_output` decides
+whether operators see their answers in chat.
 
 **`rustcraft.toml`** contains everything beyond that:
 
@@ -140,14 +148,28 @@ internet.
 
 `/help` lists everything you are allowed to use.
 
-- **Everyone:** `help`, `list`, `tps`, `version`, `plugins`, `spawn`, `me`, `msg`
-- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `summon`, `event`, `say`, `title`, `time`,
+- **Everyone:** `help`, `list`, `tps`, `version`, `plugins`, `spawn`, `me`, `msg`, `trigger`
+- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `summon`, `execute`, `scoreboard`, `tag`, `event`, `say`, `title`, `time`,
   `weather`, `difficulty`, `gamerule`, `seed`, `setblock`, `fill`, `setworldspawn`, `spawnpoint`, `mspt`
 - **Level 3:** `kick`, `ban`, `ban-ip`, `pardon`, `pardon-ip`, `banlist`, `whitelist`, `op`, `deop`, `reload`
 - **Level 4:** `save-all`, `stop`
 
 `/event raid|patrol|trader|stop [player] [level]` sends raiders, a patrol or a wandering trader right away. The game rules
 `raids`, `spawn_patrols` and `spawn_wandering_traders` turn off the visits that come on their own.
+
+Players can be chosen by name or with `@a`, `@p`, `@r`, `@s`, for `kill`, `tp` and `execute` also entities with `@e` and
+`@n`. Selectors take
+`distance`, `x`, `y`, `z`, `dx`, `dy`, `dz`, `limit`, `sort`, `type`, `name`, `tag`, `scores`, `gamemode` and `level`, without spaces:
+`/kill @e[type=zombie,distance=..10]`. Positions may be relative with `~` or follow the view direction with `^`.
+
+`/execute` runs a command as others (`as`, `on`, `summon`), elsewhere (`at`, `positioned`, `align`, `facing`, `rotated`,
+`anchored`) or only under a condition (`if`, `unless` with `block`, `blocks`, `entity`, `biome`, `loaded`, `dimension`, `score`):
+`/execute as @a at @s if block ~ ~-1 ~ gold_block run effect give @s speed`. The rights remain those of whoever gave the
+command.
+
+`/scoreboard` keeps scores for players, entities and made-up names and displays them in the sidebar, in the player list or
+below names. Possible criteria are `dummy`, `trigger`, `deathCount`, `playerKillCount`, `totalKillCount`, `health`, `food`,
+`air`, `armor`, `xp` and `level`. `/execute store result score <who> <objective> run …` saves the result of a command.
 
 Potions are available with `/give @s splash_potion[potion_contents=strong_healing]`.
 
@@ -202,11 +224,12 @@ server folder and enter its name as `level-name`. **Work with a copy of the worl
 
 - The server adopts the seed, game rules, time, weather, difficulty and spawn point. Anything it does not recognize, such
   as the recipe book, is written back unchanged.
-- The game keeps mobs, the Nether and the End in separate files. RustCraft neither loads nor touches them, so existing
-  animals and villagers do not appear.
+- The Nether of the world is continued as well. With `allow-nether=false` it stays untouched and portals lead nowhere.
+- The game keeps mobs and the End in separate files. RustCraft neither loads nor touches them, so existing animals and
+  villagers do not appear.
 - New chunks continue the terrain of worlds generated with 26.3 seamlessly. Next to chunks from other versions, or from
   RustCraft versions before vanilla seeds were supported, a visible border remains.
-- Players who were in the Nether or the End appear at the spawn point.
+- Players who were in the End appear at the spawn point.
 - Worlds from before 26.1 have a different layout. Open them once with Minecraft 26.3, which converts them. Until then
   RustCraft rejects them, as it does worlds from newer versions.
 
@@ -349,17 +372,20 @@ git push origin v0.1.0
   never lands.
 - **Chest contents** come from the game's loot tables and are fixed by the seed, but individual rolls differ from the
   game.
-- **No redstone.** Levers, buttons and doors can be operated by hand but do not switch anything. Hoppers, dispensers and
-  droppers store items but do not move them. Pistons stay still.
-- **Overworld only.** Portals lead nowhere.
+- **Redstone gaps:** sculk shriekers do not summon a warden, and big dripleaves do not tilt.
+- **Commands:** there are no teams, functions or data storage. `/execute` can only `store` into scores and lacks the
+  conditions `data`, `items`, `predicate` and `function`. Blocks and items cannot be given with data (`{…}`).
+- **Scoreboards:** criteria based on statistics, such as `minecraft.mined:…`, and number formats are missing.
+- **No End.** Strongholds exist, but their portals lead nowhere.
+- **Nether gaps:** it stands still while no player is in it. Entity selectors such as `@e`, and the world functions of
+  scripts and plugins, only reach the dimension they run in. Piglins do not open doors, and mobs do not suffer from the
+  wither effect.
 - **Workstations:** the enchanting table follows the rules of the game but rolls its own offers. Rain and dripstone do
   not fill cauldrons.
-- **Decorative only:** campfire, flower pot, sponge, note block, jukebox, chiseled bookshelf, respawn anchor and beehive.
-- **Boats** cannot be leashed and ignore bubble columns.
-- **Lightning** only comes from tridents and `/summon`, not from thunderstorms. It hurts and ignites creatures, but sets
-  no blocks on fire and transforms nobody.
-- **Spears** are only wielded by players, monsters do not carry them.
-- **Simplified:** experience goes directly to players instead of through orbs, copper does not age, and advancements and
-  statistics are not tracked.
+- **Decorative only:** campfire, flower pot, sponge and beehive.
+- **Fire** goes out on its own or in the rain, but does not spread and leaves the blocks it burns on intact.
+- **Lightning** never brings skeleton horsemen.
+- **Simplified:** experience goes directly to players instead of through orbs, and advancements and statistics are not
+  tracked.
 - **Chat without signatures.** On joining, the game points out that messages cannot be verified.
 - **Encryption:** the connection uses AES-128-CFB8 because the client supports nothing else.

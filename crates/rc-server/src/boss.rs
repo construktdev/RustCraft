@@ -7,6 +7,7 @@ use rc_world::ItemStack;
 use rc_world::chunk::{MAX_Y, MIN_Y};
 
 use crate::clouds::Cloud;
+use crate::combat::Blame;
 use crate::combat::Mark;
 use crate::effects::Effect;
 use crate::entity::{Entity, Kind};
@@ -40,6 +41,10 @@ pub enum Bolt {
     Skull { charged: bool },
     /// Fireball of the dragon
     Breath,
+    /// Small fireball of a blaze or out of a dispenser
+    Ember,
+    /// Exploding fireball of a ghast
+    Fireball,
     /// Wind charge
     Gust,
     /// Firework rocket: ticks until it goes off, who is pulled along by it, and whether it was aimed
@@ -204,7 +209,7 @@ impl Server {
             }
             if mob.craft.birth == 0 {
                 let foe = Foe { id: entity.id, pos: entity.pos, name: "wither" };
-                self.blast(mob.eyes(entity.pos), 7.0, None, self.level.rules.mob_griefing, Some(foe));
+                self.blast(mob.eyes(entity.pos), 7.0, Blame::Mob(foe), self.level.rules.mob_griefing, false);
                 self.sound_everywhere("entity.wither.spawn");
             }
             return;
@@ -301,7 +306,7 @@ impl Server {
         [x + side.cos() * 1.3, y + 2.2, z + side.sin() * 1.3]
     }
 
-    fn fire_bolt(&mut self, owner: i32, name: &str, bolt: Bolt, from: [f64; 3], aim: [f64; 3]) {
+    pub fn fire_bolt(&mut self, owner: i32, name: &str, bolt: Bolt, from: [f64; 3], aim: [f64; 3]) {
         let Some(kind) = self.data.registry_id("minecraft:entity_type", &format!("minecraft:{name}")) else { return };
         let length = distance(aim, [0.0; 3]).max(1e-6);
         let missile = Missile { owner, kind, item: ItemStack::EMPTY, arrow: None, bolt: Some(bolt) };
@@ -344,10 +349,10 @@ impl Server {
         }
     }
 
-    /// A sound everyone hears no matter how far away they are
+    /// A sound everyone in this dimension hears no matter how far away they are
     fn sound_everywhere(&mut self, name: &str) {
         let Some(id) = self.sound_id(name) else { return };
-        for (_, player) in self.players.iter_mut() {
+        for (_, player) in self.players.locals_mut() {
             player.out.send(packets::sound(id, sound::HOSTILE, player.pos, 1.0, 1.0, 0));
         }
     }
@@ -371,6 +376,9 @@ impl Server {
             let way = victim.as_ref().map_or(reach, |(_, away)| *away);
             let at: [f64; 3] = std::array::from_fn(|i| entity.pos[i] + aim[i] * way);
             let victim = victim.map(|(mark, _)| mark);
+            if let Some(hit) = block.as_ref().filter(|_| victim.is_none()) {
+                self.struck_block(hit.pos, hit.face, at, false);
+            }
             if bolt == Bolt::Gust {
                 // It bursts slightly in front of the wall, otherwise the wall would take the brunt.
                 let out = block.filter(|_| victim.is_none()).map_or([0, 0, 0], |hit| {
@@ -378,6 +386,10 @@ impl Server {
                     [next.x, next.y, next.z]
                 });
                 self.gust(std::array::from_fn(|i| at[i] + f64::from(out[i]) * 0.25), owner, victim);
+            } else if bolt == Bolt::Ember {
+                self.sear(owner, block.filter(|_| victim.is_none()), victim);
+            } else if bolt == Bolt::Fireball {
+                self.detonate(at, owner, victim);
             } else {
                 self.burst(at, bolt, owner, victim);
             }
@@ -424,7 +436,7 @@ impl Server {
         {
             shooter.health = (shooter.health + 5.0).min(shooter.max_health());
         }
-        self.blast(at, 1.0, None, self.level.rules.mob_griefing, Some(foe));
+        self.blast(at, 1.0, Blame::Mob(foe), self.level.rules.mob_griefing, false);
     }
 
     // ---- Dragon ----------------------------------------------------------------------
@@ -728,7 +740,7 @@ impl Server {
         let clock = entity.age.wrapping_add(entity.id as u32);
         if mob.species.name == "elder_guardian" && clock.is_multiple_of(1200) {
             let Some(fatigue) = self.data.effect_id("mining_fatigue") else { return };
-            for pid in self.players.ids() {
+            for pid in self.players.local_ids() {
                 let player = &self.players[pid];
                 if player.mode.mortal() && player.alive() && distance(player.pos, entity.pos) < 50.0 {
                     self.players[pid].out.send(packets::game_event(10, 1.0));

@@ -19,16 +19,17 @@ use super::proto::RAW_SURFACE;
 use super::random::{Random, origin_random, salted_random};
 use super::region::Region;
 use super::template::Template;
-use super::terrain::Overworld;
+use super::terrain::World;
 use super::values::{field, float_or, int, int_or, list, text};
-use super::{MAX_Y, MIN_Y, jigsaw, relic};
+use super::{MIN_Y, jigsaw, relic};
+use crate::dim::Dim;
 
 type Result<T> = std::result::Result<T, String>;
 
 /// A structure reaches at most this far beyond its origin chunk.
 const REACH: i32 = 8;
 /// The cache remembers this many chunks.
-const MAX_KNOWN: usize = 1 << 15;
+const MAX_KNOWN: usize = 1 << 13;
 /// Steps of the decoration in which structures can be created
 pub const STEPS: [&str; 11] = [
     "raw_generation",
@@ -88,7 +89,7 @@ pub struct Start {
 /// Construction site: the window of the world in which a piece is currently being created.
 pub struct Works<'w, 'r> {
     pub region: &'w mut Region<'r>,
-    pub world: &'w Overworld,
+    pub world: &'w World,
     /// Building is only allowed here.
     pub clip: Bounds,
     pub bounds: Bounds,
@@ -136,7 +137,7 @@ impl Works<'_, '_> {
 
 /// The chunk in which a structure should begin.
 pub struct Site<'a> {
-    pub world: &'a Overworld,
+    pub world: &'a World,
     pub random: Random,
     pub x: i32,
     pub z: i32,
@@ -182,7 +183,7 @@ pub struct Kind {
     pub index: i64,
     pub fit: Fit,
     biomes: BiomeSet,
-    /// Missing for structures that do not exist in the Overworld.
+    /// Missing for structures that do not exist in this dimension.
     plan: Option<Box<dyn Plan>>,
     /// Do special rules apply here for what appears? And only in the pieces themselves?
     rules: Option<bool>,
@@ -238,7 +239,7 @@ impl Rings {
 
     /// Does one of the structures begin in this chunk? The search for the biome is expensive and
     /// therefore only runs for those that can lie nearby.
-    fn contain(&self, world: &Overworld, x: i32, z: i32) -> bool {
+    fn contain(&self, world: &World, x: i32, z: i32) -> bool {
         const SEARCH: i32 = 8;
         let drafts = self.drafts.get_or_init(|| self.draft(world.seed));
         drafts.iter().enumerate().any(|(i, (dx, dz, random))| {
@@ -249,7 +250,7 @@ impl Rings {
         })
     }
 
-    fn search(&self, world: &Overworld, x: i32, z: i32, mut random: Random) -> (i32, i32) {
+    fn search(&self, world: &World, x: i32, z: i32, mut random: Random) -> (i32, i32) {
         const RADIUS: i32 = 28;
         const WIDTH: i32 = RADIUS * 2 + 1;
         let (left, top) = (x * 4 + 2 - RADIUS, z * 4 + 2 - RADIUS);
@@ -343,7 +344,7 @@ impl Family {
         (cx * spacing + roll(), cz * spacing + roll())
     }
 
-    fn starts_at(&self, families: &[Self], world: &Overworld, x: i32, z: i32) -> bool {
+    fn starts_at(&self, families: &[Self], world: &World, x: i32, z: i32) -> bool {
         let seed = world.seed;
         let placed = match &self.spread {
             Spread::Grid { spacing, room, triangular } => {
@@ -387,10 +388,13 @@ pub struct Structures {
 impl Structures {
     pub fn new(library: &mut Library<'_>, possible: BiomeSet) -> Result<Self> {
         let data = library.data;
-        let section = |name: &str| data.worldgen.entries.get(name).ok_or_else(|| format!("worldgen/{name} is missing"));
+        let rules = library.rules;
+        let section = |name: &str| rules.get(name).ok_or_else(|| format!("worldgen/{name} is missing"));
         let mut counts = [0; STEPS.len()];
         let mut kinds = Vec::new();
-        for (name, json) in section("structure")? {
+        // The names outlive the rules.
+        let names = data.worldgen.entries.get("structure").into_iter().flatten().map(|(name, _)| &**name);
+        for (name, json) in names.zip(section("structure")?.values()) {
             let step = text(json, "step")?;
             let step = STEPS.iter().position(|s| *s == step).ok_or_else(|| format!("Unknown step {step}"))?;
             let fit = match json["terrain_adaptation"].as_str() {
@@ -416,7 +420,7 @@ impl Structures {
     }
 
     /// Structures that have their origin in this chunk.
-    pub(super) fn begin(&self, world: &Overworld, x: i32, z: i32) -> Vec<Arc<Start>> {
+    pub(super) fn begin(&self, world: &World, x: i32, z: i32) -> Vec<Arc<Start>> {
         let mut starts = Vec::new();
         for family in &self.families {
             starts.extend(self.raise(family, world, x, z).map(Arc::new));
@@ -425,7 +429,7 @@ impl Structures {
     }
 
     /// The structure of a family that begins in this chunk.
-    fn raise(&self, family: &Family, world: &Overworld, x: i32, z: i32) -> Option<Start> {
+    fn raise(&self, family: &Family, world: &World, x: i32, z: i32) -> Option<Start> {
         let possible = family.members.iter().any(|(kind, _)| self.kinds[*kind].plan.is_some());
         if !possible || !family.starts_at(&self.families, world, x, z) {
             return None;
@@ -457,7 +461,7 @@ impl Structures {
     /// seconds and ends early with `stop`.
     pub fn seek(
         &self,
-        world: &Overworld,
+        world: &World,
         goals: &[String],
         from: BlockPos,
         gap: i32,
@@ -503,7 +507,7 @@ impl Structures {
         best.map(|(_, at)| at)
     }
 
-    fn build(&self, world: &Overworld, index: usize, x: i32, z: i32) -> Option<Start> {
+    fn build(&self, world: &World, index: usize, x: i32, z: i32) -> Option<Start> {
         let kind = &self.kinds[index];
         let mut site = Site { world, random: origin_random(world.seed, x, z), x, z, home: kind.biomes };
         let pieces = kind.plan.as_ref()?.design(&mut site);
@@ -514,7 +518,7 @@ impl Structures {
     }
 
     /// All structures that reach into this chunk.
-    pub fn around(&self, world: &Overworld, x: i32, z: i32) -> Vec<Arc<Start>> {
+    pub fn around(&self, world: &World, x: i32, z: i32) -> Vec<Arc<Start>> {
         let places = (-REACH..=REACH).flat_map(|dx| (-REACH..=REACH).map(move |dz| (x + dx, z + dz)));
         let cells: Vec<((i32, i32), Known)> = {
             let mut known = self.known.lock();
@@ -537,8 +541,8 @@ impl Structures {
     }
 
     /// Areas of this chunk in which a structure determines which creatures appear.
-    pub fn zones(&self, world: &Overworld, x: i32, z: i32) -> Vec<Zone> {
-        let clip = chunk_clip(x, z);
+    pub fn zones(&self, world: &World, x: i32, z: i32) -> Vec<Zone> {
+        let clip = chunk_clip(world.tables.dim, x, z);
         let mut zones = Vec::new();
         for start in self.around(world, x, z) {
             let kind = &self.kinds[start.kind];
@@ -546,6 +550,9 @@ impl Structures {
             let mut boxes = vec![start.bounds];
             if within {
                 boxes = start.pieces.iter().map(|piece| piece.bounds).filter(|bounds| bounds.meets(&clip)).collect();
+            }
+            if kind.name == "fortress" {
+                zones.push(Zone { structure: crate::chunk::HULL, bounds: start.bounds });
             }
             zones.extend(boxes.into_iter().map(|bounds| Zone { structure: kind.name, bounds }));
         }
@@ -579,7 +586,7 @@ fn sort_like_hash_set(starts: &mut Vec<Arc<Start>>) {
     starts.extend(order.into_iter().map(|(_, _, start)| start));
 }
 
-fn plan(library: &mut Library<'_>, json: &'static Value) -> Result<Option<Box<dyn Plan>>> {
+fn plan<'a>(library: &mut Library<'a>, json: &'a Value) -> Result<Option<Box<dyn Plan>>> {
     Ok(Some(match super::values::kind(json)? {
         "jigsaw" => Box::new(jigsaw::Jigsaw::parse(library, json)?),
         kind => return relic::plan(library.data, kind, json),
@@ -588,7 +595,7 @@ fn plan(library: &mut Library<'_>, json: &'static Value) -> Result<Option<Box<dy
 
 impl Start {
     /// Places what lies of this structure in the middle chunk of the window.
-    pub fn place(&self, world: &Overworld, region: &mut Region<'_>, clip: Bounds, random: &mut Random, first: &Random) {
+    pub fn place(&self, world: &World, region: &mut Region<'_>, clip: Bounds, random: &mut Random, first: &Random) {
         let Some(piece) = self.pieces.first() else { return };
         let center = piece.bounds.center();
         let mut works = Works {
@@ -610,8 +617,11 @@ impl Start {
 }
 
 /// Area in which a chunk places pieces of structures.
-pub fn chunk_clip(x: i32, z: i32) -> Bounds {
-    Bounds { min: BlockPos::new(x * 16, MIN_Y + 1, z * 16), max: BlockPos::new(x * 16 + 15, MAX_Y - 1, z * 16 + 15) }
+pub const fn chunk_clip(dim: Dim, x: i32, z: i32) -> Bounds {
+    Bounds {
+        min: BlockPos::new(x * 16, dim.min_y() + 1, z * 16),
+        max: BlockPos::new(x * 16 + 15, dim.max_y() - 1, z * 16 + 15),
+    }
 }
 
 // --- Templates that are only read when needed

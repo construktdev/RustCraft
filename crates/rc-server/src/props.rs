@@ -3,12 +3,13 @@
 
 use rc_protocol::{BlockPos, Compound, Nbt};
 use rc_world::ItemStack;
-use rc_world::chunk::MIN_Y;
+use rc_world::chunk::Order;
 use rc_world::item::{fill_container, items_from_nbt, items_to_nbt};
 
 use crate::blocks::{Placing, step};
 use crate::boats::Boat;
 use crate::clouds::Cloud;
+use crate::combat::Blame;
 use crate::entity::{Entity, Kind};
 use crate::mobs::{Foe, block_at};
 use crate::motion::Aabb;
@@ -16,6 +17,7 @@ use crate::packets::{self, Buf, Meta, sound};
 use crate::player::{GameMode, Relay};
 use crate::rails;
 use crate::server::Server;
+use crate::tame::Rope;
 use crate::world::Pid;
 
 /// Names of the colors in the order of their numbers
@@ -41,6 +43,7 @@ pub enum Load {
     Hopper,
     Furnace,
     Tnt,
+    Command,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +60,12 @@ pub struct Cart {
     pub fuel: i32,
     /// Direction in which the furnace pushes
     pub push: [f64; 2],
+    /// An activator rail closed the hopper.
+    pub locked: bool,
+    /// What a cart with a command block does
+    pub order: Option<Box<Order>>,
+    /// Tick from which on it may do so again
+    pub ready: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +91,13 @@ pub struct Frame {
     pub face: usize,
     pub invisible: bool,
     pub fixed: bool,
+}
+
+impl Frame {
+    /// Signal a comparator behind the wall reads: one more with every turn
+    pub fn reading(&self) -> u8 {
+        if self.item.is_empty() { 0 } else { self.turn.rem_euclid(8) as u8 + 1 }
+    }
 }
 
 /// Side of the wall a painting hangs on, and what it shows
@@ -148,6 +164,9 @@ impl Cart {
             hurt: 0,
             side: 1,
             fuse: -1,
+            locked: false,
+            order: (load == Load::Command).then(|| Box::new(Order::new())),
+            ready: 0,
             fuel: 0,
             push: [0.0; 2],
         }
@@ -179,6 +198,7 @@ impl Cart {
             Load::Hopper => "hopper_minecart",
             Load::Furnace => "furnace_minecart",
             Load::Tnt => "tnt_minecart",
+            Load::Command => "command_block_minecart",
         }
     }
 }
@@ -221,6 +241,22 @@ impl Prop {
         }
     }
 
+    /// Does it stay where it is, even if something pushes?
+    pub fn fixed(&self) -> bool {
+        matches!(
+            self,
+            Self::Painting(_) | Self::Lightning | Self::Frame(_) | Self::Knot | Self::Cloud(_) | Self::Fangs { .. }
+        )
+    }
+
+    pub fn rope(&self) -> Option<&Rope> {
+        if let Self::Boat(boat) = self { Some(&boat.rope) } else { None }
+    }
+
+    pub fn rope_mut(&mut self) -> Option<&mut Rope> {
+        if let Self::Boat(boat) = self { Some(&mut boat.rope) } else { None }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Cart(cart) => cart.name(),
@@ -246,6 +282,7 @@ impl Prop {
             "hopper_minecart" => cart(Load::Hopper),
             "furnace_minecart" => cart(Load::Furnace),
             "tnt_minecart" => cart(Load::Tnt),
+            "command_block_minecart" => cart(Load::Command),
             "armor_stand" => Some(Self::Stand(Stand::default())),
             name @ ("item_frame" | "glow_item_frame") => Some(Self::Frame(Frame {
                 glow: name.starts_with("glow"),
@@ -325,6 +362,9 @@ impl Prop {
                         meta = meta.boolean(index, moves);
                     }
                 }
+                if let Some(index) = field("AbstractBoat.DATA_ID_BUBBLE_TIME", 1) {
+                    meta = meta.varint(index, boat.bubbles);
+                }
             }
             Self::Painting(painting) => {
                 if let Some(index) = field("HangingEntity.DATA_DIRECTION", 12) {
@@ -339,6 +379,14 @@ impl Prop {
                     && cart.load == Load::Furnace
                 {
                     meta = meta.boolean(index, cart.fuel > 0);
+                }
+                if let Some(order) = &cart.order
+                    && let Some(command) = field("MinecartCommandBlock.DATA_ID_COMMAND_NAME", 4)
+                    && let Some(output) = field("MinecartCommandBlock.DATA_ID_LAST_OUTPUT", 5)
+                {
+                    let empty = Nbt::from("");
+                    meta = meta.string(command, &order.command);
+                    meta = meta.text(output, order.output.as_ref().unwrap_or(&empty));
                 }
             }
             Self::Stand(stand) => {
@@ -397,8 +445,11 @@ impl Prop {
         meta.finish()
     }
 
-    /// Packets besides the appearance: what a stand wears.
+    /// Packets besides the appearance: what a stand wears, the leash of a boat.
     pub fn extras(&self, id: i32) -> Option<Buf> {
+        if let Some(holder) = self.rope().and_then(|rope| rope.holder) {
+            return Some(packets::link(id, holder));
+        }
         let Self::Stand(stand) = self else { return None };
         let worn: Vec<_> = (0u8..).zip(&stand.items).filter(|(_, item)| !item.is_empty()).collect();
         (!worn.is_empty()).then(|| packets::equipment(id, &worn))
@@ -412,7 +463,11 @@ impl Prop {
         Some(match self {
             Self::Knot | Self::Fangs { .. } | Self::Lightning => return None,
             Self::Cloud(cloud) => cloud.store(tag)?,
-            Self::Boat(boat) => boat.hull.cargo(tag),
+            Self::Boat(boat) => {
+                let mut tag = boat.hull.cargo(tag);
+                boat.rope.store(&mut tag);
+                tag
+            }
             Self::Painting(painting) => {
                 let name = rc_data::data().registry_name("minecraft:painting_variant", painting.variant)?;
                 hangs(tag).with("facing", FACING[painting.face]).with("variant", name)
@@ -421,6 +476,11 @@ impl Prop {
                 let tag = cart.cargo(tag);
                 match cart.load {
                     Load::Tnt => tag.with("fuse", cart.fuse),
+                    Load::Hopper => tag.with("Enabled", !cart.locked),
+                    Load::Command => {
+                        let entries = cart.order.as_ref().map(|order| order.to_nbt().0).unwrap_or_default();
+                        entries.into_iter().fold(tag, |tag, (key, value)| tag.with(&key, value))
+                    }
                     Load::Furnace => {
                         tag.with("Fuel", cart.fuel as i16).with("PushX", cart.push[0]).with("PushZ", cart.push[1])
                     }
@@ -465,7 +525,10 @@ impl Prop {
         let on = |key: &str| tag.int(key).unwrap_or(0) != 0;
         match &mut prop {
             Self::Lightning => return None,
-            Self::Boat(boat) => boat.hull.restore_cargo(tag),
+            Self::Boat(boat) => {
+                boat.hull.restore_cargo(tag);
+                boat.rope = Rope::restore(tag);
+            }
             Self::Cloud(cloud) => *cloud = Cloud::restore(tag)?,
             Self::Painting(painting) => {
                 let name = tag.string("variant").or_else(|| tag.string("Motive")).unwrap_or_default();
@@ -477,6 +540,10 @@ impl Prop {
             Self::Cart(cart) => {
                 cart.restore_cargo(tag);
                 cart.fuse = tag.int("fuse").unwrap_or(-1) as i32;
+                cart.locked = tag.int("Enabled") == Some(0);
+                if let Some(order) = &mut cart.order {
+                    **order = Order::from_nbt(tag);
+                }
                 cart.fuel = tag.int("Fuel").unwrap_or(0) as i32;
                 cart.push = ["PushX", "PushZ"].map(|key| tag.double(key).unwrap_or(0.0));
             }
@@ -534,7 +601,7 @@ impl Server {
 
     /// `false` if it disappears.
     pub fn tick_prop(&mut self, index: usize, entity: &mut Entity) -> bool {
-        if entity.pos[1] < f64::from(MIN_Y - 64) {
+        if entity.pos[1] < f64::from(self.world.dim.min_y() - 64) {
             return false;
         }
         let Kind::Prop(prop) = &mut entity.kind else { return false };
@@ -566,6 +633,9 @@ impl Server {
             Prop::Frame(frame) => {
                 let wall = step(block_at(entity.pos), frame.face ^ 1);
                 let holds = frame.fixed || !self.data.collision(self.world.block(wall)).is_empty();
+                if holds {
+                    self.world.show_frame(block_at(entity.pos), frame.face, Some(frame.reading()));
+                }
                 let map = frame.item.map().is_some();
                 if holds && map && entity.age.is_multiple_of(10) {
                     let item = frame.item.clone();
@@ -636,9 +706,16 @@ impl Server {
         let mut out = Vec::new();
         let Kind::Prop(prop) = &mut entity.kind else { return };
         let mut name = prop.name().to_owned();
+        if name == "command_block_minecart" {
+            // Commands do not end up in anyone's pocket.
+            name = "minecart".to_owned();
+        }
         match &mut **prop {
             Prop::Cart(_) | Prop::Boat(_) => {
                 self.unpack(entity);
+                if let Some(mut rope) = entity.rope().copied() {
+                    self.unleash(entity, &mut rope, true);
+                }
                 let Kind::Prop(prop) = &mut entity.kind else { return };
                 if let Some(hull) = prop.hull_mut() {
                     out.append(&mut hull.items);
@@ -649,6 +726,7 @@ impl Server {
             Prop::Frame(frame) => {
                 self.unhang(&frame.item, block_at(pos));
                 out.push(std::mem::take(&mut frame.item));
+                self.world.show_frame(block_at(pos), frame.face, Some(0));
             }
             Prop::Cushion(color) => name = format!("{}_cushion", COLORS[*color as usize & 15]),
             Prop::Knot => name = String::new(),
@@ -785,8 +863,27 @@ impl Server {
         if let Some(pos) = blast {
             self.crystal_broken(id, by);
             let owner = by.map(|pid| self.players[pid].name().to_owned());
-            self.blast(pos, 6.0, owner, true, None);
+            self.blast(pos, 6.0, owner.map_or(Blame::Nobody, Blame::Player), true, false);
         }
+    }
+
+    /// Ties a boat to the player or unties it.
+    fn rope_boat(&mut self, pid: Pid, index: usize, offhand: bool, cut: bool, rope: &mut Rope) {
+        let Some(mut entity) = self.entities.take(index) else { return };
+        if rope.holder.is_some() {
+            self.unleash(&entity, rope, self.players[pid].mode != GameMode::Creative);
+            if cut {
+                self.wear_hand(pid, offhand, 1);
+            }
+        } else {
+            self.tie(&entity, rope, self.players[pid].entity);
+            self.consume(pid, offhand);
+        }
+        entity.set_resting(false);
+        if let Some(own) = entity.rope_mut() {
+            *own = *rope;
+        }
+        self.entities.put(index, entity);
     }
 
     /// Right-click on a prop. `height` is the clicked point above its feet.
@@ -797,6 +894,18 @@ impl Server {
         let Some(entity) = self.entities.get_mut(index) else { return };
         let (id, pos, cell, empty) = (entity.id, entity.pos, entity.cell, entity.riders.is_empty());
         let Kind::Prop(prop) = &mut entity.kind else { return };
+        if let Prop::Boat(boat) = &**prop {
+            let mut rope = boat.rope;
+            let me = self.players[pid].entity;
+            let done = match rope.holder {
+                Some(holder) => name == "shears" || holder == me && !offhand,
+                None => name == "lead",
+            };
+            if done {
+                self.rope_boat(pid, index, offhand, name == "shears", &mut rope);
+                return;
+            }
+        }
         match &mut **prop {
             Prop::Cart(cart) => match cart.load {
                 Load::None if empty && !sneaking => _ = self.mount(self.players[pid].entity, id),
@@ -848,6 +957,8 @@ impl Server {
                 } else {
                     return;
                 };
+                let (reading, face) = (frame.reading(), frame.face);
+                self.world.show_frame(block_at(pos), face, Some(reading));
                 let meta = entity.metadata();
                 self.tracker.emit(cell, &meta);
                 self.world.touch(cell);

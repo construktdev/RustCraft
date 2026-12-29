@@ -11,18 +11,21 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use crossbeam_channel::Sender;
-use rc_data::{GameData, state_flags};
+use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::frame::FrameEncoder;
 use rc_protocol::{BlockPos, Compound, Nbt, Write};
-use rc_world::ItemStack;
-use rc_world::chunk::{self, AntiXray, BlockEntity, Chunk, ChunkPos, HEIGHT, LOOSE, Light, MIN_Y};
+use rc_world::chunk::{self, AntiXray, BlockEntity, Chunk, ChunkPos, LOOSE, Light, MIN_Y};
 use rc_world::generator::Generator;
 use rc_world::light::{self, Region};
 use rc_world::storage::{Loaded, Storage};
+use rc_world::{Dim, ItemStack};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Event;
+use crate::pistons::Moving;
 use crate::pool::{Pool, Priority};
+use crate::redstone::{self, Part};
+use crate::vibrations::{Heard, Vibration};
 
 /// ID of a player while the server is running.
 pub type Pid = usize;
@@ -99,7 +102,51 @@ pub enum Effect {
     Broken(BlockPos, u16),
     Fall(BlockPos, u16),
     Sound(BlockPos, &'static str, f32, f32),
+    /// Animation the clients play themselves: a piston moves, a note sounds
+    Event(BlockPos, u8, u8, u16),
+    /// Particles and sounds the clients know by number
+    Level(i32, BlockPos, i32),
+    /// Redstone opened or closed a door, a trapdoor or a gate. The state tells which.
+    Swing(BlockPos, u16),
+    /// A redstone component acts beyond its own block.
+    Act(BlockPos, Act),
+    /// A vibration flies to a sensor and takes this many ticks.
+    Ripple([f64; 3], BlockPos, i32),
 }
+
+/// What redstone sets off outside the blocks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Look again at who presses a plate, a button, a tripwire or a detector rail
+    Press,
+    Dispense,
+    Craft,
+    Prime,
+    Ring,
+    Note,
+    /// Turn of a command block
+    Order,
+    /// Something may step out of a portal
+    Haunt,
+}
+
+/// A pending reaction to a block change
+#[derive(Clone, Copy, Debug)]
+pub enum Update {
+    /// The block itself is new here and adapts to its surroundings.
+    Shape(BlockPos),
+    /// Something next to it changed.
+    Near(BlockPos),
+    /// Only the redstone signal around it may have changed.
+    Poke(BlockPos),
+    /// This cell went from one state to another.
+    Changed(BlockPos, u16, u16),
+    /// Comparators may read something else here.
+    Measure(BlockPos),
+}
+
+/// Something a piston or note block does after all block ticks: position, action, detail, block
+pub type BlockEvent = (BlockPos, u8, u8, u16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TickKind {
@@ -115,8 +162,26 @@ pub struct WorldStats {
     pub cached: usize,
 }
 
-/// Due time, sequence number, kind and position
-type Scheduled = (u64, u64, TickKind, [i32; 3]);
+/// A pending block tick. They run in the order of the fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Scheduled {
+    due: u64,
+    /// The lower, the sooner among those due at the same time
+    urgency: i8,
+    sequence: u64,
+    kind: TickKind,
+    cell: [i32; 3],
+    /// Block it was scheduled for, 0 for fluids
+    block: u16,
+}
+
+impl Scheduled {
+    fn key(&self) -> TickKey {
+        (self.kind, self.cell, self.block)
+    }
+}
+
+type TickKey = (TickKind, [i32; 3], u16);
 type Waiting = FxHashMap<ChunkPos, Vec<Scheduled>>;
 
 /// The name of pending ticks in saved chunks.
@@ -125,7 +190,7 @@ const TICKS: [(&str, TickKind); 2] = [("fluid_ticks", TickKind::Fluid), ("block_
 fn by_chunk(scheduled: &BinaryHeap<Reverse<Scheduled>>) -> Waiting {
     let mut out = Waiting::default();
     for Reverse(tick) in scheduled {
-        let [x, _, z] = tick.3;
+        let [x, _, z] = tick.cell;
         out.entry(ChunkPos::new(x >> 4, z >> 4)).or_default().push(*tick);
     }
     out
@@ -133,7 +198,8 @@ fn by_chunk(scheduled: &BinaryHeap<Reverse<Scheduled>>) -> Waiting {
 
 pub struct World {
     pub data: &'static GameData,
-    pub pool: Pool,
+    pub dim: Dim,
+    pub pool: Arc<Pool>,
     storage: Arc<Storage>,
     generator: Arc<Generator>,
     events: Sender<Event>,
@@ -148,9 +214,49 @@ pub struct World {
     relight: FxHashMap<ChunkPos, Vec<BlockPos>>,
     scheduled: BinaryHeap<Reverse<Scheduled>>,
     /// Cells for which a tick is already pending
-    pending: FxHashSet<(TickKind, [i32; 3])>,
+    pending: FxHashSet<TickKey>,
+    /// Ticks due right now that have not run yet
+    batch: VecDeque<Scheduled>,
+    batched: FxHashSet<TickKey>,
     sequence: u64,
-    pub neighbors: VecDeque<BlockPos>,
+    /// Reactions still to be processed, the next one is at the end.
+    pub updates: Vec<Update>,
+    /// Those that came up during the current one. They run before all others.
+    pub fresh: Vec<Update>,
+    pub block_events: VecDeque<BlockEvent>,
+    /// Block of a portal, and all cells of this dimension that contain it, loaded or not
+    pub portal: u16,
+    pub portals: FxHashSet<BlockPos>,
+    /// Role of every block in redstone circuits
+    pub parts: Vec<Part>,
+    /// Blocks pistons are moving right now
+    pub moving: FxHashMap<BlockPos, Moving>,
+    /// Number of players looking into trapped chests
+    pub watched: FxHashMap<BlockPos, u8>,
+    /// Jukeboxes and the tick at which their song ends
+    pub songs: FxHashMap<BlockPos, u64>,
+    /// What comparators read from item frames, by cell and side of the wall
+    pub frames: FxHashMap<(BlockPos, usize), u8>,
+    /// What comparators read from the carts on detector rails
+    pub loads: FxHashMap<BlockPos, u8>,
+    /// Blocks that pistons broke, their loot is still to come
+    pub shattered: Vec<(BlockPos, u16, Option<BlockEntity>)>,
+    /// When redstone torches went out recently
+    pub burnouts: VecDeque<(BlockPos, u64)>,
+    /// Block ticks or piston movements are running right now.
+    pub handling: bool,
+    /// Hoppers and the tick from which on they may move something again
+    pub hoppers: FxHashMap<BlockPos, u64>,
+    pub daylight: FxHashSet<BlockPos>,
+    /// Crafters with an open mouth and when they close it
+    pub chewing: Vec<(BlockPos, u64)>,
+    /// Sculk sensors and shriekers with what is on its way to them
+    pub sensors: FxHashMap<BlockPos, Option<Heard>>,
+    /// Blocks that swallow vibrations, and those on which nobody makes a sound
+    pub wool: BlockSet,
+    pub soft: BlockSet,
+    /// What sculk sensors could hear since the last tick
+    pub vibrations: Vec<Vibration>,
     pub effects: Vec<Effect>,
     pub generated: u64,
     /// Chunks that became complete or were unloaded since the last retrieval
@@ -158,17 +264,20 @@ pub struct World {
     /// Freshly generated chunks still lacking their first animals
     pub newborn: FxHashSet<ChunkPos>,
     pub gone: Vec<ChunkPos>,
+    /// It is raining, wherever the biome allows it.
+    pub raining: bool,
 }
 
 /// Returns the entities of a chunk that are to be saved.
 pub type Loose<'a> = &'a dyn Fn(ChunkPos) -> Vec<Nbt>;
 
 pub struct Setup {
+    pub dim: Dim,
     pub storage: Arc<Storage>,
     pub generator: Arc<Generator>,
     pub events: Sender<Event>,
-    pub pool: Pool,
-    pub xray: Option<AntiXray>,
+    pub pool: Arc<Pool>,
+    pub xray: Option<Arc<AntiXray>>,
     pub threshold: Option<usize>,
     pub level: u32,
 }
@@ -177,13 +286,14 @@ impl World {
     pub fn new(data: &'static GameData, setup: Setup) -> Self {
         Self {
             data,
+            dim: setup.dim,
             pool: setup.pool,
             storage: setup.storage,
             generator: setup.generator,
             events: setup.events,
             slots: FxHashMap::default(),
             in_flight: 0,
-            xray: setup.xray.map(Arc::new),
+            xray: setup.xray,
             threshold: setup.threshold,
             level: setup.level,
             biome_count: data.registry("minecraft:worldgen/biome").len(),
@@ -192,23 +302,71 @@ impl World {
             relight: FxHashMap::default(),
             scheduled: BinaryHeap::new(),
             pending: FxHashSet::default(),
+            batch: VecDeque::new(),
+            batched: FxHashSet::default(),
             sequence: 0,
-            neighbors: VecDeque::new(),
+            updates: Vec::new(),
+            fresh: Vec::new(),
+            block_events: VecDeque::new(),
+            portal: data.block_id("nether_portal").unwrap_or(0),
+            portals: FxHashSet::default(),
+            parts: redstone::parts(data),
+            moving: FxHashMap::default(),
+            watched: FxHashMap::default(),
+            songs: FxHashMap::default(),
+            frames: FxHashMap::default(),
+            loads: FxHashMap::default(),
+            shattered: Vec::new(),
+            burnouts: VecDeque::new(),
+            handling: false,
+            hoppers: FxHashMap::default(),
+            daylight: FxHashSet::default(),
+            chewing: Vec::new(),
+            sensors: FxHashMap::default(),
+            wool: data.block_set("occludes_vibration_signals"),
+            soft: data.block_set("dampens_vibrations"),
+            vibrations: Vec::new(),
             effects: Vec::new(),
             generated: 0,
             arrived: Vec::new(),
             newborn: FxHashSet::default(),
             gone: Vec::new(),
+            raining: false,
         }
+    }
+
+    /// World of 3 × 3 empty chunks for tests. Nothing in it happens in the background.
+    #[cfg(test)]
+    pub fn lab(data: &'static GameData, name: &str) -> Self {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/lab").join(name);
+        let setup = Setup {
+            dim: Dim::Overworld,
+            storage: Arc::new(Storage::open(&root).expect("folder")),
+            generator: Arc::new(Generator::flat(data, "stone").expect("layers")),
+            events: crossbeam_channel::unbounded().0,
+            pool: Arc::new(Pool::idle()),
+            xray: None,
+            threshold: None,
+            level: 0,
+        };
+        let mut world = Self::new(data, setup);
+        for i in 0..9 {
+            let pos = ChunkPos::new(i % 3 - 1, i / 3 - 1);
+            let mut slot = Slot::new(0);
+            slot.stage = Stage::Full(Box::new(Live::new(Arc::new(Chunk::empty(pos, 0)), false, 0)));
+            world.slots.insert(pos, slot);
+        }
+        world
     }
 
     /// Empty world as a placeholder while the real one is needed elsewhere.
     pub fn detached(&self) -> Self {
         let setup = Setup {
+            dim: self.dim,
             storage: self.storage.clone(),
             generator: self.generator.clone(),
             events: self.events.clone(),
-            pool: Pool::idle(),
+            pool: Arc::new(Pool::idle()),
             xray: None,
             threshold: self.threshold,
             level: self.level,
@@ -254,6 +412,7 @@ impl World {
 
     /// Mutable access to block entities. Marks the chunk as changed.
     pub fn entity_mut(&mut self, pos: BlockPos) -> Option<&mut BlockEntity> {
+        self.measure(pos);
         let live = self.live_mut(ChunkPos::of(pos))?;
         let key = Chunk::entity_key(pos);
         if !live.chunk.block_entities.contains_key(&key) {
@@ -270,6 +429,15 @@ impl World {
             Arc::make_mut(&mut live.chunk).block_entities.insert(key, entity);
         }
         self.touch_entity(pos);
+        self.measure(pos);
+    }
+
+    /// Lets comparators look again if they can read this block.
+    pub fn measure(&mut self, pos: BlockPos) {
+        let known = matches!(self.fresh.last(), Some(Update::Measure(last)) if *last == pos);
+        if !known && self.data.block(self.block(pos)).measurable {
+            self.fresh.push(Update::Measure(pos));
+        }
     }
 
     /// Makes clients reload the visible block entity of a block.
@@ -292,7 +460,7 @@ impl World {
 
     /// Sets a block without neighbor updates. Returns the previous state.
     pub fn set(&mut self, pos: BlockPos, state: u16) -> Option<u16> {
-        if !(MIN_Y..MIN_Y + HEIGHT).contains(&pos.y) {
+        if !self.dim.holds(pos.y) {
             return None;
         }
         let data = self.data;
@@ -317,6 +485,11 @@ impl World {
             }
         }
         self.changed.push(chunk_pos);
+        if data.block_of[usize::from(state)] == self.portal {
+            self.portals.insert(pos);
+        } else if data.block_of[usize::from(old)] == self.portal {
+            self.portals.remove(&pos);
+        }
         let (old_i, new_i) = (usize::from(old), usize::from(state));
         if data.dampening[old_i] != data.dampening[new_i] || data.emission[old_i] != data.emission[new_i] {
             self.relight.entry(chunk_pos).or_default().push(pos);
@@ -325,6 +498,7 @@ impl World {
         {
             self.reveal(pos);
         }
+        self.react(pos, old, state);
         Some(old)
     }
 
@@ -346,29 +520,68 @@ impl World {
     pub fn place(&mut self, pos: BlockPos, state: u16) -> Option<u16> {
         let old = self.set(pos, state)?;
         if old != state {
-            self.neighbors.push_back(pos);
-            self.neighbors.extend(around(pos));
+            self.fresh.push(Update::Shape(pos));
+            self.fresh.extend(around(pos).map(Update::Near));
         }
         Some(old)
     }
 
     /// Schedules a block tick. If one is already pending for this cell, that one stays.
     pub fn schedule(&mut self, pos: BlockPos, delay: u64, kind: TickKind) {
-        if !self.pending.insert((kind, [pos.x, pos.y, pos.z])) {
-            return;
-        }
-        self.sequence += 1;
-        self.scheduled.push(Reverse((self.tick + delay, self.sequence, kind, [pos.x, pos.y, pos.z])));
+        self.schedule_first(pos, delay, kind, 0);
     }
 
-    /// Next due block tick.
-    pub fn next_due(&mut self) -> Option<(BlockPos, TickKind)> {
-        if self.scheduled.peek()?.0.0 > self.tick {
-            return None;
+    /// Like [`Self::schedule`]. Among ticks due at the same time, those with the lowest `urgency` come first.
+    pub fn schedule_first(&mut self, pos: BlockPos, delay: u64, kind: TickKind, urgency: i8) {
+        let block = if kind == TickKind::Block { self.data.block_of[usize::from(self.block(pos))] } else { 0 };
+        let tick = Scheduled {
+            due: self.tick + delay,
+            urgency,
+            sequence: self.sequence + 1,
+            kind,
+            cell: [pos.x, pos.y, pos.z],
+            block,
+        };
+        if self.pending.insert(tick.key()) {
+            self.sequence += 1;
+            self.scheduled.push(Reverse(tick));
         }
-        let Reverse((_, _, kind, [x, y, z])) = self.scheduled.pop()?;
-        self.pending.remove(&(kind, [x, y, z]));
-        Some((BlockPos::new(x, y, z), kind))
+    }
+
+    fn block_tick(&self, pos: BlockPos) -> TickKey {
+        (TickKind::Block, [pos.x, pos.y, pos.z], self.data.block_of[usize::from(self.block(pos))])
+    }
+
+    /// Is a later tick already pending for the block here?
+    pub fn awaits_tick(&self, pos: BlockPos) -> bool {
+        self.pending.contains(&self.block_tick(pos))
+    }
+
+    /// Will the block here still get its turn in this very tick?
+    pub fn ticks_now(&self, pos: BlockPos) -> bool {
+        self.batched.contains(&self.block_tick(pos))
+    }
+
+    /// Picks out the ticks that are due now, at most `limit`.
+    pub fn collect_due(&mut self, limit: usize) {
+        while self.batch.len() < limit && self.scheduled.peek().is_some_and(|next| next.0.due <= self.tick) {
+            let Some(Reverse(tick)) = self.scheduled.pop() else { break };
+            self.pending.remove(&tick.key());
+            self.batched.insert(tick.key());
+            self.batch.push_back(tick);
+        }
+    }
+
+    /// Next of the collected ticks. Skips those whose block has disappeared in the meantime.
+    pub fn next_due(&mut self) -> Option<(BlockPos, TickKind)> {
+        loop {
+            let tick = self.batch.pop_front()?;
+            self.batched.remove(&tick.key());
+            let pos = BlockPos::new(tick.cell[0], tick.cell[1], tick.cell[2]);
+            if tick.kind == TickKind::Fluid || self.block_id_at(pos) == tick.block {
+                return Some((pos, tick.kind));
+            }
+        }
     }
 
     pub fn scheduled(&self) -> usize {
@@ -379,11 +592,18 @@ impl World {
     pub fn resume_ticks(&mut self, pos: ChunkPos) {
         let Some(extra) = self.live(pos).and_then(|live| live.chunk.extra.clone()) else { return };
         for (key, kind) in TICKS {
+            // Freshly generated chunks list only the places.
+            if let Some(Nbt::IntArray(places)) = extra.get(key) {
+                for [x, y, z] in places.as_chunks().0 {
+                    self.schedule_first(BlockPos::new(*x, *y, *z), 1, kind, 0);
+                }
+            }
             for tick in extra.list(key).unwrap_or_default().iter().filter_map(Nbt::as_compound) {
                 let (Some(x), Some(y), Some(z)) = (tick.int("x"), tick.int("y"), tick.int("z")) else { continue };
                 let at = BlockPos::new(x as i32, y as i32, z as i32);
                 if ChunkPos::of(at) == pos {
-                    self.schedule(at, tick.int("t").unwrap_or(0).clamp(1, 72_000) as u64, kind);
+                    let urgency = tick.int("p").unwrap_or(0).clamp(-3, 3) as i8;
+                    self.schedule_first(at, tick.int("t").unwrap_or(0).clamp(1, 72_000) as u64, kind, urgency);
                 }
             }
         }
@@ -391,21 +611,22 @@ impl World {
 
     /// Pending ticks of a chunk in the game's format.
     fn ticks_to_nbt(&self, chunk: &Chunk, wanted: TickKind, waiting: &Waiting) -> Vec<Nbt> {
-        let mut ticks: Vec<_> = waiting.get(&chunk.pos).into_iter().flatten().filter(|t| t.2 == wanted).collect();
+        let mut ticks: Vec<_> = waiting.get(&chunk.pos).into_iter().flatten().filter(|t| t.kind == wanted).collect();
         ticks.sort_unstable();
         let mut seen = FxHashSet::default();
-        ticks.retain(|tick| seen.insert(tick.3));
-        let entry = |(due, _, _, [x, y, z]): &Scheduled| {
+        ticks.retain(|tick| seen.insert(tick.key()));
+        let entry = |Scheduled { due, urgency, cell: [x, y, z], block: id, .. }: &Scheduled| {
             let block = self.data.block(chunk.get(*x, *y, *z));
             let name = match (wanted, block.short_name()) {
-                (TickKind::Block, _) => &*block.name,
+                (TickKind::Block, _) => &*self.data.blocks[usize::from(*id)].name,
                 (_, "lava") if chunk.get(*x, *y, *z) == block.default_state => "minecraft:lava",
                 (_, "lava") => "minecraft:flowing_lava",
                 (_, "water") if chunk.get(*x, *y, *z) != block.default_state => "minecraft:flowing_water",
                 _ => "minecraft:water",
             };
             let delay = due.saturating_sub(self.tick) as i32;
-            Compound::new().with("i", name).with("p", 0).with("t", delay).with("x", *x).with("y", *y).with("z", *z)
+            let tick = Compound::new().with("i", name).with("p", i32::from(*urgency)).with("t", delay);
+            tick.with("x", *x).with("y", *y).with("z", *z)
         };
         ticks.into_iter().map(|tick| entry(tick).into()).collect()
     }
@@ -456,6 +677,7 @@ impl World {
         let tick = self.tick;
         let slot = self.slots.entry(pos).or_insert_with(|| Slot::new(tick));
         if matches!(slot.stage, Stage::Full(_)) {
+            slot.idle_since = tick;
             return true;
         }
         if slot.wanted && slot.started {
@@ -488,12 +710,13 @@ impl World {
         slot.stage = Stage::Loading;
         slot.idle_since = tick;
         self.in_flight += 1;
+        let dim = self.dim;
         let (data, storage, generator, events) =
             (self.data, self.storage.clone(), self.generator.clone(), self.events.clone());
         self.pool.spawn(Priority::Normal, move || {
             // Reports a result even if the generation crashes.
-            let mut guard = Report { pos, events: Some(events) };
-            let (chunk, stored) = match storage.load_chunk(data, pos) {
+            let mut guard = Report { dim, pos, events: Some(events) };
+            let (chunk, stored) = match storage.load_chunk(data, dim, pos) {
                 Loaded::Chunk(chunk) => (chunk, true),
                 Loaded::Missing => (Box::new(generator.generate(data, pos)), false),
                 Loaded::Damaged(message) => {
@@ -544,9 +767,9 @@ impl World {
         if let Some(slot) = self.slots.get_mut(&pos) {
             slot.stage = Stage::Lighting(area[4].clone());
         }
-        let (data, events) = (self.data, self.events.clone());
+        let (dim, data, events) = (self.dim, self.data, self.events.clone());
         self.pool.spawn(Priority::High, move || {
-            let mut guard = Report { pos, events: Some(events) };
+            let mut guard = Report { dim, pos, events: Some(events) };
             let light = light::light_chunk(data, std::array::from_fn(|i| &*area[i]));
             drop(area);
             guard.send(Done::Lit { pos, light: Box::new(light), stamp });
@@ -558,10 +781,10 @@ impl World {
         let Some(live) = self.live_mut(pos).filter(|live| live.encoding.is_none()) else { return };
         live.encoding = Some(Vec::new());
         let chunk = live.chunk.clone();
-        let (data, events, xray) = (self.data, self.events.clone(), self.xray.clone());
+        let (dim, data, events, xray) = (self.dim, self.data, self.events.clone(), self.xray.clone());
         let (threshold, level, biomes) = (self.threshold, self.level, self.biome_count);
         self.pool.spawn(Priority::High, move || {
-            let mut guard = Report { pos, events: Some(events) };
+            let mut guard = Report { dim, pos, events: Some(events) };
             let mut payload = Vec::with_capacity(48 * 1024);
             let sides = sides.each_ref().map(|s| s.as_deref());
             chunk::encode_chunk(data, &chunk, sides, xray.as_deref(), biomes, &mut payload);
@@ -597,10 +820,10 @@ impl World {
             }
             chunk.extra = Some(Arc::new(extra));
         }
-        let (data, storage, events) = (self.data, self.storage.clone(), self.events.clone());
+        let (dim, data, storage, events) = (self.dim, self.data, self.storage.clone(), self.events.clone());
         self.pool.spawn(Priority::Low, move || {
             let result = storage.save_chunk(data, &chunk, tick as i64).map_err(|e| e.to_string());
-            let _ = events.send(Event::World(Done::Saved { pos, version, result }));
+            let _ = events.send(Event::World(dim, Done::Saved { pos, version, result }));
         });
     }
 
@@ -875,6 +1098,7 @@ impl World {
 
 /// Sends an error message when dropped without a result.
 struct Report {
+    dim: Dim,
     pos: ChunkPos,
     events: Option<Sender<Event>>,
 }
@@ -882,7 +1106,7 @@ struct Report {
 impl Report {
     fn send(&mut self, done: Done) {
         if let Some(events) = self.events.take() {
-            let _ = events.send(Event::World(done));
+            let _ = events.send(Event::World(self.dim, done));
         }
     }
 }
@@ -967,7 +1191,7 @@ fn entity_updates(data: &GameData, chunk: &Chunk, keys: &[u32], out: &mut Vec<Ve
         let Some(entity) = chunk.block_entities.get(key) else { continue };
         // Whoever opens a container sees its content, the rest does not show.
         let visible = match entity {
-            BlockEntity::Sign(_) => true,
+            BlockEntity::Sign(_) | BlockEntity::Shelf(_) => true,
             BlockEntity::Other(tag) => tag.get("sherds").or(tag.get("patterns")).is_some(),
             _ => false,
         };

@@ -11,6 +11,7 @@ use rc_data::{GameData, state_flags};
 use rc_protocol::{BlockPos, Compound, Nbt, Write};
 use rustc_hash::FxHashMap;
 
+use crate::dim::Dim;
 use crate::item::{ItemStack, items_from_nbt, items_to_nbt};
 use crate::palette::{BiomeStorage, BlockStorage, VOLUME, pack_values};
 
@@ -196,6 +197,11 @@ pub enum BlockEntity {
     Furnace(Box<Furnace>),
     Brewing(Box<Brewing>),
     Sign(Box<Sign>),
+    Crafter(Box<Crafter>),
+    Books(Box<Books>),
+    Shelf(Box<Shelf>),
+    Parcel(Box<Parcel>),
+    Order(Box<Order>),
     /// Unknown content, is saved and sent along unchanged.
     Other(Compound),
 }
@@ -221,6 +227,101 @@ pub struct Brewing {
     pub fuel_total: i32,
     /// Ingredient the process began with
     pub reagent: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Crafter {
+    pub items: [ItemStack; 9],
+    /// One bit for each slot the players have closed
+    pub locked: u16,
+    /// Ticks until it closes its mouth again
+    pub busy: i32,
+}
+
+/// Chiseled bookshelf
+#[derive(Clone, Debug)]
+pub struct Books {
+    pub items: [ItemStack; 6],
+    /// Slot of the last book put in or taken out, -1 before the first
+    pub last: i32,
+}
+
+/// Shulker box
+#[derive(Clone, Debug)]
+pub struct Parcel {
+    pub items: Vec<ItemStack>,
+    pub name: Option<Nbt>,
+}
+
+/// Command block, in a cart as well
+#[derive(Clone, Debug, Default)]
+pub struct Order {
+    pub command: String,
+    pub name: Option<Nbt>,
+    /// How often the command succeeded last time, a comparator reads this
+    pub result: i32,
+    /// Whether it remembers the last answer
+    pub track: bool,
+    pub output: Option<Nbt>,
+    /// Tick in which it last ran. It only runs once per tick, unless it is not to remember it.
+    pub last: Option<i64>,
+    pub untimed: bool,
+    pub powered: bool,
+    /// Works without a signal
+    pub auto: bool,
+    /// The block behind it was successful when it was set off.
+    pub met: bool,
+}
+
+impl Order {
+    pub fn new() -> Self {
+        Self { track: true, ..Self::default() }
+    }
+
+    pub fn to_nbt(&self) -> Compound {
+        let mut tag = Compound::new()
+            .with("Command", self.command.as_str())
+            .with("SuccessCount", self.result)
+            .with("TrackOutput", self.track)
+            .with("UpdateLastExecution", !self.untimed)
+            .with("powered", self.powered)
+            .with("conditionMet", self.met)
+            .with("auto", self.auto);
+        if let Some(name) = &self.name {
+            tag.put("CustomName", name.clone());
+        }
+        if let Some(output) = self.output.as_ref().filter(|_| self.track) {
+            tag.put("LastOutput", output.clone());
+        }
+        if let Some(last) = self.last.filter(|_| !self.untimed) {
+            tag.put("LastExecution", last);
+        }
+        tag
+    }
+
+    pub fn from_nbt(tag: &Compound) -> Self {
+        let flag = |key: &str, default: bool| tag.int(key).map_or(default, |v| v != 0);
+        Self {
+            command: tag.string("Command").unwrap_or_default().to_owned(),
+            name: tag.get("CustomName").cloned(),
+            result: tag.int("SuccessCount").unwrap_or(0) as i32,
+            track: flag("TrackOutput", true),
+            output: tag.get("LastOutput").cloned(),
+            last: tag.int("LastExecution").filter(|last| *last >= 0),
+            untimed: !flag("UpdateLastExecution", true),
+            powered: flag("powered", false),
+            auto: flag("auto", false),
+            met: flag("conditionMet", false),
+        }
+    }
+}
+
+/// Shelf that shows three items
+#[derive(Clone, Debug, Default)]
+pub struct Shelf {
+    pub items: [ItemStack; 3],
+    /// Items stand on the board instead of floating in the middle.
+    pub low: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -250,7 +351,11 @@ impl BlockEntity {
     /// opened.
     pub fn client_nbt(&self) -> Compound {
         match self {
-            Self::Container(_) | Self::Furnace(_) | Self::Brewing(_) => Compound::new(),
+            Self::Container(_) | Self::Furnace(_) | Self::Brewing(_) | Self::Crafter(_) | Self::Books(_) => {
+                Compound::new()
+            }
+            Self::Parcel(_) | Self::Order(_) => Compound::new(),
+            Self::Shelf(_) => self.to_nbt(),
             Self::Sign(sign) => Compound::new()
                 .with("front_text", Sign::side(&sign.front))
                 .with("back_text", Sign::side(&sign.back))
@@ -273,6 +378,27 @@ impl BlockEntity {
                 .with("total_brew_time", b.total)
                 .with("Fuel", b.fuel)
                 .with("total_fuel", b.fuel_total),
+            Self::Crafter(c) => {
+                let locked = (0..9).filter(|slot| c.locked >> slot & 1 != 0).collect::<Vec<i32>>();
+                Compound::new()
+                    .with("Items", items_to_nbt(&c.items))
+                    .with("disabled_slots", Nbt::IntArray(locked))
+                    .with("crafting_ticks_remaining", c.busy)
+            }
+            Self::Books(b) => {
+                Compound::new().with("Items", items_to_nbt(&b.items)).with("last_interacted_slot", b.last)
+            }
+            Self::Shelf(s) => {
+                Compound::new().with("Items", items_to_nbt(&s.items)).with("align_items_to_bottom", s.low)
+            }
+            Self::Parcel(p) => {
+                let tag = Compound::new().with("Items", items_to_nbt(&p.items));
+                match &p.name {
+                    Some(name) => tag.with("CustomName", name.clone()),
+                    None => tag,
+                }
+            }
+            Self::Order(order) => order.to_nbt(),
             Self::Sign(_) => self.client_nbt(),
             Self::Other(tag) => tag.clone(),
         }
@@ -281,6 +407,16 @@ impl BlockEntity {
     /// `name` is the block name without a namespace.
     pub fn from_nbt(name: &str, tag: Compound) -> Self {
         let items = |size| items_from_nbt(tag.list("Items").unwrap_or_default(), size);
+        if name.ends_with("shulker_box") {
+            let name = tag.get("CustomName").cloned();
+            return Self::Parcel(Box::new(Parcel { items: items(27), name }));
+        }
+        if name.ends_with("command_block") {
+            let mut order = Order::from_nbt(&tag);
+            // Chains usually follow the block before them without a signal.
+            order.auto |= tag.is_empty() && name.starts_with("chain");
+            return Self::Order(Box::new(order));
+        }
         if let Some(size) = container_size(name) {
             return Self::Container(items(size));
         }
@@ -308,6 +444,31 @@ impl BlockEntity {
                 items,
             }));
         }
+        if name == "crafter" {
+            let mut slots = items(9).into_iter();
+            let locked = match tag.get("disabled_slots") {
+                Some(Nbt::IntArray(slots)) => {
+                    slots.iter().filter(|slot| (0..9).contains(*slot)).fold(0, |bits, slot| bits | 1 << slot)
+                }
+                _ => 0,
+            };
+            return Self::Crafter(Box::new(Crafter {
+                items: std::array::from_fn(|_| slots.next().unwrap_or_default()),
+                locked,
+                busy: tag.int("crafting_ticks_remaining").unwrap_or(0) as i32,
+            }));
+        }
+        if name == "chiseled_bookshelf" {
+            let mut slots = items(6).into_iter();
+            let items = std::array::from_fn(|_| slots.next().unwrap_or_default());
+            return Self::Books(Box::new(Books { items, last: tag.int("last_interacted_slot").unwrap_or(-1) as i32 }));
+        }
+        if name.ends_with("_shelf") {
+            let mut slots = items(3).into_iter();
+            let items = std::array::from_fn(|_| slots.next().unwrap_or_default());
+            let low = tag.int("align_items_to_bottom").is_some_and(|v| v != 0);
+            return Self::Shelf(Box::new(Shelf { items, low }));
+        }
         if name.ends_with("sign") {
             return Self::Sign(Box::new(Sign {
                 front: Sign::read_side(tag.compound("front_text")),
@@ -322,15 +483,65 @@ impl BlockEntity {
         Self::from_nbt(name, Compound::new())
     }
 
+    /// What a block takes over from the item it was placed with
+    pub fn from_item(name: &str, item: &ItemStack) -> Option<Self> {
+        match Self::fresh(name) {
+            Self::Parcel(mut parcel) => {
+                parcel.items.iter_mut().zip(item.contents()).for_each(|(slot, item)| *slot = item);
+                parcel.name = item.custom_name();
+                Some(Self::Parcel(parcel))
+            }
+            Self::Order(mut order) => {
+                order.name = Some(item.custom_name()?);
+                Some(Self::Order(order))
+            }
+            _ => item.imprint().map(Self::Other),
+        }
+    }
+
+    /// Slots of a container
+    pub fn slots(&self) -> &[ItemStack] {
+        match self {
+            Self::Container(items) => items,
+            Self::Furnace(f) => &f.items,
+            Self::Brewing(b) => &b.items,
+            Self::Crafter(c) => &c.items,
+            Self::Books(b) => &b.items,
+            Self::Shelf(s) => &s.items,
+            Self::Parcel(p) => &p.items,
+            Self::Sign(_) | Self::Order(_) | Self::Other(_) => &[],
+        }
+    }
+
+    pub fn slots_mut(&mut self) -> &mut [ItemStack] {
+        match self {
+            Self::Container(items) => items,
+            Self::Furnace(f) => &mut f.items,
+            Self::Brewing(b) => &mut b.items,
+            Self::Crafter(c) => &mut c.items,
+            Self::Books(b) => &mut b.items,
+            Self::Shelf(s) => &mut s.items,
+            Self::Parcel(p) => &mut p.items,
+            Self::Sign(_) | Self::Order(_) | Self::Other(_) => &mut [],
+        }
+    }
+
     /// All contained items, for example to drop them when mined.
     pub fn take_items(&mut self) -> Vec<ItemStack> {
         let items = match self {
             Self::Container(items) => std::mem::take(items),
             Self::Furnace(f) => std::mem::take(&mut f.items).into(),
             Self::Brewing(b) => std::mem::take(&mut b.items).into(),
-            // The book on a lectern
-            Self::Other(tag) => tag.compound("Book").map(ItemStack::from_nbt).into_iter().collect(),
-            Self::Sign(_) => Vec::new(),
+            Self::Crafter(c) => std::mem::take(&mut c.items).into(),
+            Self::Books(b) => std::mem::take(&mut b.items).into(),
+            Self::Shelf(s) => std::mem::take(&mut s.items).into(),
+            Self::Parcel(p) => std::mem::take(&mut p.items),
+            // The book on a lectern, the disc in a jukebox, what lies in a pot
+            Self::Other(tag) => {
+                let single = ["Book", "RecordItem", "item"].into_iter().filter_map(|key| tag.compound(key));
+                single.map(ItemStack::from_nbt).collect()
+            }
+            Self::Sign(_) | Self::Order(_) => Vec::new(),
         };
         items.into_iter().filter(|i| !i.is_empty()).collect()
     }
@@ -355,10 +566,13 @@ pub fn is_furnace(name: &str) -> bool {
 pub const LOOSE: &str = "rustcraft_entities";
 /// Key in [`Chunk::extra`] for areas in which a structure determines new creatures
 pub const ZONES: &str = "rustcraft_zones";
+/// Zone around an entire fortress, including the gaps between its rooms
+pub const HULL: &str = "fortress_hull";
 
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub pos: ChunkPos,
+    pub dim: Dim,
     pub sections: [Arc<Section>; SECTIONS],
     pub light: Light,
     pub lit: bool,
@@ -373,6 +587,7 @@ impl Chunk {
     pub fn new(pos: ChunkPos, sections: [Arc<Section>; SECTIONS]) -> Self {
         Self {
             pos,
+            dim: Dim::default(),
             sections,
             light: Light::default(),
             lit: false,
@@ -385,6 +600,12 @@ impl Chunk {
     pub fn empty(pos: ChunkPos, biome: u8) -> Self {
         let section = Arc::new(Section::empty(BiomeStorage::Single(biome)));
         Self::new(pos, std::array::from_fn(|_| section.clone()))
+    }
+
+    /// The same chunk as a part of this dimension
+    pub fn within(mut self, dim: Dim) -> Self {
+        self.dim = dim;
+        self
     }
 
     /// Key of a block within the chunk.
@@ -412,7 +633,7 @@ impl Chunk {
     }
 
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u8 {
-        let section = ((y - MIN_Y) >> 4).clamp(0, SECTIONS as i32 - 1);
+        let section = (y.clamp(self.dim.min_y(), self.dim.max_y() - 1) - MIN_Y) >> 4;
         self.sections[section as usize].biomes.get(((y >> 2 & 3) << 4 | (z >> 2 & 3) << 2 | x >> 2 & 3) as usize)
     }
 
@@ -497,12 +718,17 @@ impl Chunk {
         i32::from(self.heights.motion[((z & 15) << 4 | x & 15) as usize]) + MIN_Y
     }
 
+    /// Height above the highest block of any kind
+    pub fn surface_y(&self, x: i32, z: i32) -> i32 {
+        i32::from(self.heights.surface[((z & 15) << 4 | x & 15) as usize]) + MIN_Y
+    }
+
     #[inline]
     pub fn sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
         let section = ((y - MIN_Y) >> 4) + 1;
         match self.light.sky.get(section as usize) {
             Some(s) => s.get(index(x, y, z)),
-            None if section < 0 => 0,
+            None if section < 0 || !self.dim.has_sky() => 0,
             None => 15,
         }
     }
@@ -546,6 +772,12 @@ fn is_motion_no_leaves(data: &GameData, state: u16) -> bool {
     data.has(state, state_flags::MOTION_BLOCKING_NO_LEAVES)
 }
 
+/// Heights as the game counts them: from the floor of the dimension. Nine bits are enough for all.
+pub(crate) fn relative(map: &[u16; 256], dim: Dim) -> [u64; 256] {
+    let floor = (dim.min_y() - MIN_Y) as u16;
+    map.map(|height| u64::from(height.saturating_sub(floor)))
+}
+
 /// Hides valuable blocks that are enclosed on all sides. The client receives ordinary stone instead
 /// and cannot find them with manipulated textures.
 #[derive(Clone, Debug)]
@@ -553,6 +785,7 @@ pub struct AntiXray {
     hidden: Vec<bool>,
     stone: u16,
     deepslate: u16,
+    netherrack: u16,
 }
 
 impl AntiXray {
@@ -562,7 +795,8 @@ impl AntiXray {
             let b = &data.blocks[usize::from(block)];
             hidden[usize::from(b.first_state)..usize::from(b.first_state + b.state_count)].fill(true);
         }
-        Self { hidden, stone: data.known.stone, deepslate: data.known.deepslate }
+        let netherrack = data.parse_state("minecraft:netherrack").unwrap_or(data.known.stone);
+        Self { hidden, stone: data.known.stone, deepslate: data.known.deepslate, netherrack }
     }
 
     #[inline]
@@ -591,13 +825,14 @@ pub fn encode_chunk(
     out.varint(3);
     for (kind, map) in [(1, &chunk.heights.surface), (4, &chunk.heights.motion), (5, &chunk.heights.motion_no_leaves)] {
         out.varint(kind);
-        let packed = pack_values(&map.map(u64::from), 9);
+        let packed = pack_values(&relative(map, chunk.dim), 9);
         out.varint(packed.len() as i32);
         packed.iter().for_each(|w| out.put_u64(*w));
     }
 
     let mut body = Vec::with_capacity(32 * 1024);
-    for (i, section) in chunk.sections.iter().enumerate() {
+    let range = chunk.dim.sections();
+    for (i, section) in chunk.sections.iter().enumerate().take(range.end).skip(range.start) {
         body.put_u16(section.non_air);
         body.put_u16(section.fluids);
         match xray.filter(|x| section.blocks.may_contain(|s| x.hides(s))) {
@@ -635,9 +870,13 @@ pub fn encode_chunk(
 pub fn encode_light(chunk: &Chunk, out: &mut Vec<u8>) {
     let top = chunk.sections.iter().rposition(|s| s.non_air > 0).map_or(0, |i| i + 2);
     let mut masks = [0u64; 4];
-    for i in 0..LIGHT_SECTIONS {
-        let bit = 1u64 << i;
+    // One section of light below and one above the world belong to it.
+    let range = chunk.dim.sections();
+    let range = range.start..range.end + 2;
+    for i in range.clone() {
+        let bit = 1u64 << (i - range.start);
         match &chunk.light.sky[i] {
+            _ if !chunk.dim.has_sky() => {}
             LightSection::Dark => masks[2] |= bit,
             LightSection::Full if i > top => {}
             _ => masks[0] |= bit,
@@ -651,7 +890,8 @@ pub fn encode_light(chunk: &Chunk, out: &mut Vec<u8>) {
     masks.iter().for_each(|m| out.bitset(*m));
     for (mask, sections) in [(masks[0], &chunk.light.sky), (masks[1], &chunk.light.block)] {
         out.varint(mask.count_ones() as i32);
-        sections.iter().enumerate().filter(|(i, _)| mask >> i & 1 != 0).for_each(|(_, s)| s.put(out));
+        let sections = sections[range.clone()].iter().enumerate();
+        sections.filter(|(i, _)| mask >> i & 1 != 0).for_each(|(_, s)| s.put(out));
     }
 }
 
@@ -671,7 +911,11 @@ fn obfuscate(
         // Unknown neighbor: better to hide.
         neighbors[neighbor].is_none_or(|c| opaque(c.get(x, y, z)))
     };
-    let replacement = if base_y < 0 { xray.deepslate } else { xray.stone };
+    let replacement = match chunk.dim {
+        Dim::Nether => xray.netherrack,
+        Dim::Overworld if base_y < 0 => xray.deepslate,
+        Dim::Overworld => xray.stone,
+    };
     for (i, state) in states.iter_mut().enumerate() {
         if !xray.hides(*state) {
             continue;

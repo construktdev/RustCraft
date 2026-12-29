@@ -4,11 +4,12 @@ use rc_protocol::BlockPos;
 
 use crate::entity::{Entity, Kind};
 use crate::motion::Aabb;
-use crate::packets::sound;
+use crate::packets::{self, sound};
 use crate::play::Aim;
 use crate::player::GameMode;
 use crate::props::{Cart, Load, Prop};
 use crate::server::Server;
+use crate::tame::Rope;
 use crate::world::Pid;
 
 /// Names with and without a chest
@@ -31,6 +32,8 @@ pub const SIZE: (f64, f64) = (1.375, 0.5625);
 /// Ticks under water after which everyone gets out
 pub const SUNK: u8 = 60;
 const GRAVITY: f64 = 0.04;
+/// Ticks a boat withstands a bubble column
+const BUBBLES: i32 = 60;
 /// Ticks one stroke of an oar takes
 const STROKE: u8 = 16;
 
@@ -46,6 +49,9 @@ pub struct Boat {
     sunk: u8,
     /// It was in the air in the last tick.
     aloft: bool,
+    pub rope: Rope,
+    /// Ticks it has left above a bubble column before it is dragged down or thrown up
+    pub bubbles: i32,
 }
 
 /// Where a boat is right now
@@ -69,7 +75,16 @@ impl Boat {
     pub fn by_name(name: &str) -> Option<Self> {
         let kind = NAMES.iter().position(|names| names.contains(&name))?;
         let load = if NAMES[kind][1] == name { Load::Chest } else { Load::None };
-        Some(Self { kind, hull: Cart::new(load), oars: [false; 2], stroke: [0; 2], sunk: 0, aloft: false })
+        Some(Self {
+            kind,
+            hull: Cart::new(load),
+            oars: [false; 2],
+            stroke: [0; 2],
+            sunk: 0,
+            aloft: false,
+            rope: Rope::default(),
+            bubbles: 0,
+        })
     }
 
     pub fn name(&self) -> &'static str {
@@ -191,6 +206,13 @@ impl Server {
         } else {
             self.float(entity, place, landed);
         }
+        if let Some(mut rope) = entity.rope().copied() {
+            self.tow(entity, &mut rope);
+            if let Some(own) = entity.rope_mut() {
+                *own = rope;
+            }
+        }
+        self.simmer(entity);
         self.crush_lilies(entity);
         self.bump(index, entity, rower.is_some());
         self.rehome(index, entity);
@@ -198,7 +220,8 @@ impl Server {
         self.relay_prop(entity, false);
         // Once it lies still, checking now and then is enough. Passengers and visitors wake it up.
         let calm = entity.velocity.iter().all(|v| v.abs() < 1e-3);
-        entity.set_resting(calm && entity.ground && entity.riders.is_empty() && !healing);
+        let led = entity.rope().is_some_and(|rope| rope.holder.is_some() && rope.fence.is_none());
+        entity.set_resting(calm && entity.ground && entity.riders.is_empty() && !healing && !led);
         true
     }
 
@@ -271,6 +294,40 @@ impl Server {
             entity.velocity[1] = (entity.velocity[1] + lift * (GRAVITY / 0.65)) * 0.75;
         }
         self.drift(entity, 0.0);
+    }
+
+    /// On top of a bubble column a boat begins to wobble until it is dragged down or thrown up.
+    fn simmer(&mut self, entity: &mut Entity) {
+        let column = self.world.column(&self.tables, entity.body());
+        let rowed = self.rower(entity).is_some();
+        let (id, cell) = (entity.id, entity.cell);
+        let Some(boat) = boat_of(entity) else { return };
+        let before = boat.bubbles;
+        boat.bubbles = match column {
+            Some((_, true)) if before == 0 => BUBBLES,
+            Some((_, true)) => before - 1,
+            _ => 0,
+        };
+        let tips = before == 1 && boat.bubbles == 0;
+        if (before == 0) != (boat.bubbles == 0) {
+            self.tracker.emit(cell, &entity.metadata());
+        }
+        match column {
+            Some((true, true)) if tips => {
+                self.unload(entity);
+                self.tracker.emit(cell, &packets::entity_event(id, 71));
+                entity.velocity[1] -= 0.7;
+            }
+            Some((false, true)) if tips => {
+                self.tracker.emit(cell, &packets::entity_event(id, 72));
+                entity.velocity[1] = 0.6;
+            }
+            // Whoever rows feels the pull on their own.
+            Some((_, false)) if !rowed => {
+                entity.velocity[1] = self.world.buoyed(&self.tables, entity.body(), entity.velocity[1]);
+            }
+            _ => {}
+        }
     }
 
     fn crush_lilies(&mut self, entity: &Entity) {

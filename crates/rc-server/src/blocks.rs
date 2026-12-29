@@ -5,6 +5,7 @@
 use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::BlockPos;
 use rc_world::ChunkPos;
+use rc_world::worldgen::Temperatures;
 
 use crate::inventory::Kind;
 use crate::support::{Grounds, Scene, Support, gaze};
@@ -29,7 +30,7 @@ pub fn face_of(name: &str) -> usize {
 }
 
 /// Horizontal rotation by 90 degrees, clockwise when seen from above.
-fn clockwise(face: usize) -> usize {
+pub fn clockwise(face: usize) -> usize {
     match face {
         2 => 5,
         5 => 3,
@@ -73,6 +74,7 @@ pub enum Usage {
     Furnace,
     EnderChest,
     Bed,
+    Anchor,
     Sign,
     Cake,
     Candle,
@@ -89,6 +91,8 @@ pub enum Growth {
     None,
     /// Age up to the maximum
     Crop,
+    /// Like crops, but without light and farmland
+    Wart,
     Sapling,
     Tall {
         max: i32,
@@ -99,6 +103,8 @@ pub enum Growth {
     Farmland,
     Ice,
     SnowLayer,
+    /// Copper that has not finished aging
+    Patina,
 }
 
 /// What blocks do to players who touch them.
@@ -155,6 +161,18 @@ pub struct Tables {
     pub cuts: Vec<Option<(u16, Cut)>>,
     /// Waxed form of a block
     pub waxed: Vec<Option<u16>>,
+    /// What copper turns into next
+    pub older: Vec<Option<u16>>,
+    /// How far unwaxed copper has aged, 0 to 3
+    pub patina: Vec<Option<u8>>,
+    pub rods: BlockSet,
+    /// Block of a bubble column, and what lets one rise
+    pub bubbles: u16,
+    pub drags: BlockSet,
+    pub lifts: BlockSet,
+    /// Ground on which fire never dies
+    pub eternal: BlockSet,
+    pub climate: Temperatures,
 }
 
 /// Name of the block an axe leaves behind. Not every one of them exists.
@@ -177,11 +195,22 @@ impl Tables {
         let set = |name: &str| data.block_set(name);
         let [leaf_anchor, gates] = ["prevents_nearby_leaf_decay", "fence_gates"].map(set);
         let mut grounds = Grounds::new(data);
-        let traits = classify(data, &mut grounds);
+        let mut traits = classify(data, &mut grounds);
         let cuts = data.blocks.iter().map(|b| {
             let (name, cut) = cut(b.short_name());
             Some((data.block_id(&name)?, cut))
         });
+        let cuts: Vec<Option<(u16, Cut)>> = cuts.collect();
+        let mut older = vec![None; data.blocks.len()];
+        let mut patina = vec![None; data.blocks.len()];
+        for (block, (cut, name)) in (0u16..).zip(cuts.iter().zip(data.blocks.iter().map(|b| b.short_name()))) {
+            let Some((younger, Cut::Scrape)) = *cut else { continue };
+            older[usize::from(younger)] = Some(block);
+            traits[usize::from(younger)].growth = Growth::Patina;
+            let stage = ["exposed", "weathered", "oxidized"].iter().position(|stage| name.starts_with(stage));
+            patina[usize::from(block)] = stage.map(|stage| stage as u8 + 1);
+            patina[usize::from(younger)].get_or_insert(0);
+        }
         let waxed = data.blocks.iter().map(|b| data.block_id(&format!("waxed_{}", b.short_name())));
         Self {
             traits,
@@ -194,8 +223,16 @@ impl Tables {
             farmland_from: set("turns_into_farmland"),
             path_from: set("turns_into_dirt_path"),
             logs: set("logs"),
-            cuts: cuts.collect(),
+            cuts,
             waxed: waxed.collect(),
+            older,
+            patina,
+            rods: set("lightning_rods"),
+            bubbles: data.block_id("bubble_column").unwrap_or(0),
+            drags: set("enables_bubble_column_drag_down"),
+            lifts: set("enables_bubble_column_push_up"),
+            eternal: set("infiniburn_overworld"),
+            climate: Temperatures::new(&data.worldgen).expect("complete biomes in the data file"),
         }
     }
 
@@ -260,14 +297,17 @@ fn classify(data: &GameData, grounds: &mut Grounds) -> Vec<Traits> {
                 "lectern" => Usage::Lectern,
                 _ if name.ends_with("cauldron") => Usage::Cauldron,
                 _ if rc_world::chunk::is_furnace(name) => Usage::Furnace,
+                "crafter" => Usage::Container,
                 _ if rc_world::chunk::container_size(name).is_some() => Usage::Container,
+                "respawn_anchor" => Usage::Anchor,
                 _ if pair == Pair::Bed => Usage::Bed,
                 _ if name.ends_with("_sign") => Usage::Sign,
                 _ if block.has("candles") => Usage::Candle,
                 _ => Usage::None,
             };
             let growth = match name {
-                "wheat" | "carrots" | "potatoes" | "beetroots" | "nether_wart" | "sweet_berry_bush" => Growth::Crop,
+                "nether_wart" => Growth::Wart,
+                "wheat" | "carrots" | "potatoes" | "beetroots" | "sweet_berry_bush" => Growth::Crop,
                 "cactus" | "sugar_cane" => Growth::Tall { max: 3 },
                 "grass_block" | "mycelium" => Growth::Spreading,
                 "farmland" => Growth::Farmland,
@@ -460,6 +500,21 @@ impl World {
         let name = block.short_name();
         let look = horizontal(placing.yaw);
         let mut state = base;
+        if name == "crafter" {
+            let (front, top) = match placing.pitch {
+                p if p > 45.0 => ("up", FACES[look]),
+                p if p < -45.0 => ("down", FACES[opposite(look)]),
+                _ => (FACES[opposite(look)], "up"),
+            };
+            return data.with(state, "orientation", &format!("{front}_{top}"));
+        }
+        if name.ends_with("rail") {
+            return data.with(state, "shape", if look >= 4 { "east_west" } else { "north_south" });
+        }
+        if name == "redstone_wire" {
+            // A single wire starts out as a cross.
+            return FACES[2..].iter().fold(state, |state, side| data.with(state, side, "side"));
+        }
         if block.has("axis") {
             state = data.with(state, "axis", ["y", "z", "x"][face / 2]);
         }
@@ -503,6 +558,7 @@ impl World {
                     }
                 }
                 "observer" => seen,
+                "calibrated_sculk_sensor" => look,
                 "end_rod" | "lightning_rod" | "ladder" => face,
                 _ if name.ends_with("shulker_box")
                     || name.ends_with("amethyst_bud")
@@ -598,6 +654,28 @@ impl World {
             _ => None,
         }
         .filter(|other| self.block_id_at(*other) == self.block_id_at(pos))
+    }
+
+    /// Turns a block into a related one, including its second half (doors, double chests), and keeps the
+    /// content. Returns the cells it changed.
+    pub fn transform(&mut self, pos: BlockPos, block: u16) -> Vec<BlockPos> {
+        let data = self.data;
+        let half = match data.prop(self.block(pos), "half") {
+            Some("upper") => Some(pos.offset(0, -1, 0)),
+            Some("lower") => Some(pos.offset(0, 1, 0)),
+            _ => self.chest_partner(pos),
+        };
+        let half = half.filter(|other| self.block_id_at(*other) == self.block_id_at(pos));
+        let cells: Vec<BlockPos> = std::iter::once(pos).chain(half).collect();
+        for pos in &cells {
+            let content = self.entity(*pos).cloned();
+            let next = data.copy_props(self.block(*pos), data.blocks[usize::from(block)].default_state);
+            self.place(*pos, next);
+            if let Some(content) = content {
+                self.set_entity(*pos, content);
+            }
+        }
+        cells
     }
 
     /// Runs a check with the surroundings of blocks in this world.

@@ -31,6 +31,8 @@ pub enum Kind {
     /// Dropper and dispenser
     Dispenser,
     Hopper,
+    /// Nine slots that can be locked. The preview of the result follows after the player inventory.
+    Crafter,
     Shulker,
     /// Saddle, body armor and this many columns of luggage
     Mount {
@@ -85,7 +87,7 @@ impl Kind {
             Self::Crafting => 10,
             Self::Chest(rows) => usize::from(rows) * 9,
             Self::Furnace(_) => 3,
-            Self::Dispenser => 9,
+            Self::Dispenser | Self::Crafter => 9,
             Self::Hopper => 5,
             Self::Shulker => 27,
             Self::Mount { columns, .. } => 2 + 3 * usize::from(columns),
@@ -110,6 +112,7 @@ impl Kind {
             Self::Furnace(_) => "minecraft:furnace",
             Self::Dispenser => "minecraft:generic_3x3",
             Self::Hopper => "minecraft:hopper",
+            Self::Crafter => "minecraft:crafter_3x3",
             Self::Shulker => "minecraft:shulker_box",
             Self::Stonecutter => "minecraft:stonecutter",
             Self::Smithing => "minecraft:smithing",
@@ -255,6 +258,7 @@ impl Board<'_> {
             _ if slot < self.main() && (self.kind.makes() || self.kind.loose() || self.kind == Kind::Brewing) => {
                 self.kind == Kind::Crafting || benches::accepts(self.data, self.kind, slot, item)
             }
+            Kind::Crafter if slot < 9 => self.bench.closed >> slot & 1 == 0,
             Kind::Shulker if slot < 27 => !self.data.item(item.id).name.ends_with("shulker_box"),
             _ => true,
         }

@@ -549,7 +549,12 @@ impl Region<'_> {
             Need::Afloat => (self.is_water_source(below) || on_soil()) && no_fluid(),
             // During generation full daylight applies everywhere, which mushrooms only tolerate on
             // a few grounds.
-            Need::Mushroom => shapes.mushroom_grounds.contains(self.block(self.get(below))),
+            Need::Mushroom => {
+                // Without a sky everything counts as dark at this point.
+                let ground = self.get(below);
+                shapes.mushroom_grounds.contains(self.block(ground))
+                    || !self.dim().has_sky() && data.has(ground, state_flags::FULL_OPAQUE)
+            }
             Need::SeaPickle => {
                 let ground = self.get(below);
                 data.is_sturdy(ground, UP) || data.collision(ground).iter().any(|b| b[4] >= 1.0)

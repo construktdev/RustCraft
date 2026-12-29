@@ -2,7 +2,7 @@
 
 use rc_data::state_flags;
 use rc_protocol::{BlockPos, Compound, Nbt};
-use rc_world::chunk::{BlockEntity, MAX_Y, MIN_Y};
+use rc_world::chunk::BlockEntity;
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::benches::{self, Work};
@@ -13,7 +13,7 @@ use crate::packets::{self, sound};
 use crate::play::Aim;
 use crate::player::GameMode;
 use crate::server::Server;
-use crate::world::Pid;
+use crate::world::{Pid, TickKind};
 
 const PRIMARY: &str = "primary_effect";
 const SECONDARY: &str = "secondary_effect";
@@ -56,6 +56,10 @@ impl Server {
             (Kind::Beacon, Some(BlockEntity::Other(tag))) => {
                 let power = |key| tag.string(key).and_then(|n| self.data.effect_id(n)).map_or(0, |id| id + 1);
                 vec![self.pyramid(window.source.0), power(PRIMARY), power(SECONDARY)]
+            }
+            (Kind::Crafter, Some(BlockEntity::Crafter(crafter))) => {
+                let ready = self.world.flag(self.world.block(window.source.0), "triggered");
+                (0..9).map(|slot| i32::from(crafter.locked >> slot & 1)).chain([i32::from(ready)]).collect()
             }
             (Kind::Lectern, Some(BlockEntity::Other(tag))) => vec![tag.int("Page").unwrap_or(0) as i32],
             _ => Vec::new(),
@@ -106,7 +110,7 @@ impl Server {
         if let Some(id) = self.data.block_id(next) {
             self.world.place(pos, self.data.copy_props(state, self.data.blocks[usize::from(id)].default_state));
             // For everyone who has it open it is still the same anvil.
-            for (_, player) in self.players.iter_mut() {
+            for (_, player) in self.players.locals_mut() {
                 if let Some(window) = player.window.as_mut().filter(|w| w.source.0 == pos) {
                     window.source.1 = id;
                 }
@@ -235,7 +239,7 @@ impl Server {
             let state = self.world.block(BlockPos::new(pos.x, y, pos.z));
             data.dampening[usize::from(state)] < 15 || state == data.known.bedrock
         };
-        if !(pos.y + 1..MAX_Y).all(clear) {
+        if !(pos.y + 1..self.world.dim.max_y()).all(clear) {
             return 0;
         }
         let layer = |depth: &i32| {
@@ -243,7 +247,7 @@ impl Server {
                 let state = self.world.block(pos.offset(x, -depth, z));
                 self.tables.beacon_base.contains(data.block_of[usize::from(state)])
             };
-            pos.y - depth >= MIN_Y && (-depth..=*depth).all(|x| (-depth..=*depth).all(|z| solid(x, z)))
+            pos.y - depth >= self.world.dim.min_y() && (-depth..=*depth).all(|x| (-depth..=*depth).all(|z| solid(x, z)))
         };
         (1..=4).take_while(layer).count() as i32
     }
@@ -293,7 +297,7 @@ impl Server {
             let reach = f64::from(levels * 10 + 10);
             let [x, y, z] = [pos.x, pos.y, pos.z].map(f64::from);
             let zone = Aabb { min: [x - reach, y - reach, z - reach], max: [x + 1.0 + reach, 1e6, z + 1.0 + reach] };
-            for pid in self.players.ids() {
+            for pid in self.players.local_ids() {
                 let body = self.players[pid].body();
                 if (0..3).all(|i| body.min[i] < zone.max[i] && body.max[i] > zone.min[i]) {
                     for (id, level) in &doses {
@@ -342,7 +346,8 @@ impl Server {
             }
             let state = self.world.block(pos);
             self.world.set_entity(pos, BlockEntity::Other(Compound::new()));
-            self.world.place(pos, self.data.with(state, "has_book", "false"));
+            let empty = self.world.flagged(state, "powered", false);
+            self.world.place(pos, self.data.with(empty, "has_book", "false"));
             self.close_window(pid, true);
             if !self.players[pid].collect(&mut book) {
                 self.throw(pid, book);
@@ -357,8 +362,17 @@ impl Server {
             100.. => button - 100,
             _ => return,
         };
-        let page = wanted.clamp(0, book.pages().max(1) as i32 - 1);
+        let (before, page) = (page, wanted.clamp(0, book.pages().max(1) as i32 - 1));
         tag.put("Page", page);
+        if page == before {
+            return;
+        }
+        // Every page turned gives a short signal.
+        let state = self.world.block(pos);
+        if !self.world.flag(state, "powered") {
+            self.world.place(pos, self.world.flagged(state, "powered", true));
+        }
+        self.world.schedule(pos, 2, TickKind::Block);
         self.sound("item.book.page_turn", sound::BLOCKS, middle(pos), 1.0, 1.0);
     }
 

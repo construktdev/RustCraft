@@ -4,12 +4,13 @@
 use bytes::BufMut;
 use rc_data::ids::PlayOut;
 use rc_data::{GameData, data};
-use rc_protocol::{BlockPos, Nbt, Text, Uuid, Write};
+use rc_protocol::{BlockPos, Compound, Nbt, Text, Uuid, Write};
 use rc_world::{ChunkPos, ItemStack};
 
 use crate::effects::{Effect, Modifier};
 use crate::folk::Offer;
 use crate::maps::Marker;
+use crate::scores::{Note, Objective};
 
 pub type Buf = Vec<u8>;
 
@@ -179,6 +180,59 @@ pub fn block_update(pos: BlockPos, state: u16) -> Buf {
     out
 }
 
+/// Change of a scoreboard
+pub fn board(note: &Note) -> Buf {
+    let ids = ids();
+    let objective = |name: &str, action: u8, objective: Option<&Objective>| {
+        let mut out = begin(ids.set_objective);
+        out.string(name);
+        out.push(action);
+        if let Some(objective) = objective {
+            objective.title.write_network(&mut out);
+            out.varint(i32::from(objective.hearts));
+            out.boolean(false);
+        }
+        out
+    };
+    match note {
+        Note::Added(name, entry) => objective(name, 0, Some(entry)),
+        Note::Removed(name) => objective(name, 1, None),
+        Note::Changed(name, entry) => objective(name, 2, Some(entry)),
+        Note::Shown(slot, name) => {
+            let mut out = begin(ids.set_display_objective);
+            out.varint(*slot as i32);
+            out.string(name.as_deref().unwrap_or_default());
+            out
+        }
+        Note::Score(holder, name, value) => {
+            let mut out = begin(ids.set_score);
+            out.string(holder);
+            out.string(name);
+            out.varint(*value);
+            // Neither a name nor a number format of its own
+            out.boolean(false);
+            out.boolean(false);
+            out
+        }
+        Note::Reset(holder, name) => {
+            let mut out = begin(ids.reset_score);
+            out.string(holder);
+            out.boolean(true);
+            out.string(name);
+            out
+        }
+    }
+}
+
+/// Content of a block for a single player
+pub fn block_entity(pos: BlockPos, kind: i32, content: Compound) -> Buf {
+    let mut out = begin(ids().block_entity_data);
+    out.position(pos);
+    out.varint(kind);
+    Nbt::Compound(content).write_network(&mut out);
+    out
+}
+
 pub fn block_ack(sequence: i32) -> Buf {
     let mut out = begin(ids().block_changed_ack);
     out.varint(sequence);
@@ -212,6 +266,22 @@ pub fn particles(kind: i32, at: [f64; 3], count: i32, spread: [f32; 3], speed: f
     at.iter().for_each(|v| out.put_f64(*v));
     spread.iter().chain(&[speed; 3]).for_each(|v| out.put_f32(*v));
     out.varint(count);
+    out.varint(0);
+    out
+}
+
+/// A vibration flying to a sensor
+pub fn ripple(kind: i32, from: [f64; 3], pos: BlockPos, ticks: i32) -> Buf {
+    let mut out = begin(ids().level_particles);
+    out.varint(kind);
+    // The target is a block, not an entity.
+    out.varint(0);
+    out.position(pos);
+    out.varint(ticks);
+    out.extend_from_slice(&[0, 0]);
+    from.iter().for_each(|v| out.put_f64(*v));
+    [0f32; 6].iter().for_each(|v| out.put_f32(*v));
+    out.varint(1);
     out.varint(0);
     out
 }
@@ -788,6 +858,19 @@ impl Meta {
     pub fn item(self, index: u8, value: &ItemStack) -> Self {
         let mut out = self.entry(index, 7);
         value.write(&mut out.0);
+        out
+    }
+
+    pub fn string(self, index: u8, value: &str) -> Self {
+        let mut out = self.entry(index, 4);
+        out.0.string(value);
+        out
+    }
+
+    /// Formatted text
+    pub fn text(self, index: u8, value: &Nbt) -> Self {
+        let mut out = self.entry(index, 5);
+        value.write_network(&mut out.0);
         out
     }
 

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use rc_data::GameData;
+use rc_data::raw::Rules;
 use rc_protocol::BlockPos;
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -15,7 +16,7 @@ use super::random::Random;
 use super::region::Region;
 use super::template::Template;
 use super::values::{Weighted, field, float, kind, list};
-use super::{Tables, dripstone, ice, multiface, plant, stone, tree};
+use super::{Tables, dripstone, ice, multiface, nether, plant, stone, tree};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -27,6 +28,7 @@ pub trait Feature: Send + Sync {
 /// Compiles the descriptions in the game data and keeps what has already been compiled.
 pub struct Library<'a> {
     pub data: &'static GameData,
+    pub rules: &'a Rules,
     pub tables: &'a Tables,
     pub seed: i64,
     features: FxHashMap<String, Arc<dyn Feature>>,
@@ -36,9 +38,10 @@ pub struct Library<'a> {
 }
 
 impl<'a> Library<'a> {
-    pub fn new(tables: &'a Tables, seed: i64) -> Self {
+    pub fn new(tables: &'a Tables, rules: &'a Rules, seed: i64) -> Self {
         Self {
             data: tables.data,
+            rules,
             tables,
             seed,
             features: FxHashMap::default(),
@@ -48,13 +51,13 @@ impl<'a> Library<'a> {
         }
     }
 
-    pub fn entry(&self, section: &str, name: &str) -> Result<&'static Value> {
-        let entries = self.data.worldgen.entries.get(section);
+    pub fn entry(&self, section: &str, name: &str) -> Result<&'a Value> {
+        let entries = self.rules.get(section);
         entries.and_then(|e| e.get(rc_data::short(name))).ok_or_else(|| format!("worldgen/{section}/{name} is missing"))
     }
 
     /// Names from an entry, a list or a tag with `#`.
-    pub fn names(&self, section: &str, json: &'static Value) -> Result<Vec<&'static str>> {
+    pub fn names(&self, section: &str, json: &'a Value) -> Result<Vec<&'a str>> {
         let single = std::slice::from_ref(json);
         let mut out = Vec::new();
         for entry in json.as_array().map_or(single, Vec::as_slice) {
@@ -161,6 +164,14 @@ impl<'a> Library<'a> {
             "coral_claw" => make!(plant::CoralClaw),
             "tree" => make!(tree::Tree),
             "fallen_tree" => make!(tree::Fallen),
+            "delta_feature" => make!(nether::Delta),
+            "huge_fungus" => make!(nether::Fungus),
+            "netherrack_replace_blobs" => make!(nether::Lump),
+            "random_neighbor_spread" => make!(nether::Cluster),
+            "scattered_ore" => make!(stone::Scattered),
+            "single_block_pillar" => make!(nether::Post),
+            "projected_random_patchy_square" => make!(nether::Patchwork),
+            "stepped_column_cluster" => make!(nether::Steps),
             "template" => make!(super::template::Placement),
             "random_selector" => {
                 let options = list(json, "features")?
@@ -180,7 +191,7 @@ impl<'a> Library<'a> {
             "sequence" => Arc::new(Choice::Sequence(self.placed_list(field(json, "features")?)?)),
             "overlay" => Arc::new(Choice::All(self.placed_list(field(json, "features")?)?)),
             "no_op" => Arc::new(Choice::All(Vec::new())),
-            // Nether, End and bone meal do not occur when generating the Overworld.
+            // The End and bone meal do not occur here.
             other => return Err(format!("Unknown feature {other}")),
         })
     }

@@ -334,6 +334,49 @@ impl Layers {
         Ok(Self(layers))
     }
 
+    /// Like [`Self::parse`], but seeded the way the Nether has chosen its biomes ever since.
+    pub fn old(json: &Value, random: &mut Random) -> Result<Self, String> {
+        /// Values that an unused octave would have drawn
+        const SKIPPED: usize = 262;
+        let first = json["base_octave"].as_i64().ok_or("Noise without base_octave")? as i32;
+        let count = json["octave_count"].as_i64().unwrap_or(1) as i32;
+        let mut plain = Self::parse(json, &mut random.clone())?.0;
+        let weights: Vec<f64> =
+            json["amplitude_modifiers"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+        let used = |i: i32| i < count && weights.get(i as usize).is_none_or(|w| *w != 0.0);
+        let top = -first;
+        if top < count - 1 {
+            return Err("This noise has octaves that are too fine".to_owned());
+        }
+        // The finest octave comes first, twice over: once per half.
+        let numbers: Vec<i32> = (0..count).filter(|i| used(*i)).collect();
+        let mut halves = [Vec::new(), Vec::new()];
+        for half in &mut halves {
+            let mut found: Vec<Option<Perlin>> = vec![None; count as usize];
+            let finest = Perlin::new(random);
+            if used(top) {
+                found[top as usize] = Some(finest);
+            }
+            for i in (0..top).rev() {
+                if used(i) {
+                    found[i as usize] = Some(Perlin::new(random));
+                } else {
+                    random.skip(SKIPPED);
+                }
+            }
+            half.extend(found.into_iter().flatten());
+        }
+        let [one, two] = halves;
+        for (i, (one, two)) in one.into_iter().zip(two).enumerate() {
+            plain[i * 2].noise = one;
+            plain[i * 2 + 1].noise = two;
+        }
+        // The sum is formed half by half.
+        let mut layers: Vec<Option<Layer>> = plain.into_iter().map(Some).collect();
+        let order = (0..2).flat_map(|half| (0..numbers.len()).map(move |i| i * 2 + half));
+        Ok(Self(order.filter_map(|i| layers[i].take()).collect()))
+    }
+
     /// The stepped base noise from which mountains and overhangs arise.
     pub fn terraced(random: &mut Random, count: i32, smear: f64, total: f64) -> Self {
         let mut frequency = 1.0;

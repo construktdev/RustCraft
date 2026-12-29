@@ -73,7 +73,7 @@ impl Pool {
 }
 
 /// After this time without work, a thread gives back its working memory.
-const REST: Duration = Duration::from_secs(10);
+const REST: Duration = Duration::from_secs(3);
 
 fn run(queues: &[Receiver<Job>; 3], open: &AtomicUsize) {
     let mut alive = [true; 3];
@@ -87,6 +87,7 @@ fn run(queues: &[Receiver<Job>; 3], open: &AtomicUsize) {
             recv(pick(2)) -> job => (2, job),
             default(if rested { Duration::from_secs(3600) } else { REST }) => {
                 rc_world::light::rest();
+                rc_protocol::frame::rest();
                 rested = true;
                 continue;
             }

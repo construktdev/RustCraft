@@ -18,6 +18,8 @@ use crate::world::Pid;
 
 /// A leash pulls from this distance on and snaps at the other.
 const LEASH: (f64, f64) = (6.0, 12.0);
+/// How hard a tight leash pulls a boat for every block it is too long
+const PULL: f64 = 0.11;
 /// Ticks an animal remembers whom it defends its owner against
 const LOYALTY: i32 = 600;
 
@@ -213,13 +215,16 @@ impl Mob {
         let mut out = Vec::new();
         let banner = self.band.as_ref().filter(|band| band.captain).map(|_| crate::raid::ominous_banner());
         let head = banner.unwrap_or_default();
-        let worn = [(0, &self.held), (5, &head), (6, &self.bond.armor), (7, &self.bond.saddle)];
-        let worn: Vec<_> = worn.into_iter().filter(|(_, item)| !item.is_empty()).collect();
+        let [helmet, chest, legs, feet] = &self.hoard.plates;
+        let head = if head.is_empty() { helmet } else { &head };
+        let worn = [(0, &self.held), (1, &self.hoard.prize), (2, feet), (3, legs), (4, chest), (5, head)];
+        let worn = worn.into_iter().chain([(6, &self.bond.armor), (7, &self.bond.saddle)]);
+        let worn: Vec<_> = worn.filter(|(_, item)| !item.is_empty()).collect();
         if !worn.is_empty() {
             out.push(packets::equipment(id, &worn));
         }
         out.extend(self.abilities(id));
-        if let Some(holder) = self.leash {
+        if let Some(holder) = self.rope.holder {
             out.push(packets::link(id, holder));
         }
         out
@@ -237,12 +242,17 @@ impl Mob {
             list.push((attribute("movement_speed")?, self.bond.pace, Vec::new()));
             list.push((attribute("jump_strength")?, self.bond.spring, Vec::new()));
         }
+        if self.treads_lava() {
+            list.push((attribute("movement_speed")?, self.species.speed * self.chill(), Vec::new()));
+        }
         (!list.is_empty()).then(|| packets::attributes(id, &list))
     }
 
     /// Protection of what it wears
     pub fn plating(&self) -> f32 {
-        if self.bond.armor.is_empty() { 0.0 } else { data().item(self.bond.armor.id).armor }
+        let armor = |item: &ItemStack| if item.is_empty() { 0.0 } else { data().item(item.id).armor };
+        let skin = if self.species.name == "magma_cube" { 3.0 * self.size as f32 } else { 0.0 };
+        armor(&self.bond.armor) + self.hoard.plates.iter().map(armor).sum::<f32>() + skin
     }
 
     pub fn gear_sound(&self, slot: usize) -> &'static str {
@@ -308,6 +318,51 @@ impl Mob {
     }
 }
 
+/// The leash of an animal or a boat
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rope {
+    /// Entity that holds it
+    pub holder: Option<i32>,
+    /// Fence it is tied to
+    pub fence: Option<BlockPos>,
+}
+
+impl Rope {
+    /// Only knots on fences outlive unloading.
+    pub fn store(&self, tag: &mut Compound) {
+        if let Some(fence) = self.fence {
+            tag.put("leash", Nbt::IntArray(vec![fence.x, fence.y, fence.z]));
+        }
+    }
+
+    pub fn restore(tag: &Compound) -> Self {
+        let fence = match tag.get("leash") {
+            Some(Nbt::IntArray(at)) => <[i32; 3]>::try_from(&at[..]).ok().map(|[x, y, z]| BlockPos::new(x, y, z)),
+            _ => None,
+        };
+        Self { holder: None, fence }
+    }
+}
+
+impl Entity {
+    /// The leash, if something like this can have one
+    pub fn rope(&self) -> Option<&Rope> {
+        match &self.kind {
+            Kind::Mob(mob) => Some(&mob.rope),
+            Kind::Prop(prop) => prop.rope(),
+            _ => None,
+        }
+    }
+
+    pub fn rope_mut(&mut self) -> Option<&mut Rope> {
+        match &mut self.kind {
+            Kind::Mob(mob) => Some(&mut mob.rope),
+            Kind::Prop(prop) => prop.rope_mut(),
+            _ => None,
+        }
+    }
+}
+
 impl Server {
     pub fn owned_by(&self, mob: &Mob, pid: Pid) -> bool {
         mob.bond.owner == Some(self.players[pid].profile.id)
@@ -316,7 +371,7 @@ impl Server {
     /// Entity of the owner if they are here.
     pub fn owner_of(&self, mob: &Mob) -> Option<Pid> {
         let owner = mob.bond.owner?;
-        self.players.iter().find(|(_, p)| p.profile.id == owner && p.present()).map(|(pid, _)| pid)
+        self.players.locals().find(|(_, p)| p.profile.id == owner && p.present()).map(|(pid, _)| pid)
     }
 
     /// An animal accepts this player.
@@ -375,17 +430,18 @@ impl Server {
         let mine = self.owned_by(mob, pid);
         let id = entity.id;
 
-        if let Some(holder) = mob.leash
+        if let Some(holder) = mob.rope.holder
             && (name == "shears" || holder == self.players[pid].entity && !offhand)
         {
-            self.unleash(entity, mob, self.players[pid].mode != GameMode::Creative);
+            self.unleash(entity, &mut mob.rope, self.players[pid].mode != GameMode::Creative);
             if name == "shears" {
                 self.wear_hand(pid, offhand, 1);
             }
             return Deed::Done;
         }
-        if name == "lead" && mob.leash.is_none() && mob.leashable() {
-            self.tie(entity, mob, self.players[pid].entity);
+        if name == "lead" && mob.rope.holder.is_none() && mob.leashable() {
+            mob.kept = true;
+            self.tie(entity, &mut mob.rope, self.players[pid].entity);
             self.consume(pid, offhand);
             return Deed::Done;
         }
@@ -576,7 +632,7 @@ impl Server {
             mob.halt();
             return true;
         }
-        if !mob.pet() || !mob.bond.tame || mob.leash.is_some() || entity.vehicle.is_some() {
+        if !mob.pet() || !mob.bond.tame || mob.rope.holder.is_some() || entity.vehicle.is_some() {
             return false;
         }
         let Some(owner) = self.owner_of(mob) else { return false };
@@ -659,18 +715,17 @@ impl Server {
 
     // ---- Leashes ---------------------------------------------------------------------
 
-    pub fn tie(&mut self, entity: &Entity, mob: &mut Mob, holder: i32) {
-        (mob.leash, mob.tether, mob.kept) = (Some(holder), None, true);
+    pub fn tie(&mut self, entity: &Entity, rope: &mut Rope, holder: i32) {
+        *rope = Rope { holder: Some(holder), fence: None };
         self.tracker.emit(entity.cell, &packets::link(entity.id, holder));
         self.sound("item.lead.tied", sound::NEUTRAL, entity.pos, 1.0, 1.0);
         self.world.touch(entity.cell);
     }
 
-    pub fn unleash(&mut self, entity: &Entity, mob: &mut Mob, drop: bool) {
-        if mob.leash.take().is_none() {
+    pub fn unleash(&mut self, entity: &Entity, rope: &mut Rope, drop: bool) {
+        if std::mem::take(rope).holder.is_none() {
             return;
         }
-        mob.tether = None;
         self.tracker.emit(entity.cell, &packets::link(entity.id, 0));
         self.sound("item.lead.untied", sound::NEUTRAL, entity.pos, 1.0, 1.0);
         self.world.touch(entity.cell);
@@ -679,11 +734,11 @@ impl Server {
         }
     }
 
-    /// Animals whose leash this entity holds
+    /// Animals and boats whose leash this entity holds
     pub fn leashed_to(&self, holder: i32) -> impl Iterator<Item = usize> {
         self.entities
             .iter()
-            .filter(move |(_, e)| matches!(&e.kind, Kind::Mob(mob) if mob.leash == Some(holder)))
+            .filter(move |(_, e)| e.rope().is_some_and(|rope| rope.holder == Some(holder)))
             .map(|(index, _)| index)
     }
 
@@ -704,7 +759,7 @@ impl Server {
         true
     }
 
-    /// Hands the leashes of these animals to someone else.
+    /// Hands the leashes of these animals and boats to someone else.
     fn pass_leashes(&mut self, led: &[usize], holder: i32) {
         let post = self.entities.by_id(holder).and_then(|i| self.entities.get(i));
         let post = post.filter(|e| matches!(&e.kind, Kind::Prop(prop) if matches!(**prop, Prop::Knot)));
@@ -712,8 +767,9 @@ impl Server {
         for index in led {
             let Some(entity) = self.entities.get_mut(*index) else { continue };
             let (id, cell) = (entity.id, entity.cell);
-            if let Kind::Mob(mob) = &mut entity.kind {
-                (mob.leash, mob.tether) = (Some(holder), fence);
+            entity.set_resting(false);
+            if let Some(rope) = entity.rope_mut() {
+                *rope = Rope { holder: Some(holder), fence };
                 self.tracker.emit(cell, &packets::link(id, holder));
                 self.world.touch(cell);
             }
@@ -735,28 +791,29 @@ impl Server {
         }
     }
 
-    /// Pulls a leashed animal after its holder.
-    pub fn tug(&mut self, entity: &mut Entity, mob: &mut Mob) {
-        if let Some(fence) = mob.tether
-            && mob.leash.is_none()
+    /// Holds a leash together: ties it to its fence again after loading and lets it snap when it gets
+    /// too long. Returns the place of the holder and how far away it is.
+    pub fn taut(&mut self, entity: &Entity, rope: &mut Rope) -> Option<([f64; 3], f64)> {
+        if let Some(fence) = rope.fence
+            && rope.holder.is_none()
         {
             // Back from the disk: tie the knot again as soon as the fence is there.
             if !self.world.is_loaded(ChunkPos::of(fence)) {
-                return;
+                return None;
             }
             let stands = self.data.block(self.world.block(fence)).short_name().ends_with("_fence");
             match self.knot_at(fence).filter(|_| stands) {
                 Some(knot) => {
-                    mob.leash = Some(knot);
+                    rope.holder = Some(knot);
                     self.tracker.emit(entity.cell, &packets::link(entity.id, knot));
                 }
                 None => {
-                    mob.tether = None;
+                    rope.fence = None;
                     self.scatter(entity.pos, ItemStack::new(self.data.item_id("lead").unwrap_or(0), 1));
                 }
             }
         }
-        let Some(holder) = mob.leash else { return };
+        let holder = rope.holder?;
         let place = match self.players.by_entity(holder) {
             Some(pid) => self.players.get(pid).filter(|p| p.present()).map(|p| p.pos),
             None => self.entities.by_id(holder).and_then(|i| self.entities.get(i)).map(|e| e.pos),
@@ -764,26 +821,45 @@ impl Server {
         let Some(place) = place else {
             // Whoever has their turn right now is not in their place, but still exists.
             if self.entities.by_id(holder).is_none() {
-                if mob.tether.is_some() {
-                    mob.leash = None;
+                if rope.fence.is_some() {
+                    rope.holder = None;
                 } else {
-                    self.unleash(entity, mob, true);
+                    self.unleash(entity, rope, true);
                 }
             }
-            return;
+            return None;
         };
         let away = distance(place, entity.pos);
         if away > LEASH.1 {
             self.sound("item.lead.break", sound::NEUTRAL, place, 1.0, 1.0);
-            self.unleash(entity, mob, true);
-        } else if away > LEASH.0 {
+            self.unleash(entity, rope, true);
+            return None;
+        }
+        Some((place, away))
+    }
+
+    /// Pulls a leashed animal after its holder.
+    pub fn tug(&mut self, entity: &mut Entity, mob: &mut Mob) {
+        let Some((place, away)) = self.taut(entity, &mut mob.rope) else { return };
+        if away > LEASH.0 {
             for axis in 0..3 {
                 let part = (place[axis] - entity.pos[axis]) / away;
                 entity.velocity[axis] += (part * part * 0.4).copysign(part);
             }
             mob.fall = 0.0;
-        } else if away > 3.0 && mob.tether.is_none() && !mob.bond.sits {
+        } else if away > 3.0 && mob.rope.fence.is_none() && !mob.bond.sits {
             self.go(entity, mob, place, 1.0);
+        }
+    }
+
+    /// Pulls a leashed boat after its holder. Unlike an animal it only follows when the leash is tight.
+    pub fn tow(&mut self, entity: &mut Entity, rope: &mut Rope) {
+        let Some((place, away)) = self.taut(entity, rope) else { return };
+        if away > LEASH.0 {
+            let pull = PULL * (away - LEASH.0) / away;
+            for axis in 0..3 {
+                entity.velocity[axis] += (place[axis] - entity.pos[axis]) * pull;
+            }
         }
     }
 }

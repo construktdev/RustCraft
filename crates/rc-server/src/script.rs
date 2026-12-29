@@ -276,10 +276,7 @@ impl Plugin for Script {
         if !self.commands.borrow().iter().any(|c| c.name == name) {
             return false;
         }
-        let sender = match source {
-            Source::Player(pid) => name_of(server, *pid).into(),
-            _ => Dynamic::UNIT,
-        };
+        let sender = server.caller(source).map_or(Dynamic::UNIT, |pid| name_of(server, pid).into());
         let args: Array = args.iter().map(|a| Dynamic::from((*a).to_owned())).collect();
         if let Some(answer) = self.call(server, "on_command", (sender, name.to_owned(), args))
             && let Ok(answer) = answer.into_string()
@@ -390,7 +387,7 @@ fn register(
             let mut stack = ItemStack::new(id, count.clamp(0, 99) as i32);
             stack.count = stack.count.min(stack.max_stack());
             server.players[pid].collect(&mut stack);
-            server.throw(pid, stack);
+            server.beside(pid, |server| server.throw(pid, stack));
         }
     });
     later!("teleport", |server, player: ImmutableString, x: Dynamic, y: Dynamic, z: Dynamic| {
@@ -398,8 +395,10 @@ fn register(
             let pos = [float(&x), float(&y), float(&z)];
             if pos.iter().all(|v| v.is_finite() && v.abs() < 3.0e7) {
                 let (yaw, pitch) = (server.players[pid].yaw, server.players[pid].pitch);
-                server.wake(pid);
-                server.teleport(pid, pos, yaw, pitch);
+                server.beside(pid, |server| {
+                    server.wake(pid);
+                    server.teleport(pid, pos, yaw, pitch);
+                });
             }
         }
     });
@@ -416,23 +415,24 @@ fn register(
     });
     later!("damage", |server, player: ImmutableString, amount: Dynamic| {
         if let Some(pid) = server.players.by_name(&player) {
-            server.hurt(pid, "generic", float(&amount) as f32, None);
+            server.beside(pid, |server| _ = server.hurt(pid, "generic", float(&amount) as f32, None));
         }
     });
     later!("effect", |server, player: ImmutableString, name: ImmutableString, seconds: INT, level: INT| {
         if let (Some(pid), Some(id)) = (server.players.by_name(&player), server.data.effect_id(&name)) {
             let ticks = if seconds < 0 { ENDLESS } else { seconds.clamp(1, 1_000_000) as i32 * 20 };
-            server.add_effect(pid, Effect::new((id, ticks, (level - 1).clamp(0, 255) as u8)), 1.0, None);
+            let effect = Effect::new((id, ticks, (level - 1).clamp(0, 255) as u8));
+            server.beside(pid, |server| server.add_effect(pid, effect, 1.0, None));
         }
     });
     later!("clear_effects", |server, player: ImmutableString| {
         if let Some(pid) = server.players.by_name(&player) {
-            server.clear_effects(pid);
+            server.beside(pid, |server| _ = server.clear_effects(pid));
         }
     });
     later!("set_gamemode", |server, player: ImmutableString, mode: ImmutableString| {
         if let (Some(pid), Some(mode)) = (server.players.by_name(&player), GameMode::parse(&mode)) {
-            server.set_mode(pid, mode);
+            server.beside(pid, |server| server.set_mode(pid, mode));
         }
     });
     later!("play_sound", |server, player: ImmutableString, sound: ImmutableString| {

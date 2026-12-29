@@ -14,7 +14,7 @@ use rc_protocol::{BlockPos, Compound, Nbt};
 use rc_world::generator::Generator;
 use rc_world::item::MapChange;
 use rc_world::storage::Storage;
-use rc_world::{Chunk, ChunkPos, ItemStack};
+use rc_world::{Chunk, ChunkPos, Dim, ItemStack};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Event;
@@ -100,7 +100,7 @@ pub struct Map {
     tracking: bool,
     /// Shows players outside even at a great distance
     unlimited: bool,
-    /// Name of a dimension this server does not have
+    /// Name of the dimension if it is not the Overworld
     foreign: Option<Box<str>>,
     /// Missing as long as everything is unexplored
     colors: Option<Box<Colors>>,
@@ -136,6 +136,15 @@ impl Map {
             used: 0,
             last_save: 0,
         }
+    }
+
+    /// Does the map show this dimension?
+    pub fn shows(&self, dim: Dim) -> bool {
+        self.foreign.as_deref().unwrap_or(HOME) == dim.name()
+    }
+
+    fn set_dim(&mut self, dim: Dim) {
+        self.foreign = Some(dim.name()).filter(|name| *name != HOME).map(Into::into);
     }
 
     /// The next larger map, still unexplored.
@@ -299,7 +308,8 @@ fn survey(data: &GameData, world: &World, map: &mut Map, pos: [f64; 3], step: u8
                 near = Some((at, world.live(at).map(|live| &*live.chunk)));
             }
             let Some((_, Some(chunk))) = near else { continue };
-            let (height, depth, color) = summit(data, chunk, x, z, size);
+            let (height, depth, color) =
+                if chunk.dim.has_ceiling() { noise(x, z) } else { summit(data, chunk, x, z, size) };
             let grain = f64::from((px + pz) & 1);
             let light = if color == WATER {
                 match depth * 0.1 + grain * 0.2 {
@@ -325,6 +335,15 @@ fn survey(data: &GameData, world: &World, map: &mut Map, pos: [f64; 3], step: u8
         }
         map.version += u32::from(changed);
     }
+}
+
+/// Under a roof there is nothing to see, only a pattern of dirt and stone.
+fn noise(x: i32, z: i32) -> (f64, f64, u8) {
+    const DIRT: u8 = 10;
+    const STONE: u8 = 11;
+    let v = x.wrapping_add(z.wrapping_mul(231_871));
+    let v = v.wrapping_mul(v).wrapping_mul(31_287_121).wrapping_add(v.wrapping_mul(11));
+    (100.0, 0.0, if v >> 20 & 1 == 0 { DIRT } else { STONE })
 }
 
 /// Mean height, mean water depth and most frequent color of a square of columns in a chunk.
@@ -424,6 +443,7 @@ struct Quest {
     gap: i32,
     /// Also draw a map of the destination in this size
     zoom: Option<u8>,
+    dim: Dim,
     then: Box<dyn FnOnce(&mut Server, Option<Found>) + Send>,
 }
 
@@ -641,7 +661,7 @@ impl Server {
         viewer.carries |= held;
         viewer.step = viewer.step.wrapping_add(1);
         let step = viewer.step;
-        if held && !map.locked && map.foreign.is_none() {
+        if held && !map.locked && map.shows(self.world.dim) {
             survey(self.data, &self.world, map, pos, step);
             if step.is_multiple_of(20) {
                 let count = map.banners.len();
@@ -668,9 +688,9 @@ impl Server {
                 viewer.carries
                     && self.players.get(viewer.pid).is_some_and(|p| p.items.iter().any(|item| item.map() == Some(id)))
             };
-            let people = map.viewers.iter().filter(carries).filter(|_| map.tracking && map.foreign.is_none());
+            let people = map.viewers.iter().filter(carries).filter(|_| map.tracking);
             let people = people.filter_map(|viewer| {
-                let player = self.players.get(viewer.pid)?;
+                let player = self.players.get(viewer.pid).filter(|player| map.shows(player.dim))?;
                 map.person([player.pos[0], player.pos[2]], player.yaw)
             });
             let middle = |p: BlockPos| [p.x, p.z].map(f64::from);
@@ -753,7 +773,9 @@ impl Server {
     pub fn unfold_map(&mut self, pid: Pid, offhand: bool) {
         let Some(filled) = self.data.item_id("filled_map") else { return };
         let at = self.players[pid].block();
-        let id = self.maps.add(Map::new(at.x, at.z, 0), self.world.tick);
+        let mut map = Map::new(at.x, at.z, 0);
+        map.set_dim(self.world.dim);
+        let id = self.maps.add(map, self.world.tick);
         let mut item = ItemStack::new(filled, 1);
         item.set_map(id);
         let creative = self.players[pid].mode == GameMode::Creative;
@@ -772,7 +794,9 @@ impl Server {
         if self.maps.sheet(id, self.world.tick).is_none() {
             return false;
         }
-        let Some(map) = self.maps.get_mut(id).filter(|map| !map.locked && map.foreign.is_none()) else { return false };
+        let Some(map) = self.maps.get_mut(id).filter(|map| !map.locked && map.shows(self.world.dim)) else {
+            return false;
+        };
         if map.marker(0, [pos.x, pos.z].map(|v| f64::from(v) + 0.5), 0.0).is_none() {
             return false;
         }
@@ -812,7 +836,7 @@ impl Server {
         zoom: Option<u8>,
         then: impl FnOnce(&mut Self, Option<Found>) + Send + 'static,
     ) {
-        self.maps.quests.push_back(Quest { goals, from, gap, zoom, then: Box::new(then) });
+        self.maps.quests.push_back(Quest { goals, from, gap, zoom, dim: self.world.dim, then: Box::new(then) });
         self.next_quest();
     }
 
@@ -820,16 +844,17 @@ impl Server {
         if self.maps.searching {
             return;
         }
-        let Some(Quest { goals, from, gap, zoom, then }) = self.maps.quests.pop_front() else { return };
+        let Some(Quest { goals, from, gap, zoom, dim, then }) = self.maps.quests.pop_front() else { return };
         self.maps.searching = true;
         let (data, halt, events) = (self.data, self.maps.halt.clone(), self.net.events.clone());
-        let generator = self.world.generator().clone();
+        let generator = self.visit(dim, |server| server.world.generator().clone());
         self.world.pool.spawn(Priority::Low, move || {
             let search = || {
                 let pos = generator.seek(&goals, from, gap, &halt)?;
                 let map = zoom.map(|zoom| {
                     let mut map = Box::new(Map::new(pos.x, pos.z, zoom.min(MAX_SCALE)));
                     map.unlimited = true;
+                    map.set_dim(dim);
                     sketch(data, &generator, &mut map);
                     map
                 });
@@ -839,7 +864,7 @@ impl Server {
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(search)).unwrap_or_default();
             let _ = events.send(Event::Task(Box::new(move |server| {
                 server.maps.searching = false;
-                then(server, found);
+                server.visit(dim, |server| then(server, found));
                 server.next_quest();
             })));
         });

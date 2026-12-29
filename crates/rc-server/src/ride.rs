@@ -75,7 +75,7 @@ fn seat_at(entity: &Entity, place: usize) -> [f64; 3] {
 /// How much lower than the seat a creature sits
 fn sinks(mob: &Mob) -> f64 {
     match mob.species.name {
-        "zombie" | "husk" | "drowned" | "skeleton" | "stray" | "bogged" | "zombie_villager" => 0.7,
+        "zombie" | "husk" | "drowned" | "skeleton" | "stray" | "bogged" | "parched" | "zombie_villager" => 0.7,
         "pillager" | "vindicator" | "evoker" | "illusioner" => 0.6,
         _ => 0.0,
     }
@@ -158,7 +158,7 @@ impl Server {
         seated
     }
 
-    /// Whoever sat in a minecart or a boat when it was saved gets back in.
+    /// Whoever sat in a minecart, a boat or a saddle when it was saved gets back on.
     pub fn resume_ride(&mut self, index: usize) {
         let Some(entity) = self.entities.get(index) else { return };
         let (id, body) = (entity.id, entity.body().grown([0.5, 1.0, 0.5]));
@@ -168,6 +168,14 @@ impl Server {
                 holds && e.riders.len() < seats(e)
             })
         });
+        let mount = |i: &usize| {
+            self.entities.get(*i).is_some_and(|e| {
+                let bears =
+                    matches!(&e.kind, Kind::Mob(mob) if matches!(mob.species.name, "zombie_horse" | "camel_husk" | "strider" | "chicken" | "hoglin"));
+                bears && *i != index && e.riders.len() < seats(e)
+            })
+        };
+        let cart = cart.or_else(|| self.mobs_near(body.grown([0.0, 1.0, 0.0])).into_iter().find(mount));
         if let Some(cart) = cart.and_then(|i| self.entities.get(i)).map(|e| e.id) {
             self.mount(id, cart);
         }
@@ -212,6 +220,15 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Throws a single rider off an entity that is currently being worked on.
+    pub fn throw_off(&mut self, entity: &mut Entity, rider: i32) {
+        entity.riders.retain(|id| *id != rider);
+        let others = std::mem::replace(&mut entity.riders, vec![rider]);
+        self.unload(entity);
+        entity.riders = others;
+        self.tracker.emit(entity.cell, &packets::passengers(entity.id, &entity.riders));
     }
 
     /// Everyone gets off an entity that is currently being worked on.

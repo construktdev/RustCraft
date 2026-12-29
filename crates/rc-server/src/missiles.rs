@@ -4,7 +4,6 @@
 //! decides what is hit.
 
 use rc_protocol::{BlockPos, Compound};
-use rc_world::chunk::MIN_Y;
 use rc_world::item::Potion;
 use rc_world::{ChunkPos, ItemStack};
 
@@ -22,6 +21,7 @@ use crate::props::Prop;
 use crate::ranged::{PRONGS, Trident};
 use crate::server::Server;
 use crate::tame::uuid_from;
+use crate::vibrations::frequency;
 use crate::world::Pid;
 
 /// Stuck arrows disappear after this time, in ticks
@@ -263,7 +263,7 @@ impl Server {
 
         let (from, velocity) = (entity.pos, entity.velocity);
         let length = velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if from[1] < f64::from(MIN_Y - 64) || entity.age > ARROW_LIFE {
+        if from[1] < f64::from(self.world.dim.min_y() - 64) || entity.age > ARROW_LIFE {
             return false;
         }
         if length > 1e-6 {
@@ -367,8 +367,11 @@ impl Server {
             return missile.arrow.is_some_and(|arrow| arrow.trident.is_some()) && self.bounce(entity);
         }
         let Some(arrow) = &missile.arrow else {
-            // Snowballs and eggs only push.
-            self.hurt_mob(victim, "thrown", 0.0, Some(missile.owner));
+            // Snowballs and eggs only push, but a blaze does not like the cold.
+            let blaze =
+                matches!(self.entities.get(victim).map(|e| &e.kind), Some(Kind::Mob(m)) if m.species.name == "blaze");
+            let cold = blaze && self.data.item(missile.item.id).short_name() == "snowball";
+            self.hurt_mob(victim, "thrown", if cold { 3.0 } else { 0.0 }, Some(missile.owner));
             self.shatter(entity, &missile);
             return false;
         };
@@ -491,6 +494,9 @@ impl Server {
     fn hit_block(&mut self, index: usize, entity: &mut Entity, block: BlockPos, face: usize) -> bool {
         let Kind::Missile(missile) = &mut entity.kind else { return false };
         let owner = missile.owner;
+        let by_player = self.players.by_entity(owner).is_some();
+        self.struck_block(block, face, entity.pos, missile.arrow.is_some());
+        self.world.vibrate(entity.pos, frequency::LAND, by_player);
         let Some(arrow) = &mut missile.arrow else {
             let missile = missile.clone();
             // Ender pearls should not put anyone inside a wall.

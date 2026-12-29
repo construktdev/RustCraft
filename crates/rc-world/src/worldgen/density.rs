@@ -8,10 +8,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use rc_data::raw::Rules;
 use serde_json::Value;
 
 use super::noise::{Layers, Volume, lerp, lerp3};
-use super::random::Positional;
+use super::random::{Positional, Random};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -193,13 +194,22 @@ impl<'a> Context<'a> {
         for cell in &mut self.cells {
             cell.volume = None;
             cell.point = None;
+            if cell.buffer.capacity() > 0 {
+                self.spare.push(std::mem::take(&mut cell.buffer));
+            }
         }
         Context { cells: self.cells, spare: self.spare, beard, caching: self.caching }
     }
 
     /// A buffer with arbitrary content.
     pub fn take(&mut self, len: usize) -> Vec<f32> {
-        let mut buffer = self.spare.pop().unwrap_or_default();
+        // The last one that is just large enough. If small ones grew or large ones served small
+        // volumes, every buffer would reach the size of the largest in time.
+        let fits = |buffer: &Vec<f32>| (len..=len.saturating_mul(2)).contains(&buffer.capacity());
+        let mut buffer = match self.spare.iter().rposition(fits) {
+            Some(i) => self.spare.swap_remove(i),
+            None => Vec::with_capacity(len),
+        };
         buffer.resize(len, 0.0);
         buffer
     }
@@ -606,8 +616,11 @@ impl Node {
                 }
                 let cell = context.cell(cached.id);
                 if cell.volume != Some(*volume) {
-                    let mut buffer = std::mem::take(&mut cell.buffer);
-                    buffer.resize(volume.len(), 0.0);
+                    let old = std::mem::take(&mut cell.buffer);
+                    if old.capacity() > 0 {
+                        context.give(old);
+                    }
+                    let mut buffer = context.take(volume.len());
                     cached.input.volume(context, volume, &mut buffer);
                     let cell = context.cell(cached.id);
                     cell.buffer = buffer;
@@ -776,18 +789,23 @@ pub struct Compiler<'a> {
     functions: &'a std::collections::BTreeMap<String, Value>,
     noises: &'a std::collections::BTreeMap<String, Value>,
     seeds: Positional,
+    /// World seed if the dimension still uses the old random source
+    old: Option<i64>,
     built: HashMap<String, Arc<Layers>>,
     caches: HashMap<String, (Arc<Cached>, u8)>,
     axes: HashMap<String, u8>,
+    pub rules: &'a Rules,
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(worldgen: &'a rc_data::raw::Worldgen, seeds: Positional) -> Result<Self> {
-        let section = |kind: &str| worldgen.entries.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"));
+    pub fn new(rules: &'a Rules, seeds: Positional, old: Option<i64>) -> Result<Self> {
+        let section = |kind: &str| rules.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"));
         Ok(Self {
+            rules,
             functions: section("density_function")?,
             noises: section("noise")?,
             seeds,
+            old,
             built: HashMap::new(),
             caches: HashMap::new(),
             axes: HashMap::new(),
@@ -805,7 +823,11 @@ impl<'a> Compiler<'a> {
             return Ok(noise.clone());
         }
         let json = self.noises.get(rc_data::short(name)).ok_or_else(|| format!("Unknown noise {name}"))?;
-        let noise = Arc::new(Layers::parse(json, &mut self.seeds.named(name))?);
+        let noise = Arc::new(match (self.old, rc_data::short(name)) {
+            (Some(seed), "nether/temperature") => Layers::old(json, &mut Random::linear(seed))?,
+            (Some(seed), "nether/vegetation") => Layers::old(json, &mut Random::linear(seed.wrapping_add(1)))?,
+            _ => Layers::parse(json, &mut self.seeds.named(name))?,
+        });
         self.built.insert(name.to_owned(), noise.clone());
         Ok(noise)
     }
@@ -1011,7 +1033,7 @@ impl<'a> Compiler<'a> {
         let tall = BASE * number(json, "y_scale")?;
         let smear = tall * number(json, "smear_scale_multiplier")?;
         let (factor_xz, factor_y) = (number(json, "xz_factor")?, number(json, "y_factor")?);
-        let mut random = self.seeds.named("minecraft:terrain");
+        let mut random = self.old.map_or_else(|| self.seeds.named("minecraft:terrain"), Random::linear);
         let mut layers = |count, smear, total| Arc::new(Layers::terraced(&mut random, count, smear, total));
         let low = Node::Noise { noise: layers(16, smear, LIMIT), scale: [wide, tall] };
         let high = Node::Noise { noise: layers(16, smear, LIMIT), scale: [wide, tall] };

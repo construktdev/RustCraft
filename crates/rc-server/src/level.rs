@@ -41,6 +41,13 @@ macro_rules! rules {
 rules! {
     advance_time: bool = true,
     advance_weather: bool = true,
+    /// Only counts if `enable-command-block` is on as well
+    command_blocks_work: bool = true,
+    /// Whether operators read along what command blocks answer
+    command_block_output: bool = true,
+    max_command_sequence_length: u32 = 65_536,
+    /// `/execute` may split up into this many branches.
+    max_command_forks: u32 = 65_536,
     keep_inventory: bool = false,
     immediate_respawn: bool = false,
     natural_health_regeneration: bool = true,
@@ -54,12 +61,16 @@ rules! {
     players_sleeping_percentage: u32 = 100,
     random_tick_speed: u32 = 3,
     spawn_mobs: bool = true,
+    spawner_blocks_work: bool = true,
     spawn_monsters: bool = true,
     /// Whether creatures leave loot and experience
     mob_drops: bool = true,
     /// Whether creatures change blocks, for example through explosions
     mob_griefing: bool = true,
     raids: bool = true,
+    /// Ticks one has to stand in a portal
+    players_nether_portal_default_delay: i32 = 80,
+    players_nether_portal_creative_delay: i32 = 0,
     spawn_patrols: bool = true,
     spawn_wandering_traders: bool = true,
 }
@@ -69,11 +80,15 @@ impl Rules {
     pub fn canonical(name: &str) -> String {
         let name = short(name);
         match name {
+            "commandBlocksEnabled" => "command_blocks_work",
+            "maxCommandForkCount" => "max_command_forks",
+            "maxCommandChainLength" => "max_command_sequence_length",
             "doDaylightCycle" => "advance_time",
             "doWeatherCycle" => "advance_weather",
             "naturalRegeneration" => "natural_health_regeneration",
             "doImmediateRespawn" => "immediate_respawn",
             "doMobSpawning" => "spawn_mobs",
+            "spawnerBlocksWork" => "spawner_blocks_work",
             "doMobLoot" => "mob_drops",
             "doPatrolSpawning" => "spawn_patrols",
             "doTraderSpawning" => "spawn_wandering_traders",
@@ -144,6 +159,10 @@ pub struct Level {
     pub foreign: bool,
     /// State of raids, patrols and traders when loading
     pub saga: Compound,
+    /// Portal blocks per dimension when loading
+    pub portals: Compound,
+    /// Scoreboard when loading
+    pub board: Compound,
     /// The state when loading. What RustCraft does not know of it, it writes back unchanged.
     kept: Records,
 }
@@ -229,6 +248,8 @@ impl Level {
             structures: true,
             foreign: false,
             saga: Compound::new(),
+            portals: Compound::new(),
+            board: Compound::new(),
             kept: Records::default(),
         }
     }
@@ -280,6 +301,8 @@ impl Level {
             structures: settings.int("generate_structures") != Some(0),
             foreign: own.is_none(),
             saga: level.compound("RustCraft").and_then(|own| own.compound("saga")).cloned().unwrap_or_default(),
+            portals: level.compound("RustCraft").and_then(|own| own.compound("portals")).cloned().unwrap_or_default(),
+            board: body(&kept.scoreboard).cloned().unwrap_or_default(),
             kept: Records::default(),
         };
         // From older versions only what is known: on saving everything counts as current, and the
