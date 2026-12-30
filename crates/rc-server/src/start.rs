@@ -268,6 +268,9 @@ fn serve(options: Options, plugins: Vec<Box<dyn Plugin>>) -> Result<(), String> 
     if config.allow_nether {
         others.push(build(Dim::Nether, Generator::nether(data, level.seed, level.structures)?));
     }
+    if config.allow_end {
+        others.push(build(Dim::End, Generator::end(data, level.seed, level.structures)?));
+    }
     drop(pool);
     let plugins = Plugins::new(plugins);
     let mut server = Server::new(Parts {

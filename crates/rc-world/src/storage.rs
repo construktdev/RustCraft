@@ -74,8 +74,8 @@ impl Storage {
         lock.set_len(0)?;
         lock.write_all("\u{2603}".as_bytes())?;
         let folder = |dim: Dim| root.join("dimensions/minecraft").join(short(dim.name())).join("region");
-        let [overworld, nether] = Dim::ALL.map(|dim| Regions::new(folder(dim)));
-        let regions = [overworld?, nether?];
+        let [overworld, nether, end] = Dim::ALL.map(|dim| Regions::new(folder(dim)));
+        let regions = [overworld?, nether?, end?];
         Ok(Self { root: root.to_owned(), regions, _lock: lock })
     }
 
@@ -94,7 +94,11 @@ impl Storage {
             Ok(Some(chunk)) => Loaded::Chunk(Box::new(chunk)),
             Ok(None) => Loaded::Missing,
             Err(e) => {
-                let place = if dim == Dim::Overworld { "" } else { "nether." };
+                let place = match dim {
+                    Dim::Overworld => "",
+                    Dim::Nether => "nether.",
+                    Dim::End => "end.",
+                };
                 let kept = self.root.join("corrupt").join(format!("c.{place}{}.{}.{}.nbt", pos.x, pos.z, now()));
                 let saved = fs::create_dir_all(self.root.join("corrupt")).and_then(|()| fs::write(&kept, &raw));
                 let note = match saved {

@@ -29,7 +29,7 @@ blocks! {
     sculk, sculk_vein, sculk_sensor, sculk_shrieker, sculk_catalyst, moving_piston, cobblestone, mossy_cobblestone,
     chest, spawner, magma_block, dripstone_block, pointed_dripstone, cocoa, bee_nest, creaking_heart, shelf_mushroom,
     dirt_path, tube_coral_block, sea_pickle, jigsaw, structure_void, bedrock, weeping_vines, weeping_vines_plant,
-    nether_wart_block,
+    nether_wart_block, end_stone, obsidian, chorus_plant, chorus_flower, end_gateway,
 }
 
 pub struct Tables {

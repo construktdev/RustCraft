@@ -52,6 +52,8 @@ pub struct Client {
     pub entity: i32,
     /// Confirmed position, `None` until the first position packet
     pub pos: Option<[f64; 3]>,
+    /// Yaw and pitch the server last put it in
+    pub view: (f32, f32),
     pub sequence: i32,
 }
 
@@ -71,6 +73,7 @@ impl Client {
             received: 0,
             entity: 0,
             pos: None,
+            view: (0.0, 0.0),
             sequence: 0,
         };
         let (host, port) = addr.rsplit_once(':').ok_or("Address without a port")?;
@@ -276,12 +279,17 @@ impl Client {
             for v in &mut pos {
                 *v = r.f64().map_err(bad)?;
             }
+            for _ in 0..3 {
+                r.f64().map_err(bad)?;
+            }
+            let view = (r.f32().map_err(bad)?, r.f32().map_err(bad)?);
+            self.view = view;
             let first = self.pos.replace(pos).is_none();
             self.queue(PlayIn::AcceptTeleportation, |out| {
                 out.varint(teleport);
                 pos.iter().for_each(|v| out.put_f64(*v));
-                out.put_f32(0.0);
-                out.put_f32(0.0);
+                out.put_f32(view.0);
+                out.put_f32(view.1);
             })?;
             if first {
                 self.queue(PlayIn::PlayerLoaded, |_| {})?;

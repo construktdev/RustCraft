@@ -23,6 +23,7 @@ use crate::blocks::Tables;
 use crate::commands::Source;
 use crate::config::Config;
 use crate::entity::{Entities, Kind};
+use crate::lair::Lair;
 use crate::level::Level;
 use crate::link;
 use crate::maps::Maps;
@@ -73,8 +74,8 @@ impl Ids {
             tnt: entity("minecraft:tnt")?,
             clock: find("minecraft:world_clock", OVERWORLD)?,
             dimensions: {
-                let [overworld, nether] = Dim::ALL.map(|dim| find("minecraft:dimension_type", dim.name()));
-                [overworld?, nether?]
+                let [overworld, nether, end] = Dim::ALL.map(|dim| find("minecraft:dimension_type", dim.name()));
+                [overworld?, nether?, end?]
             },
         })
     }
@@ -223,6 +224,7 @@ pub struct Server {
     /// Creatures may still search for this many paths in this tick.
     pub routes: u32,
     pub saga: Saga,
+    pub lair: Lair,
     pub tracker: Tracker,
     pub moves: Vec<Move>,
     pub level: Level,
@@ -287,6 +289,7 @@ impl Server {
             shards: std::array::from_fn(|_| Mutex::new(())),
         };
         let saga = Saga::restore(&parts.level.saga);
+        let lair = Lair::restore(&parts.level.lair);
         let board = Board::load(&parts.level.board);
         let mut server = Self {
             ids: Ids::new(parts.data)?,
@@ -309,6 +312,7 @@ impl Server {
             census: Census::default(),
             routes: 0,
             saga,
+            lair,
             tracker: Tracker::new(threshold),
             moves: Vec::new(),
             level: parts.level,
@@ -473,6 +477,9 @@ impl Server {
             if server.world.dim == Dim::Overworld {
                 server.tick_saga();
             }
+            if server.world.dim == Dim::End {
+                server.tick_lair();
+            }
             server.routes = MAX_ROUTES;
             server.tick_entities();
             server.settle_stings();
@@ -579,6 +586,7 @@ impl Server {
             self.world.wake_columns(&self.tables, pos);
             self.world.unpack(pos);
             self.world.note_portals(pos);
+            self.world.note_rifts(pos);
             let Some(live) = self.world.live(pos) else { continue };
             let furnaces = live.chunk.block_entities.iter().filter(|(_, e)| match e {
                 BlockEntity::Furnace(f) => f.burn_left > 0 || !f.items[0].is_empty(),
@@ -608,6 +616,7 @@ impl Server {
         for pos in std::mem::take(&mut self.world.gone) {
             if !self.world.is_loaded(pos) {
                 self.forget_entities(pos);
+                self.world.rifts.retain(|at, _| ChunkPos::of(*at) != pos);
             }
         }
     }
@@ -645,7 +654,8 @@ impl Server {
         self.tick_stands();
         self.tick_beacons();
         self.tick_spawners();
-        if self.world.dim.has_sky() {
+        self.tick_rifts();
+        if self.world.dim.has_weather() {
             self.tick_storm();
         }
     }
@@ -817,7 +827,9 @@ impl Server {
         let ids = self.players.local_ids();
         for pid in &ids {
             let player = &mut self.players[*pid];
-            let hidden = player.mode == GameMode::Spectator || player.dead.is_some_and(|at| self.world.tick > at + 20);
+            let hidden = player.mode == GameMode::Spectator
+                || player.credits
+                || player.dead.is_some_and(|at| self.world.tick > at + 20);
             let next = (!hidden).then(|| player.chunk());
             let (old, entity) = (player.cell, player.entity);
             if next == old {
@@ -844,7 +856,7 @@ impl Server {
             let player = &mut self.players[pid];
             let center = player.chunk();
             let radius = view.min(player.settings.view_distance.clamp(2, 32));
-            if (player.view.center, player.view.radius) == (center, radius) {
+            if player.credits || (player.view.center, player.view.radius) == (center, radius) {
                 continue;
             }
             let (old, reach) = (player.view.center, player.view.watching);
@@ -1021,7 +1033,7 @@ impl Server {
         };
         let progress = (tps / 20.0) as f32;
         let threshold = self.config.compression_threshold;
-        let show = link::shared(threshold, &packets::boss_bar_show(BOSS_BAR, &title, progress, color));
+        let show = link::shared(threshold, &packets::boss_bar_show(BOSS_BAR, &title, progress, color, false));
         let mut update = BytesMut::new();
         let parts = packets::boss_bar_update(BOSS_BAR, &title, progress, color);
         parts.iter().for_each(|part| link::frame(threshold, part, &mut update));
@@ -1193,7 +1205,7 @@ impl Server {
         out.send(packets::entity_event(player.entity, 24 + player.level.min(4)));
         out.send(packets::spawn_point(OVERWORLD, spawn, yaw));
         out.send(time);
-        if rain > 0.0 && self.world.dim.has_sky() {
+        if rain > 0.0 && self.world.dim.has_weather() {
             out.send(packets::game_event(game::RAIN_START, 0.0));
             out.send(packets::game_event(game::RAIN_LEVEL, rain));
             out.send(packets::game_event(game::THUNDER_LEVEL, thunder));
@@ -1344,7 +1356,8 @@ impl Server {
             known.sort_unstable();
             portals.put(world.dim.name(), known);
         }
-        state.level.put("RustCraft", own.with("saga", self.saga.store()).with("portals", portals));
+        let own = own.with("saga", self.saga.store()).with("dragon", self.lair.store());
+        state.level.put("RustCraft", own.with("portals", portals));
         state.scoreboard = Compound::new().with("DataVersion", self.data.data_version).with("data", self.board.save());
         let storage = self.storage.clone();
         self.world.pool.spawn(Priority::Low, move || {

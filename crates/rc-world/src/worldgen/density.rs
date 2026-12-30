@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rc_data::raw::Rules;
 use serde_json::Value;
 
-use super::noise::{Layers, Volume, lerp, lerp3};
+use super::noise::{Layers, Simplex, Volume, lerp, lerp3};
 use super::random::{Positional, Random};
 
 type Result<T> = std::result::Result<T, String>;
@@ -113,6 +113,33 @@ enum Node {
     },
     /// Addition around structures
     Beard,
+    /// Distance to a point as the crow flies
+    Distance([i32; 3]),
+    /// The islands far away from the middle of the End
+    Islands(Box<Simplex>),
+}
+
+/// Height of the outer islands of the End, for half chunks.
+fn islands(noise: &Simplex, x: i32, z: i32) -> f32 {
+    /// Within this many chunks of the middle there are none.
+    const EMPTY: i64 = 64;
+    let (cx, cz) = (i64::from(x / 2), i64::from(z / 2));
+    let (sx, sz) = (x % 2, z % 2);
+    let mut height = -100.0f32;
+    for (dx, dz) in (-12..=12).flat_map(|dx| (-12..=12).map(move |dz| (dx, dz))) {
+        let (tx, tz) = (cx + i64::from(dx), cz + i64::from(dz));
+        if tx * tx + tz * tz > EMPTY * EMPTY && noise.at(tx as f64, tz as f64) < -0.9 {
+            let size = ((tx as f32).abs() * 3439.0 + (tz as f32).abs() * 147.0) % 13.0 + 9.0;
+            let (x, z) = ((sx - dx * 2) as f32, (sz - dz * 2) as f32);
+            height = height.max((100.0 - (x * x + z * z).sqrt() * size).clamp(-100.0, 80.0));
+        }
+    }
+    (height - 8.0) / 128.0
+}
+
+fn distance(from: [i32; 3], p: [i32; 3]) -> f32 {
+    let [x, y, z] = [0, 1, 2].map(|i| (from[i] - p[i]) as f32);
+    (x * x + y * y + z * z).sqrt()
 }
 
 #[derive(Debug)]
@@ -456,6 +483,8 @@ impl Node {
                 top_surface(density, context, p[0], p[2], limit, *lower, *step)
             }
             Self::Beard => context.beard.map_or(0.0, |b| b.at(p[0], p[1], p[2])),
+            Self::Distance(from) => distance(*from, p),
+            Self::Islands(noise) => islands(noise, p[0] / 8, p[2] / 8),
         }
     }
 
@@ -507,6 +536,23 @@ impl Node {
                     }
                 }
                 context.give(buffer);
+            }
+            Self::Distance(from) => {
+                for z in 0..volume.size[2] {
+                    for x in 0..volume.size[0] {
+                        for y in 0..volume.size[1] {
+                            let p = [volume.at(0, x), volume.at(1, y), volume.at(2, z)];
+                            out[volume.index(x, y, z)] = distance(*from, p);
+                        }
+                    }
+                }
+            }
+            Self::Islands(noise) => {
+                for (z, x) in (0..volume.size[2]).flat_map(|z| (0..volume.size[0]).map(move |x| (z, x))) {
+                    let start = volume.index(x, 0, z);
+                    let height = islands(noise, volume.at(0, x) / 8, volume.at(2, z) / 8);
+                    out[start..start + volume.size[1] as usize].fill(height);
+                }
             }
             Self::Gradient { axis, tiling, from, to, value, slope } => {
                 let at = |i| gradient(*tiling, *from, *to, *value, *slope, volume.at(*axis, i));
@@ -1013,6 +1059,18 @@ impl<'a> Compiler<'a> {
             }
             "shift_b" => Node::Swapped(self.noise(&json["noise"])?),
             "old_blended_noise" => self.blended(json)?,
+            "distance_to_point" => {
+                if json["metric"] != "euclidean" {
+                    return Err(format!("Unknown metric {}", json["metric"]));
+                }
+                let at = |i: usize| json["point"][i].as_i64().map(|v| v as i32).ok_or("Point expected");
+                Node::Distance([at(0)?, at(1)?, at(2)?])
+            }
+            "end_outer_islands" => {
+                let mut random = Random::linear(self.old.ok_or("The islands need the old random source")?);
+                random.skip(17_292);
+                Node::Islands(Box::new(Simplex::new(&mut random)))
+            }
             "spline" => {
                 let mut keys = Vec::new();
                 let mut inputs = Vec::new();

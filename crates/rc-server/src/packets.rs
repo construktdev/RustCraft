@@ -29,6 +29,8 @@ pub mod game {
     pub const RAIN_START: u8 = 1;
     pub const RAIN_STOP: u8 = 2;
     pub const MODE: u8 = 3;
+    /// The credits roll.
+    pub const WIN: u8 = 4;
     /// Sound for the shooter after a hit
     pub const ARROW_HIT: u8 = 6;
     pub const RAIN_LEVEL: u8 = 7;
@@ -292,6 +294,15 @@ pub fn level_event(kind: i32, pos: BlockPos, value: i32) -> Buf {
     out.position(pos);
     out.put_i32(value);
     out.boolean(false);
+    out
+}
+
+/// Like [`level_event`], but clients notice it from any distance.
+pub fn world_event(kind: i32, pos: BlockPos, value: i32) -> Buf {
+    let mut out = level_event(kind, pos, value);
+    if let Some(everywhere) = out.last_mut() {
+        *everywhere = 1;
+    }
     out
 }
 
@@ -718,13 +729,14 @@ fn boss_event(id: Uuid, action: i32) -> Buf {
 }
 
 /// Shows a continuous bar at the top of the screen, `progress` from 0 to 1.
-pub fn boss_bar_show(id: Uuid, title: &Text, progress: f32, color: i32) -> Buf {
+/// `dread` brings the music of the fight against the dragon and fog.
+pub fn boss_bar_show(id: Uuid, title: &Text, progress: f32, color: i32, dread: bool) -> Buf {
     let mut out = boss_event(id, 0);
     title.write(&mut out);
     out.put_f32(progress);
     out.varint(color);
     out.varint(0);
-    out.put_u8(0);
+    out.put_u8(if dread { 0b110 } else { 0 });
     out
 }
 

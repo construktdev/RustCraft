@@ -231,6 +231,9 @@ impl Server {
 
     /// A blow sends a fireball where the player looks. `false` if this is not one.
     pub fn deflect(&mut self, pid: Pid, index: usize) -> bool {
+        if self.swat(index) {
+            return true;
+        }
         let player = &self.players[pid];
         let (id, way) = (player.entity, player.direction());
         let Some(entity) = self.entities.get_mut(index) else { return false };

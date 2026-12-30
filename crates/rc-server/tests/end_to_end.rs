@@ -915,19 +915,11 @@ async fn bosses_and_evokers_fight() {
         server.say("kill evoker");
         server.say("kill vex");
 
-        // The dragon comes with its bar, attacks and takes its time to die.
+        // A summoned dragon hovers without a bar. /kill makes it disappear at once.
         server.say(&format!("summon ender_dragon {:.1} {:.1} {z:.1}", x + 20.0, y + 25.0));
         let (dragon, _) = meets(&mut anna, "ender_dragon").await?;
-        anna.until("bar of the dragon", |_, id| id == ids.boss_event).await?;
         server.say("kill ender_dragon");
-        event(&mut anna, dragon, 3).await?;
-        let gone = |c: &Client, id: i32| {
-            let mut r = Reader::new(c.body());
-            id == ids.remove_entities && r.varint().is_ok_and(|n| (0..n).any(|_| r.varint().is_ok_and(|e| e == dragon)))
-        };
-        if anna.until("end of the dragon", |c, id| gone(c, id)).await.is_err() {
-            anna.until("end of the dragon", |c, id| gone(c, id)).await?;
-        }
+        leaves(&mut anna, dragon).await?;
 
         // The last skull brings the wither to life.
         server.say("gamemode creative Anna");
@@ -2323,6 +2315,16 @@ async fn shulker_boxes_can_be_carried() {
     check(run.await);
 }
 
+/// Waits until this entity disappears.
+async fn leaves(client: &mut Client, entity: i32) -> Outcome {
+    let remove = client.data.packets.play_out.remove_entities;
+    let gone = |c: &Client, id: i32| {
+        let mut r = Reader::new(c.body());
+        id == remove && r.varint().is_ok_and(|n| (0..n).any(|_| r.varint().is_ok_and(|e| e == entity)))
+    };
+    client.until("disappearance", gone).await
+}
+
 /// Waits until the client is sent to this dimension.
 async fn arrives(client: &mut Client, dim: &str) -> Outcome {
     let respawn = client.data.packets.play_out.respawn;
@@ -3119,6 +3121,397 @@ async fn scores_and_tags_work_and_survive_a_restart() {
         })
         .await?;
         asks("execute if entity @a[scores={coins=0..}]", "Test failed")
+    };
+    check(run.await);
+}
+
+/// Tries a command until its answer contains the text.
+async fn becomes(rcon: &mut Rcon, client: &mut Client, line: &str, wanted: &str, seconds: u32) -> Outcome {
+    let mut answer = String::new();
+    for _ in 0..seconds * 5 {
+        answer = rcon.run(line).map_err(|e| e.to_string())?;
+        if answer.contains(wanted) {
+            return Ok(());
+        }
+        rest(client, 200).await;
+    }
+    Err(format!("{line}: `{answer}` instead of `{wanted}`"))
+}
+
+/// Sends someone to the main island of the End and finds the height of the exit there.
+async fn visit_island(rcon: &mut Rcon, client: &mut Client) -> Result<i32, String> {
+    let name = client.name.clone();
+    let there = format!("execute as {name} at @s if dimension the_end");
+    if !rcon.run(&there).map_err(|e| e.to_string())?.contains("passed") {
+        rcon.run(&format!("execute in the_end run tp {name} 0.5 90 0.5")).map_err(|e| e.to_string())?;
+        arrives(client, "minecraft:the_end").await?;
+    }
+    becomes(rcon, client, "execute in the_end if entity @e[type=ender_dragon]", "count: 1", 40).await?;
+    for y in 40..80 {
+        let test = format!("execute in the_end if block 3 {y} 0 bedrock");
+        if rcon.run(&test).map_err(|e| e.to_string())?.contains("Test passed") {
+            return Ok(y);
+        }
+    }
+    Err("no podium".to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dragon_falls_and_returns() {
+    let Some((data, path)) = data() else { return };
+    let server = Running::start(&path, "dragon", "gamemode=creative\ndifficulty=peaceful\nlevel-seed=42", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let there = |line: &str| format!("execute in the_end {line}");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let rcon = &mut rcon;
+        let y = visit_island(rcon, &mut anna).await?;
+        let bar = data.packets.play_out.boss_event;
+        anna.until("bar of the dragon", |_, id| id == bar).await?;
+        becomes(rcon, &mut anna, &there("if entity @e[type=end_crystal]"), "count: 10", 5).await?;
+        becomes(rcon, &mut anna, &there(&format!("if block 1 {y} 0 air")), "passed", 1).await?;
+
+        // Its end opens the exit and a gateway and leaves an egg behind.
+        becomes(rcon, &mut anna, &there("run kill @e[type=ender_dragon]"), "", 1).await?;
+        becomes(rcon, &mut anna, &there(&format!("if block 1 {y} 0 end_portal")), "passed", 5).await?;
+        becomes(rcon, &mut anna, &there(&format!("if block 0 {} 0 dragon_egg", y + 4)), "passed", 1).await?;
+        let mut gateways = 0;
+        for i in 0..20 {
+            let (sin, cos) = (std::f64::consts::PI / 10.0 * f64::from(i)).sin_cos();
+            let near = [-1, 0].iter().any(|dx| {
+                [-1, 0].iter().any(|dz| {
+                    let [x, z] = [(96.0 * cos).round() as i32 + dx, (96.0 * sin).round() as i32 + dz];
+                    let line = there(&format!("if block {x} 75 {z} end_gateway"));
+                    rcon.run(&line).is_ok_and(|answer| answer.contains("Test passed"))
+                })
+            });
+            gateways += i32::from(near);
+        }
+        assert_eq!(gateways, 1);
+
+        // One crystal on every side calls it back.
+        rcon.run(&format!("execute in the_end run tp Anna 1.5 {} 1.5", y + 1)).map_err(|e| e.to_string())?;
+        rest(&mut anna, 500).await;
+        hold_item(rcon, &mut anna, "end_crystal", 4).await?;
+        for (x, z) in [(3, 0), (-3, 0), (0, 3), (0, -3)] {
+            anna.use_side(BlockPos::new(x, y, z), 1)?;
+            anna.flush().await?;
+        }
+        becomes(rcon, &mut anna, &there("if entity @e[type=end_crystal]"), "count: 14", 5).await?;
+        becomes(rcon, &mut anna, &there(&format!("if block 1 {y} 0 air")), "passed", 5).await?;
+        becomes(rcon, &mut anna, &there("if entity @e[type=ender_dragon]"), "count: 1", 60).await?;
+        becomes(rcon, &mut anna, &there("if entity @e[type=end_crystal]"), "count: 10", 5).await?;
+        Ok::<i32, String>(y)
+    };
+    let y = run.await.unwrap_or_else(|e| panic!("{e}"));
+
+    // The fight goes on after a restart, and the second death brings no second egg.
+    let server = server.restart();
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let rcon = &mut rcon;
+        becomes(rcon, &mut anna, &there("if entity @e[type=ender_dragon]"), "count: 1", 30).await?;
+        becomes(rcon, &mut anna, &there(&format!("run setblock 0 {} 0 air", y + 4)), "Placed", 1).await?;
+        becomes(rcon, &mut anna, &there("run kill @e[type=ender_dragon]"), "", 1).await?;
+        becomes(rcon, &mut anna, &there(&format!("if block 1 {y} 0 end_portal")), "passed", 10).await?;
+        becomes(rcon, &mut anna, &there(&format!("if block 0 {} 0 air", y + 4)), "passed", 1).await
+    };
+    check(run.await);
+}
+
+/// Puts items into the hand of someone and waits for them.
+async fn hold_item(rcon: &mut Rcon, client: &mut Client, item: &str, count: i32) -> Outcome {
+    let id = client.data.item_id(item).ok_or("unknown item")?;
+    client.creative_slot(36, id, count)?;
+    client.flush().await?;
+    rcon.run("list").map(drop).map_err(|e| e.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_is_reached_and_left() {
+    let Some((data, path)) = data() else { return };
+    let server = Running::start(&path, "end", "gamemode=creative\ndifficulty=peaceful\nlevel-seed=42", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let (end, home) = ("minecraft:the_end", "minecraft:overworld");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let rcon = &mut rcon;
+        rcon.run("tp Anna 8.5 -60 12.5").map_err(|e| e.to_string())?;
+        for i in -1..=1 {
+            for (x, z, facing) in [(8 + i, 6, "south"), (8 + i, 10, "north"), (6, 8 + i, "east"), (10, 8 + i, "west")] {
+                let eye = (x, z) != (8, 10);
+                let line = format!("setblock {x} -60 {z} end_portal_frame[facing={facing},eye={eye}]");
+                becomes(rcon, &mut anna, &line, "Placed", 1).await?;
+            }
+        }
+        // The last eye opens the portal.
+        hold_item(rcon, &mut anna, "ender_eye", 1).await?;
+        anna.use_side(BlockPos::new(8, -60, 10), 1)?;
+        sees(&mut anna, BlockPos::new(9, -60, 9), "end_portal").await?;
+        rcon.run("tp Anna 8.5 -60 8.5").map_err(|e| e.to_string())?;
+        let there = place_of(&mut anna, end).await?;
+        assert_eq!(there, [100.5, 49.0, 0.5]);
+        becomes(rcon, &mut anna, "execute in the_end if block 98 48 2 obsidian", "passed", 5).await?;
+
+        let y = visit_island(rcon, &mut anna).await?;
+        rcon.run("execute in the_end run kill @e[type=ender_dragon]").map_err(|e| e.to_string())?;
+        becomes(rcon, &mut anna, &format!("execute in the_end if block 1 {y} 0 end_portal"), "passed", 5).await?;
+
+        // The exit shows the credits once and then leads home.
+        rcon.run(&format!("execute in the_end run tp Anna 1.5 {y} 0.5")).map_err(|e| e.to_string())?;
+        let event = data.packets.play_out.game_event;
+        anna.until("credits", |c, id| id == event && c.body().first() == Some(&4)).await?;
+        anna.send(PlayIn::ClientCommand, |out| out.varint(0)).await?;
+        arrives(&mut anna, home).await?;
+        becomes(rcon, &mut anna, "execute at Anna if dimension overworld", "passed", 2).await?;
+        rcon.run(&format!("execute in the_end run tp Anna 1.5 {y} 0.5")).map_err(|e| e.to_string())?;
+        arrives(&mut anna, end).await?;
+        arrives(&mut anna, home).await
+    };
+    check(run.await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateways_lead_to_the_outer_islands() {
+    let Some((data, path)) = data() else { return };
+    let server = Running::start(&path, "gateway", "gamemode=creative\ndifficulty=peaceful\nlevel-seed=42", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let rcon = &mut rcon;
+        visit_island(rcon, &mut anna).await?;
+        becomes(rcon, &mut anna, "execute in the_end run setblock 40 90 0 end_gateway", "Placed", 1).await?;
+        becomes(rcon, &mut anna, "execute in the_end run tp Anna 40.5 90 0.5", "Teleported", 1).await?;
+        let far = |c: &Client| c.pos.is_some_and(|pos| pos[0].hypot(pos[2]) > 500.0);
+        for _ in 0..4 {
+            if anna.until("outer islands", |c, _| far(c)).await.is_ok() {
+                break;
+            }
+        }
+        let pos = anna.pos.unwrap_or_default();
+        assert!(far(&anna), "still at {pos:?}");
+        becomes(rcon, &mut anna, "execute at Anna if block ~ ~ ~ air", "passed", 1).await?;
+        becomes(rcon, &mut anna, "execute at Anna if block ~ ~-1 ~ air", "failed", 1).await
+    };
+    check(run.await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creatures_of_the_end_fight_in_their_own_way() {
+    let Some((data, path)) = data() else { return };
+    let server = Running::start(&path, "end-creatures", QUIET, "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let rcon = &mut rcon;
+        let tell = |rcon: &mut Rcon, line: &str| rcon.run(line).map_err(|e| e.to_string());
+        for line in ["gamerule spawn_mobs false", "time set 14000", "effect give Anna resistance 600 5"] {
+            tell(rcon, line)?;
+        }
+        // Everything happens on a platform high above the ground.
+        tell(rcon, "execute at Anna run fill ~-12 200 ~-12 ~12 200 ~12 grass_block")?;
+        tell(rcon, "execute at Anna run tp Anna ~ 201 ~")?;
+        rest(&mut anna, 500).await;
+
+        // A bullet of a shulker makes its victim float.
+        tell(rcon, "execute at Anna run summon shulker ~6 ~ ~")?;
+        let (shulker, _) = meets(&mut anna, "shulker").await?;
+        meets(&mut anna, "shulker_bullet").await?;
+        let effect = data.packets.play_out.update_mob_effect;
+        let levitation = data.effect_id("levitation").ok_or("levitation is missing")? as u8;
+        let own = anna.entity;
+        anna.until("levitation", |c, id| {
+            let mut body = Reader::new(c.body());
+            id == effect && body.varint().ok() == Some(own) && body.varint().ok() == Some(i32::from(levitation))
+        })
+        .await?;
+        tell(rcon, "effect clear Anna levitation")?;
+        // Closed it shrugs off arrows, and it takes more than a scratch to kill it.
+        tell(rcon, "gamemode creative Anna")?;
+        rest(&mut anna, 1500).await;
+        becomes(rcon, &mut anna, "execute if entity @e[type=shulker]", "count: 1", 2).await?;
+        tell(rcon, "kill @e[type=shulker]")?;
+        event(&mut anna, shulker, 3).await?;
+
+        // An enderman screams at whoever stares at it, but no arrow hits it.
+        tell(rcon, "gamemode survival Anna")?;
+        tell(rcon, "tp Anna ~ 201 ~")?;
+        tell(rcon, "execute at Anna run summon enderman ~7 201 ~")?;
+        let (enderman, _) = meets(&mut anna, "enderman").await?;
+        let mut screams = false;
+        for _ in 0..40 {
+            tell(
+                rcon,
+                "execute as Anna at @s anchored eyes facing entity @e[type=enderman,limit=1] eyes run tp @s ~ ~ ~ ~ ~",
+            )?;
+            let wait = anna.until("scream", |c, id| shows(c, id, enderman, "Enderman.DATA_CREEPY", &[1]));
+            if tokio::time::timeout(Duration::from_millis(150), wait).await.is_ok_and(|seen| seen.is_ok()) {
+                screams = true;
+                break;
+            }
+        }
+        assert!(screams, "The enderman does not care");
+        tell(rcon, "give Anna snowball 16")?;
+        tell(
+            rcon,
+            "execute as Anna at @s anchored eyes facing entity @e[type=enderman,limit=1] eyes run tp @s ~ ~ ~ ~ ~",
+        )?;
+        rest(&mut anna, 200).await;
+        let (yaw, pitch) = anna.view;
+        cast(&mut anna, yaw, pitch).await?;
+        event(&mut anna, enderman, 46).await?;
+        becomes(rcon, &mut anna, "execute if entity @e[type=enderman]", "count: 1", 1).await?;
+        tell(rcon, "kill @e[type=enderman]")?;
+
+        // It takes blocks along, and whoever kills it gets them.
+        tell(rcon, "gamemode creative Anna")?;
+        tell(rcon, "execute at Anna run fill ~5 201 ~-2 ~9 204 ~2 tnt")?;
+        tell(rcon, "execute at Anna run fill ~7 201 ~ ~7 204 ~ air")?;
+        tell(rcon, "execute at Anna run summon enderman ~7 201 ~")?;
+        let (enderman, _) = meets(&mut anna, "enderman").await?;
+        let mut block = Vec::new();
+        block.varint(i32::from(data.parse_state("minecraft:tnt").ok_or("no tnt")?));
+        let carried = "Enderman.DATA_CARRY_STATE";
+        let mut taken = false;
+        for _ in 0..4 {
+            taken = taken || anna.until("block", |c, id| shows(c, id, enderman, carried, &block)).await.is_ok();
+        }
+        assert!(taken, "The enderman takes nothing");
+        tell(rcon, "kill @e[type=enderman]")?;
+        let mut item = vec![1];
+        item.varint(data.item_id("tnt").ok_or("no tnt")?);
+        let ids = &data.packets.play_out;
+        anna.until("dropped block", |c, id| {
+            id == ids.set_entity_data && c.body().windows(item.len()).any(|part| part == item)
+        })
+        .await?;
+
+        // Endermen and endermites are enemies.
+        tell(rcon, "execute at Anna run fill ~5 201 ~-2 ~9 204 ~2 air")?;
+        tell(rcon, "execute at Anna run summon enderman ~7 201 ~")?;
+        let (enderman, _) = meets(&mut anna, "enderman").await?;
+        tell(rcon, "execute at Anna run summon endermite ~5 201 ~")?;
+        let (endermite, _) = meets(&mut anna, "endermite").await?;
+        harms(&mut anna, enderman, endermite).await
+    };
+    check(run.await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cities_are_guarded_and_beds_explode() {
+    let Some((data, path)) = data() else { return };
+    let server = Running::start(&path, "city", "gamemode=creative\ndifficulty=normal\nlevel-seed=42", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let there = |line: &str| format!("execute in the_end {line}");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let rcon = &mut rcon;
+        becomes(rcon, &mut anna, &there("run tp Anna 2264 150 2296"), "", 1).await?;
+        arrives(&mut anna, "minecraft:the_end").await?;
+        becomes(rcon, &mut anna, &there("if entity @e[type=shulker]"), "passed", 40).await?;
+
+        // Only endermen appear here on their own.
+        becomes(rcon, &mut anna, &there("if entity @e[type=enderman]"), "passed", 40).await?;
+        for kind in ["zombie", "creeper", "skeleton", "spider"] {
+            becomes(rcon, &mut anna, &there(&format!("if entity @e[type={kind}]")), "failed", 1).await?;
+        }
+
+        // A bed explodes.
+        becomes(rcon, &mut anna, &there("run fill 2262 180 2294 2266 180 2298 obsidian"), "", 1).await?;
+        becomes(rcon, &mut anna, &there("run tp Anna 2264.5 181 2296.5"), "", 1).await?;
+        rest(&mut anna, 500).await;
+        let (foot, head) = (BlockPos::new(2264, 181, 2294), BlockPos::new(2264, 181, 2293));
+        for (pos, part) in [(foot, "foot"), (head, "head")] {
+            let line = format!("run setblock {} {} {} red_bed[facing=north,part={part}]", pos.x, pos.y, pos.z);
+            becomes(rcon, &mut anna, &there(&line), "Placed", 1).await?;
+        }
+        anna.use_on(foot)?;
+        anna.flush().await?;
+        becomes(rcon, &mut anna, &there("if block 2264 181 2294 red_bed"), "failed", 3).await?;
+
+        // Bottles catch the breath of the dragon, and the cloud shrinks.
+        becomes(rcon, &mut anna, "gamemode survival Anna", "", 1).await?;
+        becomes(rcon, &mut anna, "effect give Anna resistance 600 5", "", 1).await?;
+        becomes(rcon, &mut anna, "clear Anna", "", 1).await?;
+        becomes(rcon, &mut anna, "give Anna glass_bottle 2", "", 1).await?;
+        becomes(rcon, &mut anna, &there("run summon area_effect_cloud 2264.5 181 2296.5"), "", 1).await?;
+        meets(&mut anna, "area_effect_cloud").await?;
+        let breath = data.registry_id("minecraft:sound_event", "minecraft:item.bottle.fill_dragonbreath");
+        let mut wanted = Vec::new();
+        wanted.varint(breath.ok_or("no such sound")? + 1);
+        cast(&mut anna, 0.0, -60.0).await?;
+        let ids = &data.packets.play_out;
+        anna.until("bottled breath", |c, id| id == ids.sound && c.body().starts_with(&wanted)).await
+    };
+    check(run.await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blows_bring_the_dragon_down() {
+    let Some((data, path)) = data() else { return };
+    let server = Running::start(&path, "slayer", "gamemode=survival\ndifficulty=easy\nlevel-seed=42", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let there = |line: &str| format!("execute in the_end {line}");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let rcon = &mut rcon;
+        for line in [
+            "gamerule spawn_mobs false",
+            "effect give Anna resistance 600 5",
+            "effect give Anna slow_falling 600 1",
+            "effect give Anna strength 600 60",
+        ] {
+            becomes(rcon, &mut anna, line, "", 1).await?;
+        }
+        // The dragon has to be noticed as soon as it appears.
+        becomes(rcon, &mut anna, &there("run tp Anna 0.5 90 0.5"), "", 1).await?;
+        let mut dragon = None;
+        for _ in 0..4 {
+            if dragon.is_none() {
+                dragon = meets(&mut anna, "ender_dragon").await.ok();
+            }
+        }
+        let (dragon, _) = dragon.ok_or("no dragon")?;
+        let y = visit_island(rcon, &mut anna).await?;
+        becomes(rcon, &mut anna, &there("run kill @e[type=end_crystal]"), "", 1).await?;
+        let line = there("at @e[type=ender_dragon] run tp Anna ~ ~1 ~");
+
+        // Blow by blow, until it begins to dissolve.
+        let ids = &data.packets.play_out;
+        let level = |c: &Client, id: i32| {
+            let mut r = Reader::new(c.body());
+            (id == ids.set_experience).then(|| r.f32().and_then(|_| r.varint()).unwrap_or(0))
+        };
+        let mut levels = 0;
+        for _ in 0..60 {
+            becomes(rcon, &mut anna, &line, "", 1).await?;
+            for part in 0..=8 {
+                anna.send(PlayIn::Attack, |out| out.varint(dragon + part)).await?;
+            }
+            anna.flush().await?;
+            let seen = anna.until("experience", |c, id| {
+                levels = levels.max(level(c, id).unwrap_or(0));
+                levels > 0
+            });
+            if tokio::time::timeout(Duration::from_millis(700), seen).await.is_ok_and(|seen| seen.is_ok()) {
+                break;
+            }
+        }
+        assert!(levels > 0, "The dragon does not give in");
+        // The first dragon is worth 12000 points, which is a good 68 levels.
+        for _ in 0..3 {
+            let done = anna.until("the end of the dragon", |c, id| {
+                levels = levels.max(level(c, id).unwrap_or(0));
+                levels >= 68
+            });
+            if done.await.is_ok() {
+                break;
+            }
+        }
+        assert!(levels >= 68, "{levels} levels");
+        becomes(rcon, &mut anna, &there("if entity @e[type=ender_dragon]"), "failed", 5).await?;
+        becomes(rcon, &mut anna, &there(&format!("if block 0 {} 0 dragon_egg", y + 4)), "passed", 5).await
     };
     check(run.await);
 }

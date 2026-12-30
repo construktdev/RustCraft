@@ -16,7 +16,7 @@ use super::random::Random;
 use super::region::Region;
 use super::template::Template;
 use super::values::{Weighted, field, float, kind, list};
-use super::{Tables, dripstone, ice, multiface, nether, plant, stone, tree};
+use super::{Tables, dripstone, end, ice, multiface, nether, plant, stone, tree};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -172,6 +172,11 @@ impl<'a> Library<'a> {
             "single_block_pillar" => make!(nether::Post),
             "projected_random_patchy_square" => make!(nether::Patchwork),
             "stepped_column_cluster" => make!(nether::Steps),
+            "chorus_plant" => Arc::new(end::Chorus),
+            "end_gateway" => make!(end::Gateway),
+            "end_island" => Arc::new(end::Island),
+            "end_platform" => Arc::new(end::Platform),
+            "end_spike" => make!(end::Pillars),
             "template" => make!(super::template::Placement),
             "random_selector" => {
                 let options = list(json, "features")?
@@ -191,7 +196,6 @@ impl<'a> Library<'a> {
             "sequence" => Arc::new(Choice::Sequence(self.placed_list(field(json, "features")?)?)),
             "overlay" => Arc::new(Choice::All(self.placed_list(field(json, "features")?)?)),
             "no_op" => Arc::new(Choice::All(Vec::new())),
-            // The End and bone meal do not occur here.
             other => return Err(format!("Unknown feature {other}")),
         })
     }

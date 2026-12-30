@@ -251,11 +251,7 @@ fn target(word: &str) -> Result<&str, String> {
 }
 
 fn dimension(word: &str) -> Result<Option<Dim>, String> {
-    match (Dim::by_name(word), rc_data::short(word)) {
-        (None, "the_end") => Ok(None),
-        (None, _) => Err(format!("Unknown dimension: {word}")),
-        (known, _) => Ok(known),
-    }
+    Dim::by_name(word).map(Some).ok_or_else(|| format!("Unknown dimension: {word}"))
 }
 
 fn missing(name: &str) -> String {
@@ -867,7 +863,6 @@ mod tests {
             "if block ~ ~ ~ stone[axis=y]",
             "if score a b ~ c d",
             "if score a b matches ..",
-            "in the_end run kill",
             "in nowhere run kill",
             "store result block ~ ~ ~ x int 1 run kill",
             "summon nobody run kill",

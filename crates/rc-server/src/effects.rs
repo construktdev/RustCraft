@@ -4,10 +4,9 @@
 //! that every tick or once.
 
 use rc_data::raw::{Consumed, Dose};
-use rc_protocol::{BlockPos, Compound, Nbt};
+use rc_protocol::{Compound, Nbt};
 use rc_world::item::Potion;
 
-use crate::motion::Aabb;
 use crate::packets::{self, Buf, Meta, sound};
 use crate::player::{Player, WIDTH};
 use crate::server::Server;
@@ -345,19 +344,11 @@ impl Server {
         let ([x, y, z], yaw, pitch) = (self.players[pid].pos, self.players[pid].yaw, self.players[pid].pitch);
         for _ in 0..16 {
             let (x, z) = (x + (self.rng.f64() - 0.5) * 16.0, z + (self.rng.f64() - 0.5) * 16.0);
-            let top = (y as i32 + self.rng.below(16) as i32 - 8)
-                .clamp(self.world.dim.min_y() + 1, self.world.dim.max_y() - 1);
-            let solid = |y: i32| {
-                let state = self.world.get(BlockPos::new(x.floor() as i32, y, z.floor() as i32));
-                state.is_some_and(|state| !self.data.collision(state).is_empty())
-            };
-            let Some(floor) = (self.world.dim.min_y()..top).rev().find(|y| solid(*y)) else { continue };
-            let target = [x, f64::from(floor + 1), z];
-            let body = Aabb::standing(target, WIDTH, 1.8);
-            let wet = body.blocks().any(|pos| self.data.fluid[usize::from(self.world.block(pos))] != 0);
-            if wet || self.world.collides(body) {
-                continue;
-            }
+            let (low, high) = (f64::from(self.world.dim.min_y()), f64::from(self.world.dim.max_y() - 1));
+            let y = (y + f64::from(self.rng.below(16)) - 8.0).clamp(low, high);
+            let Some(target) = self.foothold([x, y, z], WIDTH, 1.8, "") else { continue };
+            let (id, cell) = (self.players[pid].entity, rc_world::ChunkPos::at(x, z));
+            self.tracker.emit(cell, &packets::entity_event(id, 46));
             self.wake(pid);
             self.teleport(pid, target, yaw, pitch);
             self.sound("item.chorus_fruit.teleport", sound::PLAYERS, target, 1.0, 1.0);

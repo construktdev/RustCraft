@@ -6,7 +6,8 @@ use rc_world::chunk::LOOSE;
 use rc_world::{ChunkPos, ItemStack};
 use rustc_hash::FxHashMap;
 
-use crate::boss::{Bolt, PARTS};
+use crate::boss::Bolt;
+use crate::dragon::PARTS;
 use crate::missiles::{Missile, heading};
 use crate::mobs::Mob;
 use crate::motion::Aabb;
@@ -127,6 +128,7 @@ impl Entity {
     pub fn size(&self) -> (f64, f64) {
         match self.kind {
             Kind::Missile(ref missile) if missile.arrow.is_some() => (0.5, 0.5),
+            Kind::Missile(ref missile) if matches!(missile.bolt, Some(Bolt::Seeker(_))) => (0.3125, 0.3125),
             Kind::Item { .. } | Kind::Missile(_) => (0.25, 0.25),
             Kind::Falling { .. } | Kind::Tnt { .. } => (0.98, 0.98),
             Kind::Mob(ref mob) => mob.dimensions(),
@@ -161,9 +163,9 @@ impl Entity {
             Kind::Tnt { fuse, .. } => meta.varint(8, *fuse),
             Kind::Missile(missile) => match &missile.arrow {
                 None => match missile.bolt {
-                    None => meta.item(8, &missile.item),
+                    None | Some(Bolt::Eye { .. }) => meta.item(8, &missile.item),
                     Some(Bolt::Skull { charged }) => meta.boolean(8, charged),
-                    Some(Bolt::Breath | Bolt::Gust | Bolt::Ember | Bolt::Fireball) => meta,
+                    Some(Bolt::Breath | Bolt::Gust | Bolt::Ember | Bolt::Fireball | Bolt::Seeker(_)) => meta,
                     Some(Bolt::Float(float)) => {
                         meta.varint(8, float.hooked.map_or(0, |id| id + 1)).boolean(9, float.nibble > 0)
                     }
@@ -501,11 +503,13 @@ impl Server {
                 Kind::Prop(_) => self.tick_prop(index, &mut entity),
             };
             let alive = matches!(entity.kind, Kind::Mob(_));
+            // Bullets that follow someone curve all the time, clients would only fly straight on.
+            let curves = matches!(&entity.kind, Kind::Missile(m) if matches!(m.bolt, Some(Bolt::Seeker(_))));
             let (id, age, cell) = (entity.id as u32, entity.age, entity.cell);
             self.entities.slots[index] = Some(entity);
             if keep {
                 // Living creatures report their steps themselves.
-                if !alive && (age == 1 || (age + id) % 20 == 0) {
+                if !alive && (age == 1 || (age + id) % if curves { 2 } else { 20 } == 0) {
                     self.relay_entity(index);
                 }
                 self.send_through(index);

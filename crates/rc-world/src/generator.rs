@@ -1,6 +1,6 @@
 //! World generator of RustCraft.
 //!
-//! Overworld and Nether are created in [`crate::worldgen`] by the rules of the game, equal seeds result in
+//! Overworld, Nether and End are created in [`crate::worldgen`] by the rules of the game, equal seeds result in
 //! equal worlds there. Flat worlds consist only of layers.
 
 use std::sync::Arc;
@@ -29,6 +29,10 @@ impl Generator {
 
     pub fn nether(data: &'static GameData, seed: i64, structures: bool) -> Result<Self, String> {
         Ok(Self::Terrain(Box::new(Field::new(World::new(data, Dim::Nether, seed, structures)?))))
+    }
+
+    pub fn end(data: &'static GameData, seed: i64, structures: bool) -> Result<Self, String> {
+        Ok(Self::Terrain(Box::new(Field::new(World::new(data, Dim::End, seed, structures)?))))
     }
 
     /// Layers for a dimension of their own

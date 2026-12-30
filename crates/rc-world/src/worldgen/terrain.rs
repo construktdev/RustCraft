@@ -28,6 +28,40 @@ type Result<T> = std::result::Result<T, String>;
 /// Climate range in which a good starting point lies
 struct Haven(Vec<(Function, [i64; 2])>);
 
+/// Where which biome lies
+enum Climate {
+    Ranges(BiomeTree),
+    /// Main island, highlands, midlands, small islands and barrens of the End
+    Islands([u8; 5]),
+}
+
+impl Climate {
+    fn islands(data: &GameData) -> Result<Self> {
+        let find = |name: &str| {
+            let id = data.registry_id("minecraft:worldgen/biome", &format!("minecraft:{name}"));
+            id.map(|id| id as u8).ok_or_else(|| format!("The biome {name} is missing"))
+        };
+        let [main, high, mid] = [find("the_end")?, find("end_highlands")?, find("end_midlands")?];
+        Ok(Self::Islands([main, high, mid, find("small_end_islands")?, find("end_barrens")?]))
+    }
+
+    /// Biomes in the order in which their decoration is sorted
+    fn possible(&self, ranges: &[(u16, [i32; 13])]) -> Vec<u8> {
+        let mut possible: Vec<u8> = Vec::new();
+        match self {
+            Self::Islands(biomes) => possible.extend(biomes),
+            Self::Ranges(_) => {
+                for (biome, _) in ranges {
+                    if !possible.contains(&(*biome as u8)) {
+                        possible.push(*biome as u8);
+                    }
+                }
+            }
+        }
+        possible
+    }
+}
+
 pub struct World {
     pub tables: Tables,
     pub(super) seed: i64,
@@ -37,7 +71,7 @@ pub struct World {
     router: Router,
     surface: Surface,
     aquifer_seeds: Positional,
-    tree: BiomeTree,
+    climate: Climate,
     /// Cave types per biome
     carvers: Vec<Vec<Carver>>,
     /// If all biomes have the same ones, the origin chunk needs no biome search.
@@ -58,12 +92,18 @@ impl World {
         // Lives only as long as the compilation.
         let rules = &worldgen.rules()?;
         let section = |kind: &str| rules.get(kind).ok_or_else(|| format!("worldgen/{kind} is missing"));
-        let (name, climate) = match dim {
-            Dim::Overworld => ("overworld", &worldgen.climate),
-            Dim::Nether => ("nether", &worldgen.nether_climate),
+        let (name, ranges) = match dim {
+            Dim::Overworld => ("overworld", worldgen.climate.as_slice()),
+            Dim::Nether => ("nether", worldgen.nether_climate.as_slice()),
+            Dim::End => ("end", &[][..]),
         };
+        let climate = match dim {
+            Dim::End => Climate::islands(data)?,
+            _ => Climate::Ranges(BiomeTree::new(ranges)?),
+        };
+        let possible = climate.possible(ranges);
         let settings = section("noise_settings")?.get(name).ok_or("The settings of the dimension are missing")?;
-        // The Nether was never switched to the newer random source.
+        // Nether and End were never switched to the newer random source.
         let old = settings["legacy_random_source"].as_bool().unwrap_or(false);
         let seeds = if old { Random::linear(seed) } else { Random::wide(seed) }.positional();
         let mut compiler = Compiler::new(rules, seeds, old.then_some(seed))?;
@@ -83,12 +123,10 @@ impl World {
                 names.iter().filter_map(named).map(|json| Carver::parse(json, dim)).collect()
             })
             .collect::<Result<_>>()?;
-        let mut possible = BiomeSet::default();
-        climate.iter().for_each(|(biome, _)| possible.insert(*biome as u8));
         let biomes: Vec<&Value> = section("biome")?.values().collect();
-        let first = possible.iter().next().unwrap_or(0);
+        let first = possible.first().copied().unwrap_or(0);
         let same = |b: u8| biomes[usize::from(b)]["carvers"] == biomes[usize::from(first)]["carvers"];
-        let same_carvers = possible.iter().all(same).then_some(first);
+        let same_carvers = possible.iter().all(|biome| same(*biome)).then_some(first);
 
         let havens = settings["spawn_target"]
             .as_array()
@@ -105,12 +143,6 @@ impl World {
             .collect::<Result<_>>()?;
 
         let tables = Tables::new(data, dim)?;
-        let mut possible: Vec<u8> = Vec::new();
-        for (biome, _) in climate {
-            if !possible.contains(&(*biome as u8)) {
-                possible.push(*biome as u8);
-            }
-        }
         let mut library = Library::new(&tables, rules, seed);
         let growth = Growth::new(&mut library, &possible)?;
         let mut home = BiomeSet::default();
@@ -125,7 +157,7 @@ impl World {
             router,
             surface,
             aquifer_seeds: seeds.named("minecraft:aquifer").positional(),
-            tree: BiomeTree::new(climate)?,
+            climate,
             carvers,
             same_carvers,
             uncarvable: data.block_set("uncarvable"),
@@ -153,13 +185,18 @@ impl World {
     pub fn biomes(&self, x: i32, z: i32) -> Biomes {
         let volume = Volume::new([4, 96, 4], [x * 16, MIN_Y, z * 16], [4; 3]);
         self.with_context(None, |context| {
+            let tree = match &self.climate {
+                Climate::Ranges(tree) => tree,
+                // One biome per chunk
+                Climate::Islands(biomes) => return [self.island(biomes, context, x, z); CELLS],
+            };
             let climate = self.router.climate.each_ref().map(|function| function.sample(context, &volume));
             let mut biomes = [0; CELLS];
             let mut last = None;
             for section in 0..24 {
                 for (x, y, z) in (0..64).map(|i| (i >> 4, section * 4 + (i >> 2 & 3), i & 3)) {
                     let index = cell(x, y, z);
-                    biomes[index] = self.tree.find(climate.each_ref().map(|axis| axis[index]), &mut last);
+                    biomes[index] = tree.find(climate.each_ref().map(|axis| axis[index]), &mut last);
                 }
             }
             climate.into_iter().for_each(|axis| context.give(axis));
@@ -169,8 +206,27 @@ impl World {
 
     /// Biome of a four-block cube, computed independently of a chunk.
     pub(super) fn biome_at(&self, context: &mut Context<'_>, x: i32, y: i32, z: i32) -> u8 {
+        let tree = match &self.climate {
+            Climate::Ranges(tree) => tree,
+            Climate::Islands(biomes) => return self.island(biomes, context, x >> 2, z >> 2),
+        };
         let climate = self.router.climate.each_ref().map(|f| f.at(context, x * 4, y * 4, z * 4));
-        self.tree.find(climate, &mut None)
+        tree.find(climate, &mut None)
+    }
+
+    /// Biome of a chunk in the End. It follows from the height of the islands.
+    fn island(&self, biomes: &[u8; 5], context: &mut Context<'_>, x: i32, z: i32) -> u8 {
+        let [main, high, mid, small, barren] = *biomes;
+        if i64::from(x).pow(2) + i64::from(z).pow(2) <= 4096 {
+            return main;
+        }
+        let [.., height, _, _] = &self.router.climate;
+        match height.at(context, (x * 2 + 1) * 8, 0, (z * 2 + 1) * 8) {
+            height if height > 0.25 => high,
+            height if height >= -0.0625 => mid,
+            height if height < -0.21875 => small,
+            _ => barren,
+        }
     }
 
     pub(crate) fn biome_near(&self, p: BlockPos) -> u8 {

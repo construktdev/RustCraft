@@ -5,7 +5,7 @@ use rc_protocol::{BlockPos, Text};
 use rc_world::{ChunkPos, Dim, ItemStack};
 use rustc_hash::FxHashSet;
 
-use crate::boss;
+use crate::dragon::softened;
 use crate::effects::Effects;
 use crate::entity::Kind;
 use crate::flight::Soar;
@@ -110,7 +110,7 @@ impl Server {
                     if near && matches!(entity.kind, Kind::Prop(_)) {
                         let force = 1.0 + self.data.item(me.hand(false).id).attack_damage;
                         self.players[pid].last_attack = self.world.tick;
-                        self.hit_prop(index, Some(pid), force);
+                        self.hit_prop(index, Some(pid), force, false);
                     }
                     return;
                 };
@@ -165,7 +165,7 @@ impl Server {
             && matches!(&entity.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon")
         {
             // Clients report which part of the body was hit.
-            damage = boss::softened(damage, target == entity.id + 1);
+            damage = softened(damage, (1..=2).contains(&(target - entity.id)));
         }
         let knock = me.enchantment(&weapon, "knockback") + i32::from(charged);
         let edge = me.enchantment(&weapon, "sweeping_edge");
@@ -667,31 +667,41 @@ impl Server {
         }
     }
 
+    /// Where a player returns to: dimension, position and whether their own place is gone. `None` while
+    /// it is still being loaded. With `spare`, an anchor keeps its charge.
+    pub fn homecoming(&mut self, pid: Pid, spare: bool) -> Option<(Dim, [f64; 3], bool)> {
+        let player = &self.players[pid];
+        let (bed, dim) = (player.respawn.filter(|_| self.has_dim(player.respawn_dim)), player.respawn_dim);
+        if let Some(bed) = bed {
+            if !self.visit(dim, |server| server.world.gather(bed, 2)) {
+                return None;
+            }
+            if let Some(pos) = self.visit(dim, |server| server.revival(bed, spare)) {
+                return Some((dim, pos, false));
+            }
+        }
+        let pos = self.visit(Dim::Overworld, |server| server.spawn_position(None));
+        Some((Dim::Overworld, pos, bed.is_some()))
+    }
+
     pub fn respawn(&mut self, pid: Pid) {
         let player = &self.players[pid];
         if player.alive() {
             return;
         }
-        let from = player.dim;
-        let choice = (player.respawn, player.respawn_dim);
-        if let (Some(bed), dim) = choice
-            && self.has_dim(dim)
-            && !self.visit(dim, |server| server.world.gather(bed, 2))
-        {
+        let (from, credits) = (player.dim, player.credits);
+        let Some((home, pos, lost)) = self.homecoming(pid, credits) else {
             self.players[pid].reviving = true;
             return;
+        };
+        self.players[pid].reviving = false;
+        if credits {
+            // Nobody died, the way out of the End led here.
+            let player = &mut self.players[pid];
+            (player.dead, player.credits) = (None, false);
+            self.journey(pid, home, pos, self.level.spawn_yaw, 0.0);
+            return;
         }
-        let player = &mut self.players[pid];
-        player.reviving = false;
-        let player = &self.players[pid];
-        let bed = player.respawn.filter(|_| self.has_dim(player.respawn_dim));
-        let home = bed.map_or(Dim::Overworld, |_| player.respawn_dim);
-        let (found, lost) = self.visit(home, |server| {
-            let found = bed.and_then(|bed| server.revival(bed));
-            (found, bed.is_some() && found.is_none())
-        });
-        let home = if found.is_some() { home } else { Dim::Overworld };
-        let pos = found.unwrap_or_else(|| self.visit(home, |server| server.spawn_position(None)));
         let yaw = self.level.spawn_yaw;
         let hardcore = self.level.hardcore;
         let player = &mut self.players[pid];
@@ -918,13 +928,26 @@ impl Server {
             }
             if matches!(entity.kind, Kind::Prop(_)) {
                 if wind.is_none() {
-                    self.hit_prop(index, None, damage(strength));
+                    self.hit_prop(index, blame, damage(strength), true);
                 }
                 continue;
             }
             if matches!(entity.kind, Kind::Mob(_)) && wind.is_none() {
                 let source = blame.map(|pid| self.players[pid].entity).or(foe.map(|foe| foe.id));
-                self.hurt_mob(index, "explosion", damage(strength), source);
+                let mut harm = damage(strength);
+                if let Kind::Mob(mob) = &entity.kind
+                    && let Some(drake) = mob.drake()
+                {
+                    // Every part of the dragon feels the explosion on its own.
+                    let boxes = drake.boxes(entity.pos).into_iter().enumerate();
+                    let parts = boxes.map(|(part, body)| {
+                        let foot = [(body.min[0] + body.max[0]) / 2.0, body.min[1], (body.min[2] + body.max[2]) / 2.0];
+                        let strength = impact(body, foot, self);
+                        if strength > 0.0 { softened(damage(strength), part < 2) } else { 0.0 }
+                    });
+                    harm = parts.fold(0.0, f32::max);
+                }
+                self.hurt_mob(index, "explosion", harm, source);
             }
             if let Some(entity) = self.entities.get_mut(index) {
                 let away: [f64; 3] = std::array::from_fn(|i| entity.pos[i] - center[i]);

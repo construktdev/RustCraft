@@ -65,6 +65,8 @@ enum Modifier {
     /// So many on every floor, one below the other
     Layers(Ints),
     OneOf(Vec<Modifier>),
+    /// Only these positions, each in its own chunk
+    Fixed(Vec<BlockPos>),
     Cuboid {
         width: Ints,
         height: Ints,
@@ -121,6 +123,14 @@ impl Modifier {
             "randomly_selected" => {
                 let parts = list(json, "placements")?.iter().map(|part| Self::parse(library, part, biomes));
                 Self::OneOf(parts.collect::<Result<_>>()?)
+            }
+            "fixed_placement" => {
+                let read = |p: &Value| Some([0, 1, 2].map(|i| p[i].as_i64().map(|v| v as i32)));
+                let place = |p: &Value| match read(p) {
+                    Some([Some(x), Some(y), Some(z)]) => Ok(BlockPos::new(x, y, z)),
+                    _ => Err(format!("Position expected: {p}")),
+                };
+                Self::Fixed(list(json, "positions")?.iter().map(place).collect::<Result<_>>()?)
             }
             "cuboid" => Self::Cuboid {
                 width: ints("xz_size")?,
@@ -210,6 +220,10 @@ impl Modifier {
                 Places::Many(places)
             }
             Self::OneOf(parts) => random.pick(parts).apply(region, random, p),
+            Self::Fixed(places) => {
+                let here = |near: &&BlockPos| near.x >> 4 == p.x >> 4 && near.z >> 4 == p.z >> 4;
+                Places::Many(places.iter().filter(here).copied().collect())
+            }
             Self::Cuboid { width, height, edges, interior } => {
                 let height = height.get(random);
                 let (width, length) = (width.get(random), width.get(random));

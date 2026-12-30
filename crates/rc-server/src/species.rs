@@ -125,7 +125,7 @@ pub struct Variant {
 }
 
 /// Alive, but cannot be treated like an animal.
-const EXCLUDED: [&str; 4] = ["player", "mannequin", "armor_stand", "shulker"];
+const EXCLUDED: [&str; 3] = ["player", "mannequin", "armor_stand"];
 
 impl Species {
     pub fn illager(&self) -> bool {
@@ -232,7 +232,7 @@ impl Species {
             sight: value("follow_range", 16.0),
             armor: value("armor", 0.0) as f32,
             toughness: value("armor_toughness", 0.0) as f32,
-            steady: if name == "ender_dragon" { 1.0 } else { value("knockback_resistance", 0.0) },
+            steady: if name == "shulker" { 1.0 } else { value("knockback_resistance", 0.0) },
             step: value("step_height", 0.6),
             safe_fall: (!tagged("fall_damage_immune")
                 && gait != Gait::Fly
@@ -257,6 +257,7 @@ impl Species {
                 "vindicator" | "pillager" | "evoker" | "ravager" => &["villager", "wandering_trader", "iron_golem"],
                 "wolf" => &["sheep", "rabbit", "fox", "skeleton", "stray", "bogged"],
                 "fox" => &["chicken", "rabbit"],
+                "enderman" => &["endermite"],
                 "cat" => &["rabbit"],
                 "ocelot" => &["chicken"],
                 "axolotl" => &["cod", "salmon", "tropical_fish", "pufferfish", "squid", "glow_squid", "drowned"],
@@ -328,6 +329,11 @@ impl Species {
 
     pub fn monster(&self) -> bool {
         self.group == MONSTER
+    }
+
+    /// There is no place for it on peaceful difficulty.
+    pub fn menacing(&self) -> bool {
+        self.monster() && !matches!(self.name, "ender_dragon" | "piglin" | "shulker")
     }
 
     /// Its young never grow up.

@@ -495,6 +495,12 @@ impl Server {
         if !finish {
             self.touch_part(pos, state);
             self.stop_digging(pid);
+            if self.players[pid].mode != GameMode::Creative && self.tables.of(self.data, state).usage == Usage::Egg {
+                self.startle_egg(pos);
+                if self.world.block(pos) != state {
+                    return;
+                }
+            }
             if self.players[pid].mode == GameMode::Creative || speed >= 1.0 {
                 self.destroy(pid, pos);
             } else {
@@ -813,6 +819,7 @@ impl Server {
             }
             Usage::Composter => return self.use_composter(pid, pos, state),
             Usage::Bell => self.ring(pos, state),
+            Usage::Egg => self.startle_egg(pos),
             Usage::Bench(_) => self.open_block(pid, pos, state),
             Usage::Lectern => return self.use_lectern(pid, pos, state),
             Usage::Cauldron => return self.use_cauldron(pid, pos, state),
@@ -996,6 +1003,7 @@ impl Server {
             return true;
         }
         match name {
+            "ender_eye" => return self.insert_eye(pid, offhand, pos),
             "firework_rocket" => {
                 let away = step(BlockPos::new(0, 0, 0), placing.face);
                 let away = [away.x, away.y, away.z].map(|v| f64::from(v) * 0.15);
@@ -1222,6 +1230,7 @@ impl Server {
             _ if info.spear.is_some() => return self.lower_spear(pid, offhand),
             "firework_rocket" => return self.ignite_rocket(pid, offhand, None),
             "fishing_rod" => return self.use_rod(pid, offhand),
+            "ender_eye" => return self.throw_eye(pid, offhand),
             _ if crate::boats::is_boat(name) => return self.launch_boat(pid, offhand, name),
             _ => {}
         }

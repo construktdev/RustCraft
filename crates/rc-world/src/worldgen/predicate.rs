@@ -86,7 +86,7 @@ pub enum Test {
         test: Box<Test>,
     },
     /// Lowest and highest block per dimension
-    Heights([[i32; 2]; 2]),
+    Heights([[i32; 2]; Dim::ALL.len()]),
 }
 
 impl Test {
@@ -121,7 +121,7 @@ impl Test {
                     let [min, max] = ["min_inclusive", "max_inclusive"].map(|key| anchor(field(json, key)?, dim));
                     Ok([min?, max?])
                 };
-                Self::Heights([limits(Dim::Overworld)?, limits(Dim::Nether)?])
+                Self::Heights([limits(Dim::Overworld)?, limits(Dim::Nether)?, limits(Dim::End)?])
             }
             other => return Err(format!("Unknown condition {other}")),
         })

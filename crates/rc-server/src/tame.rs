@@ -252,7 +252,10 @@ impl Mob {
     pub fn plating(&self) -> f32 {
         let armor = |item: &ItemStack| if item.is_empty() { 0.0 } else { data().item(item.id).armor };
         let skin = if self.species.name == "magma_cube" { 3.0 * self.size as f32 } else { 0.0 };
-        armor(&self.bond.armor) + self.hoard.plates.iter().map(armor).sum::<f32>() + skin
+        armor(&self.bond.armor)
+            + self.hoard.plates.iter().map(armor).sum::<f32>()
+            + skin
+            + if self.sealed() { 20.0 } else { 0.0 }
     }
 
     pub fn gear_sound(&self, slot: usize) -> &'static str {

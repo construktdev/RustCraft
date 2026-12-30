@@ -7,12 +7,12 @@ use rc_protocol::{BlockPos, Compound};
 use rc_world::item::Potion;
 use rc_world::{ChunkPos, ItemStack};
 
-use crate::boss::{self, Bolt};
+use crate::boss::Bolt;
 use crate::combat::Mark;
+use crate::dragon::softened;
 use crate::effects::Effect;
 use crate::entity::{Entity, Kind};
 use crate::inventory::{HOTBAR, MAIN, OFFHAND};
-use crate::mobs::distance;
 use crate::motion::Aabb;
 use crate::packets::{self, sound};
 use crate::play::Aim;
@@ -233,6 +233,8 @@ impl Server {
         match missile.bolt {
             Some(Bolt::Rocket { .. }) => return self.tick_rocket(index, entity),
             Some(Bolt::Float(_)) => return self.tick_float(index, entity),
+            Some(Bolt::Eye { goal, lasting }) => return self.tick_eye(index, entity, goal, lasting),
+            Some(Bolt::Seeker(seeker)) => return self.tick_seeker(index, entity, seeker),
             Some(bolt) => return self.tick_bolt(index, entity, bolt),
             None => {}
         }
@@ -273,6 +275,11 @@ impl Server {
             let spent = missile.arrow.as_ref().and_then(|arrow| arrow.trident).is_some_and(|trident| trident.spent);
             let passed = missile.arrow.as_ref().map_or(&[][..], |arrow| &arrow.passed);
             let struck = self.struck(from, aim, reach, missile.owner, entity.age, passed);
+            let swept = Aabb::standing(from, 0.6, 0.6).swept(velocity);
+            if let Some(bullet) = self.bullets_near(swept).into_iter().find(|_| !spent) {
+                self.swat(bullet);
+                return self.bounce(entity);
+            }
             if let Some((victim, distance)) = struck.filter(|_| !spent) {
                 entity.pos = std::array::from_fn(|i| from[i] + aim[i] * distance);
                 return match victim {
@@ -326,7 +333,11 @@ impl Server {
         });
         let mobs = self.mobs_near(path.grown([0.3; 3])).into_iter().filter_map(|index| {
             let entity = self.entities.get(index)?;
-            Some((Mark::Mob(index), entity.id, entity.body()))
+            let Kind::Mob(mob) = &entity.kind else { return None };
+            Some((index, entity, mob))
+        });
+        let mobs = mobs.flat_map(|(index, entity, mob)| {
+            mob.targets(entity.pos).into_iter().map(move |body| (Mark::Mob(index), entity.id, body))
         });
         let props = self.props_near(path.grown([0.3; 3])).filter_map(|index| {
             let entity = self.entities.get(index)?;
@@ -363,7 +374,7 @@ impl Server {
             if missile.arrow.is_none() {
                 self.shatter(entity, &missile);
             }
-            self.hit_prop(victim, self.players.by_entity(missile.owner), 4.0);
+            self.hit_prop(victim, self.players.by_entity(missile.owner), 4.0, false);
             return missile.arrow.is_some_and(|arrow| arrow.trident.is_some()) && self.bounce(entity);
         }
         let Some(arrow) = &missile.arrow else {
@@ -383,9 +394,10 @@ impl Server {
             damage += 2.5 * level_of(&missile.item, "impaling") as f32;
         }
         if let Some(other) = self.entities.get(victim)
-            && matches!(&other.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon")
+            && let Kind::Mob(mob) = &other.kind
+            && let Some(drake) = mob.drake()
         {
-            damage = boss::softened(damage, distance(boss::head(other), entity.pos) < 3.0);
+            damage = softened(damage, drake.is_head(other.pos, entity.pos));
         }
         let kind = if arrow.trident.is_some() { "trident" } else { "arrow" };
         let id = self.entities.get(victim).map_or(0, |other| other.id);
@@ -497,6 +509,9 @@ impl Server {
         let by_player = self.players.by_entity(owner).is_some();
         self.struck_block(block, face, entity.pos, missile.arrow.is_some());
         self.world.vibrate(entity.pos, frequency::LAND, by_player);
+        if self.data.block(self.world.block(block)).short_name() == "chorus_flower" {
+            self.fell_flower(owner, block);
+        }
         let Some(arrow) = &mut missile.arrow else {
             let missile = missile.clone();
             // Ender pearls should not put anyone inside a wall.
@@ -542,6 +557,17 @@ impl Server {
         true
     }
 
+    /// Projectiles bring chorus flowers down.
+    pub fn fell_flower(&mut self, owner: i32, pos: BlockPos) {
+        let allowed = match self.players.by_entity(owner) {
+            Some(pid) => self.may_edit(pid, pos),
+            None => self.level.rules.mob_griefing,
+        };
+        if allowed && self.data.block(self.world.block(pos)).short_name() == "chorus_flower" {
+            self.world.demolish(pos, &mut self.rng);
+        }
+    }
+
     /// Thrown items break and take effect.
     fn shatter(&mut self, entity: &Entity, missile: &Missile) {
         let [x, y, z] = entity.pos;
@@ -549,20 +575,13 @@ impl Server {
         let owner = self.players.by_entity(missile.owner);
         match self.data.item(missile.item.id).short_name() {
             "ender_pearl" => {
-                let Some(pid) = owner.filter(|pid| self.is_alive(*pid)) else { return };
-                self.wake(pid);
-                let (yaw, pitch) = (self.players[pid].yaw, self.players[pid].pitch);
-                self.teleport(pid, entity.pos, yaw, pitch);
-                self.sound("entity.player.teleport", sound::PLAYERS, entity.pos, 1.0, 1.0);
-                if self.level.rules.fall_damage {
-                    self.hurt(pid, "ender_pearl", 5.0, None);
-                }
+                self.follow_pearl(missile.owner, entity.pos, entity.passage.rest);
             }
             name @ ("splash_potion" | "lingering_potion") => {
                 let potion = missile.item.potion().unwrap_or_default();
                 let water = self.data.tag("minecraft:potion", "minecraft:douses_fire");
                 if missile.item.potion_kind().is_some_and(|kind| water.contains(&kind)) {
-                    self.douse(entity.pos);
+                    self.douse(entity.pos, missile.owner);
                 }
                 if name == "splash_potion" {
                     self.splash(entity.pos, &potion, owner, missile.owner);
@@ -602,8 +621,14 @@ impl Server {
         for index in self.mobs_near(flask.grown([4.0, 2.0, 4.0])) {
             let Some(entity) = self.entities.get(index).filter(|e| e.id != thrower) else { continue };
             let share = 1.0 - flask.gap(&entity.body()) / 4.0;
+            let enderman = matches!(&entity.kind, Kind::Mob(mob) if mob.species.teleports);
             for (id, _, level) in potion.doses.iter().filter(|_| share > 0.0) {
                 if let Some(effect) = self.data.effects.get(*id as usize) {
+                    if enderman && effect.name.ends_with("instant_damage") {
+                        // They are gone before it hurts.
+                        self.spook(index);
+                        continue;
+                    }
                     self.splash_mob(index, rc_data::short(&effect.name), *level, share, Some(thrower));
                 }
             }

@@ -250,7 +250,7 @@ impl Server {
     pub fn channel(&mut self, item: &ItemStack, at: [f64; 3]) {
         let block = crate::mobs::block_at(at);
         let open = self.world.surface(block.x, block.z).is_some_and(|top| top <= block.y + 1);
-        if level_of(item, "channeling") <= 0 || self.level.thunder < 0.9 || !open {
+        if level_of(item, "channeling") <= 0 || self.level.thunder < 0.9 || !self.pours() || !open {
             return;
         }
         self.sound("item.trident.thunder", sound::WEATHER, at, 5.0, 1.0);

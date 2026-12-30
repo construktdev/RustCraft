@@ -26,7 +26,7 @@ impl Aabb {
     }
 
     /// Encloses the start and end of a movement.
-    fn swept(self, by: [f64; 3]) -> Self {
+    pub fn swept(self, by: [f64; 3]) -> Self {
         Self {
             min: std::array::from_fn(|i| self.min[i] + by[i].min(0.0)),
             max: std::array::from_fn(|i| self.max[i] + by[i].max(0.0)),

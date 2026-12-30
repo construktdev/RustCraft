@@ -623,7 +623,7 @@ impl Server {
 
     /// Brightest place at which a monster still likes to be
     fn glare(&self) -> i32 {
-        if self.world.dim.is_hot() { 11 } else { 12 }
+        if self.world.dim.has_weather() { 12 } else { 11 }
     }
 
     /// Dark enough for monsters?
@@ -633,6 +633,10 @@ impl Server {
         }
         if sky > self.rng.below(32) as i32 || block > 0 {
             return false;
+        }
+        if !self.world.dim.has_weather() {
+            // The End is never bright enough to bother them.
+            return true;
         }
         let shade = if self.level.thunder > 0.9 { 10 } else { self.darkness() };
         (sky - shade).max(block) <= self.rng.below(MONSTER_LIGHT) as i32

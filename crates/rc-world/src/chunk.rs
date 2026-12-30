@@ -786,6 +786,7 @@ pub struct AntiXray {
     stone: u16,
     deepslate: u16,
     netherrack: u16,
+    end_stone: u16,
 }
 
 impl AntiXray {
@@ -795,8 +796,9 @@ impl AntiXray {
             let b = &data.blocks[usize::from(block)];
             hidden[usize::from(b.first_state)..usize::from(b.first_state + b.state_count)].fill(true);
         }
-        let netherrack = data.parse_state("minecraft:netherrack").unwrap_or(data.known.stone);
-        Self { hidden, stone: data.known.stone, deepslate: data.known.deepslate, netherrack }
+        let [netherrack, end_stone] =
+            ["netherrack", "end_stone"].map(|name| data.parse_state(name).unwrap_or(data.known.stone));
+        Self { hidden, stone: data.known.stone, deepslate: data.known.deepslate, netherrack, end_stone }
     }
 
     #[inline]
@@ -913,6 +915,7 @@ fn obfuscate(
     };
     let replacement = match chunk.dim {
         Dim::Nether => xray.netherrack,
+        Dim::End => xray.end_stone,
         Dim::Overworld if base_y < 0 => xray.deepslate,
         Dim::Overworld => xray.stone,
     };

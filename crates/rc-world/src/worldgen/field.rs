@@ -344,7 +344,7 @@ mod tests {
             (chunks, packed)
         };
         std::thread::scope(|scope| {
-            for dim in [Dim::Overworld, Dim::Nether] {
+            for dim in Dim::ALL {
                 scope.spawn(move || {
                     let ((small, packed), (large, whole)) = (row(dim, IDLE), row(dim, 1 << 40));
                     assert!(packed && !whole);

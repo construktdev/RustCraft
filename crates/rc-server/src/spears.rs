@@ -8,8 +8,8 @@ use rc_data::Rng;
 use rc_data::raw::Spear;
 use rc_world::ItemStack;
 
-use crate::boss;
 use crate::combat::Mark;
+use crate::dragon::softened;
 use crate::entity::{Entity, Kind};
 use crate::missiles::level_of;
 use crate::mobs::{Creature, Foe, Mob, distance, facing, turn};
@@ -152,7 +152,7 @@ impl Server {
                 let Some(entity) = self.entities.get(index).filter(|entity| entity.id == id) else { return false };
                 if matches!(entity.kind, Kind::Prop(_)) {
                     if what.harm && self.players[pid].mode.may_build() {
-                        self.hit_prop(index, Some(pid), damage);
+                        self.hit_prop(index, Some(pid), damage, false);
                     }
                     return what.harm;
                 }
@@ -165,7 +165,7 @@ impl Server {
                 && let Some(entity) = self.entities.get(index)
                 && matches!(&entity.kind, Kind::Mob(mob) if mob.species.name == "ender_dragon")
             {
-                damage = boss::softened(damage, false);
+                damage = softened(damage, false);
             }
             if !self.strike(mark, "spear", damage, pid) {
                 return false;

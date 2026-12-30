@@ -179,7 +179,7 @@ impl Server {
         if !self.is_alive(pid) {
             return;
         }
-        let rained = self.level.rain > 0.2 && self.world.surface(block.x, block.z).is_some_and(|top| top <= block.y);
+        let rained = self.pours() && self.world.surface(block.x, block.z).is_some_and(|top| top <= block.y);
         let player = &mut self.players[pid];
         if player.fire > 0 {
             if wet || rained || !rules.0 {
@@ -464,7 +464,7 @@ impl Server {
 
     /// Where someone comes back to life at their bed or anchor, which costs the latter a charge.
     /// `None` if there is nothing left of it.
-    pub fn revival(&mut self, place: BlockPos) -> Option<[f64; 3]> {
+    pub fn revival(&mut self, place: BlockPos, spare: bool) -> Option<[f64; 3]> {
         let state = self.world.get(place)?;
         if self.data.block(state).short_name() != "respawn_anchor" {
             return self.beside_bed(place);
@@ -476,6 +476,9 @@ impl Server {
         let around = [(0, -1), (-1, 0), (0, 1), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)];
         let spots = [0, -1, 1].into_iter().flat_map(|y| around.map(|(x, z)| place.offset(x, y, z)));
         let pos = spots.chain([place.offset(0, 1, 0)]).find_map(|at| self.stand(at))?;
+        if spare {
+            return Some(pos);
+        }
         self.world.place(place, self.world.numbered(state, "charges", charges - 1));
         let center = [place.x, place.y, place.z].map(|v| f64::from(v) + 0.5);
         self.sound("block.respawn_anchor.deplete", sound::BLOCKS, center, 1.0, 1.0);

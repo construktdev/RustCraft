@@ -26,6 +26,7 @@ use crate::pistons::Moving;
 use crate::pool::{Pool, Priority};
 use crate::redstone::{self, Part};
 use crate::vibrations::{Heard, Vibration};
+use crate::voyage::Rift;
 
 /// ID of a player while the server is running.
 pub type Pid = usize;
@@ -227,6 +228,8 @@ pub struct World {
     /// Block of a portal, and all cells of this dimension that contain it, loaded or not
     pub portal: u16,
     pub portals: FxHashSet<BlockPos>,
+    /// Loaded portals and gateways of the End
+    pub rifts: FxHashMap<BlockPos, Rift>,
     /// Role of every block in redstone circuits
     pub parts: Vec<Part>,
     /// Blocks pistons are moving right now
@@ -310,6 +313,7 @@ impl World {
             block_events: VecDeque::new(),
             portal: data.block_id("nether_portal").unwrap_or(0),
             portals: FxHashSet::default(),
+            rifts: FxHashMap::default(),
             parts: redstone::parts(data),
             moving: FxHashMap::default(),
             watched: FxHashMap::default(),
@@ -482,6 +486,10 @@ impl World {
                 let same_kind = before.block_entity == after.block_entity;
                 let entity = old.filter(|_| same_kind).unwrap_or_else(|| BlockEntity::fresh(after.short_name()));
                 chunk.block_entities.insert(key, entity);
+            }
+            self.rifts.remove(&pos);
+            if let Some(rift) = Rift::of(after.short_name()) {
+                self.rifts.insert(pos, rift);
             }
         }
         self.changed.push(chunk_pos);

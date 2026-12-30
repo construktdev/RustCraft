@@ -2,9 +2,9 @@
 //! cushions, leash knots, end crystals and the fangs of an evoker.
 
 use rc_protocol::{BlockPos, Compound, Nbt};
-use rc_world::ItemStack;
 use rc_world::chunk::Order;
 use rc_world::item::{fill_container, items_from_nbt, items_to_nbt};
+use rc_world::{Dim, ItemStack};
 
 use crate::blocks::{Placing, step};
 use crate::boats::Boat;
@@ -140,8 +140,7 @@ pub enum Prop {
     Cushion(i32),
     /// Knot on a fence that holds leashes
     Knot,
-    /// End crystal with the target of its beam
-    Crystal(Option<BlockPos>),
+    Crystal(Shard),
     Cloud(Cloud),
     Fangs {
         warmup: i32,
@@ -223,6 +222,17 @@ pub fn field(name: &str, form: i32) -> Option<u8> {
     rc_data::data().field(name).filter(|(_, f)| *f == form).map(|(index, _)| index)
 }
 
+/// An end crystal
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shard {
+    /// Target of its beam
+    pub beam: Option<BlockPos>,
+    /// Nothing can destroy it.
+    pub hard: bool,
+    /// Without the plate underneath
+    pub bare: bool,
+}
+
 impl Prop {
     /// Damage and cargo of a vehicle
     pub fn hull(&self) -> Option<&Cart> {
@@ -293,7 +303,7 @@ impl Prop {
                 fixed: false,
             })),
             "cushion" => Some(Self::Cushion(0)),
-            "end_crystal" => Some(Self::Crystal(None)),
+            "end_crystal" => Some(Self::Crystal(Shard::default())),
             "area_effect_cloud" => Some(Self::Cloud(Cloud::default())),
             "painting" => Some(Self::Painting(Painting { variant: 0, face: 3 })),
             "lightning_bolt" => Some(Self::Lightning),
@@ -421,9 +431,12 @@ impl Prop {
                     meta = meta.raw(index, 43, *color);
                 }
             }
-            Self::Crystal(beam) => {
+            Self::Crystal(shard) => {
                 if let Some(index) = field("EndCrystal.DATA_BEAM_TARGET", 11) {
-                    meta = meta.optional_position(index, *beam);
+                    meta = meta.optional_position(index, shard.beam);
+                }
+                if let Some(index) = field("EndCrystal.DATA_SHOW_BOTTOM", 8) {
+                    meta = meta.boolean(index, !shard.bare);
                 }
             }
             Self::Cloud(cloud) => {
@@ -516,7 +529,13 @@ impl Prop {
                 tag
             }
             Self::Cushion(color) => hangs(tag).with("color", COLORS[*color as usize & 15]),
-            Self::Crystal(_) => tag,
+            Self::Crystal(shard) => {
+                let mut tag = tag.with("ShowBottom", !shard.bare).with("Invulnerable", shard.hard);
+                if let Some(at) = shard.beam {
+                    tag.put("beam_target", Nbt::IntArray(vec![at.x, at.y, at.z]));
+                }
+                tag
+            }
         })
     }
 
@@ -525,6 +544,14 @@ impl Prop {
         let on = |key: &str| tag.int(key).unwrap_or(0) != 0;
         match &mut prop {
             Self::Lightning => return None,
+            Self::Crystal(shard) => {
+                (shard.bare, shard.hard) = (tag.int("ShowBottom") == Some(0), on("Invulnerable"));
+                if let Some(Nbt::IntArray(at)) = tag.get("beam_target")
+                    && let [x, y, z] = at[..]
+                {
+                    shard.beam = Some(BlockPos::new(x, y, z));
+                }
+            }
             Self::Boat(boat) => {
                 boat.hull.restore_cargo(tag);
                 boat.rope = Rope::restore(tag);
@@ -664,6 +691,10 @@ impl Server {
             }
             Prop::Crystal(_) => {
                 entity.set_resting(false);
+                let pos = block_at(entity.pos);
+                if self.world.dim == Dim::End && self.data.is_air(self.world.block(pos)) {
+                    self.world.place(pos, self.data.parse_state("fire").unwrap_or(0));
+                }
                 true
             }
             Prop::Cloud(_) => self.smolder(entity),
@@ -795,9 +826,11 @@ impl Server {
         }
     }
 
-    /// A player or an explosion hits a prop. `by` = nobody means an explosion.
-    pub fn hit_prop(&mut self, index: usize, by: Option<Pid>, amount: f32) {
+    /// A player or an explosion hits a prop.
+    pub fn hit_prop(&mut self, index: usize, by: Option<Pid>, amount: f32, exploded: bool) {
         let Some(mut entity) = self.entities.take(index) else { return };
+        let culprit = by;
+        let by = by.filter(|_| !exploded);
         let creative = by.is_some_and(|pid| self.players[pid].mode == GameMode::Creative);
         let (id, pos, cell, age) = (entity.id, entity.pos, entity.cell, entity.age);
         let mut gone = false;
@@ -842,14 +875,14 @@ impl Server {
                     gone = creative || boat.hull.damage > 40.0;
                 }
                 Prop::Cushion(_) | Prop::Knot | Prop::Painting(_) => gone = true,
-                Prop::Crystal(_) => {
+                Prop::Crystal(shard) if !shard.hard => {
                     gone = true;
                     blast = Some(pos);
                 }
                 _ => {}
             }
         }
-        let meta = entity.metadata();
+        let (meta, uuid) = (entity.metadata(), entity.uuid);
         if gone {
             self.drop_prop(&mut entity, !creative);
         }
@@ -861,9 +894,12 @@ impl Server {
             self.tracker.emit(cell, &meta);
         }
         if let Some(pos) = blast {
-            self.crystal_broken(id, by);
-            let owner = by.map(|pid| self.players[pid].name().to_owned());
-            self.blast(pos, 6.0, owner.map_or(Blame::Nobody, Blame::Player), true, false);
+            // A chain of crystals does not go off one after the other.
+            if !exploded {
+                let owner = by.map(|pid| self.players[pid].name().to_owned());
+                self.blast(pos, 6.0, owner.map_or(Blame::Nobody, Blame::Player), true, false);
+            }
+            self.crystal_broken(id, uuid, pos, culprit);
         }
     }
 
@@ -1080,7 +1116,7 @@ impl Server {
                 {
                     return true;
                 }
-                (Prop::by_name(name), at, 0.0, None)
+                (Some(Prop::Crystal(Shard { bare: true, ..Shard::default() })), at, 0.0, None)
             }
             _ => return false,
         };
@@ -1090,6 +1126,9 @@ impl Server {
                 self.sound(sound, sound::BLOCKS, pos, 0.75, 0.8);
             }
             self.consume(pid, offhand);
+            if name == "end_crystal" {
+                self.call_dragon();
+            }
         }
         true
     }

@@ -159,6 +159,8 @@ pub struct Level {
     pub foreign: bool,
     /// State of raids, patrols and traders when loading
     pub saga: Compound,
+    /// State of the fight against the dragon
+    pub lair: Compound,
     /// Portal blocks per dimension when loading
     pub portals: Compound,
     /// Scoreboard when loading
@@ -248,6 +250,7 @@ impl Level {
             structures: true,
             foreign: false,
             saga: Compound::new(),
+            lair: Compound::new(),
             portals: Compound::new(),
             board: Compound::new(),
             kept: Records::default(),
@@ -301,6 +304,7 @@ impl Level {
             structures: settings.int("generate_structures") != Some(0),
             foreign: own.is_none(),
             saga: level.compound("RustCraft").and_then(|own| own.compound("saga")).cloned().unwrap_or_default(),
+            lair: level.compound("RustCraft").and_then(|own| own.compound("dragon")).cloned().unwrap_or_default(),
             portals: level.compound("RustCraft").and_then(|own| own.compound("portals")).cloned().unwrap_or_default(),
             board: body(&kept.scoreboard).cloned().unwrap_or_default(),
             kept: Records::default(),

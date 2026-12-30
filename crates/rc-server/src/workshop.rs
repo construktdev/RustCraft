@@ -7,11 +7,13 @@ use rc_world::{ChunkPos, ItemStack};
 
 use crate::benches::{self, Work};
 use crate::effects::Effect;
+use crate::entity::Kind as Body;
 use crate::inventory::{HOTBAR, Kind, OFFHAND};
 use crate::motion::Aabb;
 use crate::packets::{self, sound};
 use crate::play::Aim;
 use crate::player::GameMode;
+use crate::props::Prop;
 use crate::server::Server;
 use crate::world::{Pid, TickKind};
 
@@ -418,8 +420,33 @@ impl Server {
         bottle
     }
 
+    /// Fills an empty bottle with the breath of the dragon. `false` if there is none nearby.
+    fn fill_breath(&mut self, pid: Pid, offhand: bool) -> bool {
+        let area = self.players[pid].body().grown([2.0; 3]);
+        let breath = |i: &usize| match self.entities.get(*i).map(|e| &e.kind) {
+            Some(Body::Prop(prop)) => matches!(&**prop, Prop::Cloud(cloud) if cloud.flask.is_none()),
+            _ => false,
+        };
+        let Some(index) = self.props_near(area).find(breath) else { return false };
+        if let Some(entity) = self.entities.get_mut(index)
+            && let Body::Prop(prop) = &mut entity.kind
+            && let Prop::Cloud(cloud) = &mut **prop
+        {
+            cloud.radius -= 0.5;
+            let meta = entity.metadata();
+            self.tracker.emit(entity.cell, &meta);
+        }
+        let breath = ItemStack::new(self.data.item_id("dragon_breath").unwrap_or(0), 1);
+        self.exchange(pid, offhand, breath);
+        self.sound("item.bottle.fill_dragonbreath", sound::NEUTRAL, self.players[pid].pos, 1.0, 1.0);
+        true
+    }
+
     /// Fills an empty bottle at a body of water. `false` if there is none.
     pub fn fill_bottle(&mut self, pid: Pid, offhand: bool) -> bool {
+        if self.fill_breath(pid, offhand) {
+            return true;
+        }
         let player = &self.players[pid];
         let Some(hit) = self.world.raycast(player.eyes(), player.direction(), 4.5, Aim::Fluids) else { return false };
         let state = self.world.block(hit.pos);

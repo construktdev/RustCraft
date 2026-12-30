@@ -99,7 +99,7 @@ pub struct Grounds {
     no_seagrass: BlockSet,
     no_kelp: BlockSet,
     chorus_plant: BlockSet,
-    chorus_flower: BlockSet,
+    pub chorus_flower: BlockSet,
     snow: BlockSet,
     no_snow: BlockSet,
 }

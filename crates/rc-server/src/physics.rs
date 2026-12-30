@@ -7,7 +7,7 @@ use rc_world::chunk::{BlockEntity, Parcel};
 use rc_world::chunk::{Chunk, ChunkPos};
 use rc_world::{Dim, ItemStack};
 
-use crate::blocks::{Growth, Pair, Tables, face_of, step};
+use crate::blocks::{Growth, Pair, Tables, Usage, face_of, opposite, step};
 use crate::motion::Aabb;
 use crate::redstone::Part;
 use crate::support::Support;
@@ -117,7 +117,7 @@ impl World {
         }
         let traits = tables.of(data, state);
         if traits.falls && self.can_fall_into(pos.offset(0, -1, 0)) {
-            self.schedule(pos, 2, TickKind::Block);
+            self.schedule(pos, if traits.usage == Usage::Egg { 5 } else { 2 }, TickKind::Block);
         }
         match traits.pair {
             Pair::Bed => {
@@ -317,7 +317,8 @@ impl World {
     fn burn(&mut self, tables: &Tables, pos: BlockPos, state: u16, rng: &mut Rng) {
         let data = self.data;
         let ground = self.block(step(pos, 0));
-        let eternal = tables.eternal.contains(data.block_of[usize::from(ground)]);
+        let eternal = if self.dim == Dim::End { &tables.eternal_end } else { &tables.eternal };
+        let eternal = eternal.contains(data.block_of[usize::from(ground)]);
         let age = data.prop(state, "age").and_then(|age| age.parse::<i32>().ok()).unwrap_or(0);
         let wet = std::iter::once(pos).chain((2..6).map(|face| step(pos, face))).any(|p| self.rained_on(tables, p));
         let doused = wet && rng.f32() < 0.2 + age as f32 * 0.03;
@@ -386,6 +387,20 @@ impl World {
         self.spill(pos);
         self.effects.push(Effect::Broken(pos, state));
         self.replace_with_fluid(pos, state);
+    }
+
+    /// Breaks a block as if someone had mined it.
+    pub fn demolish(&mut self, pos: BlockPos, rng: &mut Rng) {
+        let state = self.block(pos);
+        if self.data.is_air(state) {
+            return;
+        }
+        if self.data.fluid[usize::from(state)] == 0 {
+            self.effects.push(Effect::Broken(pos, state));
+        }
+        self.drop_loot(pos, state, &ItemStack::EMPTY, rng);
+        self.spill(pos);
+        self.place(pos, 0);
     }
 
     /// Rolls the loot of a block and stores it as a consequence.
@@ -769,6 +784,7 @@ impl World {
         let number = |name: &str| data.prop(state, name).and_then(|v| v.parse::<i32>().ok());
         match tables.of(data, state).growth {
             Growth::None => {}
+            Growth::Chorus => self.climb_chorus(tables, pos, state, rng),
             Growth::Patina => self.corrode(tables, pos, state, rng),
             Growth::Leaves => {
                 if number("distance") == Some(7) && data.prop(state, "persistent") == Some("false") {
@@ -983,6 +999,61 @@ impl World {
             }
         }
         true
+    }
+
+    /// A chorus flower grows upwards, branches out or dies.
+    fn climb_chorus(&mut self, tables: &Tables, pos: BlockPos, state: u16, rng: &mut Rng) {
+        let data = self.data;
+        let up = |n: i32| pos.offset(0, n, 0);
+        let empty = |world: &Self, at: BlockPos| world.get(at).is_some_and(|state| data.is_air(state));
+        let age = data.prop(state, "age").and_then(|age| age.parse::<i32>().ok()).unwrap_or(5);
+        if age >= 5 || !self.dim.holds(pos.y + 1) || !empty(self, up(1)) {
+            return;
+        }
+        let flower = data.block_of[usize::from(state)];
+        let plant = data.block_id("chorus_plant").unwrap_or(0);
+        let id = |world: &Self, at: BlockPos| data.block_of[usize::from(world.block(at))];
+        let below = id(self, up(-1));
+        let mut rooted = false;
+        let rises = if tables.grounds.chorus_flower.contains(below) {
+            true
+        } else if below == plant {
+            let height = 1 + (2..=5).take_while(|n| id(self, up(-n)) == plant).count() as i32;
+            rooted = height < 5 && tables.grounds.chorus_flower.contains(id(self, up(-height - 1)));
+            height < 2 || height <= rng.below(if rooted { 5 } else { 4 }) as i32
+        } else {
+            empty(self, up(-1))
+        };
+        // Apart from the side it comes from there has to be air all around.
+        let lonely = |world: &Self, at: BlockPos, from: usize| {
+            (2..6).filter(|side| *side != from).all(|side| empty(world, step(at, side)))
+        };
+        let aged = |age: i32| data.with(data.blocks[usize::from(flower)].default_state, "age", &age.to_string());
+        let mut grown = Vec::new();
+        if rises && lonely(self, up(1), 6) && empty(self, up(2)) {
+            grown.push((up(1), age));
+        } else if age < 4 {
+            for _ in 0..rng.below(4) + u32::from(rooted) {
+                let side = 2 + rng.below(4) as usize;
+                let target = step(pos, side);
+                if empty(self, target) && empty(self, target.offset(0, -1, 0)) && lonely(self, target, opposite(side)) {
+                    grown.push((target, age + 1));
+                    self.set(target, aged(age + 1));
+                }
+            }
+        }
+        if grown.is_empty() {
+            self.place(pos, aged(5));
+            self.effects.push(Effect::Level(1034, pos, 0));
+            return;
+        }
+        // The stem comes first, or the new flowers would have nothing to hold on to.
+        self.set(pos, data.blocks[usize::from(plant)].default_state);
+        for (at, age) in grown {
+            self.place(at, aged(age));
+            self.effects.push(Effect::Level(1033, at, 0));
+        }
+        self.place(pos, self.connected(tables, pos, data.blocks[usize::from(plant)].default_state));
     }
 
     /// Effect of bone meal. `false` if it does nothing here.

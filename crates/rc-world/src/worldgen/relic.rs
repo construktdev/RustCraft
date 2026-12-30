@@ -17,7 +17,7 @@ use super::structure::{Model, Part, Piece, Plan, Site, Works};
 use super::template::{Match, Pose, Processor, Rule, Settings, Turn};
 use super::turn::Flip;
 use super::values::{Ints, field, flag, float};
-use super::{MAX_Y, MIN_Y, SEA_LEVEL, fortress, mansion, mine, monument, stronghold};
+use super::{MAX_Y, MIN_Y, SEA_LEVEL, city, fortress, mansion, mine, monument, stronghold};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -37,6 +37,7 @@ pub fn plan(data: &'static GameData, kind: &str, json: &Value) -> Result<Option<
         "stronghold" => Box::new(stronghold::Stronghold::new(data)?),
         "ocean_monument" => Box::new(monument::Monument::new(data)?),
         "woodland_mansion" => Box::new(mansion::Mansion::new(data)?),
+        "end_city" => Box::new(city::City::new(data)),
         _ => return Ok(None),
     }))
 }

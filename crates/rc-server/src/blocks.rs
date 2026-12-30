@@ -80,6 +80,8 @@ pub enum Usage {
     Candle,
     Composter,
     Bell,
+    /// Dragon egg
+    Egg,
     /// Workplaces with a window of their own
     Bench(Kind),
     Lectern,
@@ -105,6 +107,8 @@ pub enum Growth {
     SnowLayer,
     /// Copper that has not finished aging
     Patina,
+    /// Chorus flowers climb and branch out
+    Chorus,
 }
 
 /// What blocks do to players who touch them.
@@ -172,6 +176,8 @@ pub struct Tables {
     pub lifts: BlockSet,
     /// Ground on which fire never dies
     pub eternal: BlockSet,
+    /// The same in the End
+    pub eternal_end: BlockSet,
     pub climate: Temperatures,
 }
 
@@ -232,6 +238,7 @@ impl Tables {
             drags: set("enables_bubble_column_drag_down"),
             lifts: set("enables_bubble_column_push_up"),
             eternal: set("infiniburn_overworld"),
+            eternal_end: set("infiniburn_end"),
             climate: Temperatures::new(&data.worldgen).expect("complete biomes in the data file"),
         }
     }
@@ -285,6 +292,7 @@ fn classify(data: &GameData, grounds: &mut Grounds) -> Vec<Traits> {
                 "cake" => Usage::Cake,
                 "composter" => Usage::Composter,
                 "bell" => Usage::Bell,
+                "dragon_egg" => Usage::Egg,
                 "stonecutter" => Usage::Bench(Kind::Stonecutter),
                 "smithing_table" => Usage::Bench(Kind::Smithing),
                 "loom" => Usage::Bench(Kind::Loom),
@@ -307,6 +315,7 @@ fn classify(data: &GameData, grounds: &mut Grounds) -> Vec<Traits> {
             };
             let growth = match name {
                 "nether_wart" => Growth::Wart,
+                "chorus_flower" => Growth::Chorus,
                 "wheat" | "carrots" | "potatoes" | "beetroots" | "sweet_berry_bush" => Growth::Crop,
                 "cactus" | "sugar_cane" => Growth::Tall { max: 3 },
                 "grass_block" | "mycelium" => Growth::Spreading,
@@ -317,9 +326,10 @@ fn classify(data: &GameData, grounds: &mut Grounds) -> Vec<Traits> {
                 _ if leaves.contains(id) => Growth::Leaves,
                 _ => Growth::None,
             };
-            let falls = matches!(name, "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel")
-                || powders.contains(id)
-                || anvils.contains(id);
+            let falls =
+                matches!(name, "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel" | "dragon_egg")
+                    || powders.contains(id)
+                    || anvils.contains(id);
             let hazard = match name {
                 "fire" | "soul_fire" => Hazard::Fire,
                 "cactus" => Hazard::Cactus,

@@ -100,11 +100,17 @@ pub fn ominous_banner() -> ItemStack {
 pub struct Bar {
     id: Uuid,
     seen: Vec<i32>,
+    /// Whether it brings music and fog with it
+    dread: bool,
 }
 
 impl Bar {
     pub fn new(id: Uuid) -> Self {
-        Self { id, seen: Vec::new() }
+        Self { id, seen: Vec::new(), dread: false }
+    }
+
+    pub fn dread(id: Uuid) -> Self {
+        Self { dread: true, ..Self::new(id) }
     }
 }
 
@@ -258,7 +264,7 @@ impl Server {
             let known = bar.seen.contains(&player.entity);
             match (known, player.dim == here && fits(player)) {
                 (false, true) => {
-                    player.out.send(packets::boss_bar_show(bar.id, title, share, color));
+                    player.out.send(packets::boss_bar_show(bar.id, title, share, color, bar.dread));
                     bar.seen.push(player.entity);
                 }
                 (true, true) => update.iter().for_each(|part| player.out.send(part.clone())),

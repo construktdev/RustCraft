@@ -32,6 +32,8 @@ pub struct Cloud {
     pub owner: i32,
     /// Potion it comes from, without one it is dragon breath
     pub flask: Option<ItemStack>,
+    /// Damage of the breath
+    harm: f32,
     /// Who is unaffected until when
     spared: Vec<(i32, u32)>,
 }
@@ -47,14 +49,21 @@ impl Default for Cloud {
             waits: true,
             owner: -1,
             flask: None,
+            harm: 6.0,
             spared: Vec::new(),
         }
     }
 }
 
 impl Cloud {
+    /// What a fireball of the dragon leaves behind
     pub fn breath(owner: i32) -> Self {
-        Self { grow: 4.0 / 600.0, shrink: 0.0, delay: 0, waits: false, owner, ..Self::default() }
+        Self { grow: 4.0 / 600.0, shrink: 0.0, delay: 20, owner, ..Self::default() }
+    }
+
+    /// Breath in front of the sitting dragon
+    pub fn flame(owner: i32) -> Self {
+        Self { radius: 5.0, grow: 0.0, lasts: 200, harm: 3.0, ..Self::breath(owner) }
     }
 
     /// Dragon breath does not outlive unloading.
@@ -139,10 +148,17 @@ impl Server {
     /// Dragon breath burns whoever stands in it.
     fn scorch(&mut self, at: [f64; 3], cloud: &Cloud) {
         let foe = Foe { id: cloud.owner, pos: at, name: "ender_dragon" };
-        for pid in self.players_near(Aabb::standing(at, f64::from(cloud.radius) * 2.0, 0.5)) {
+        let area = Aabb::standing(at, f64::from(cloud.radius) * 2.0, 0.5);
+        for pid in self.players_near(area) {
             let pos = self.players[pid].pos;
             if (pos[0] - at[0]).hypot(pos[2] - at[2]) <= f64::from(cloud.radius) {
-                self.hurt_by(pid, "indirect_magic", 6.0, None, Some(foe));
+                self.hurt_by(pid, "indirect_magic", cloud.harm, None, Some(foe));
+            }
+        }
+        for index in self.mobs_near(area) {
+            let Some(victim) = self.entities.get(index).filter(|e| e.id != cloud.owner) else { continue };
+            if (victim.pos[0] - at[0]).hypot(victim.pos[2] - at[2]) <= f64::from(cloud.radius) {
+                self.splash_mob(index, "instant_damage", 0, f64::from(cloud.harm) / 6.0, Some(cloud.owner));
             }
         }
     }
@@ -186,7 +202,7 @@ impl Server {
     }
 
     /// Water from a broken bottle puts out fires, also on creatures.
-    pub fn douse(&mut self, at: [f64; 3]) {
+    pub fn douse(&mut self, at: [f64; 3], thrower: i32) {
         let block = crate::mobs::block_at(at);
         for pos in std::iter::once(block).chain((0..6).map(|face| crate::blocks::step(block, face))) {
             self.douse_block(pos);
@@ -195,6 +211,13 @@ impl Server {
             if let Some(Kind::Mob(mob)) = self.entities.get_mut(index).map(|e| &mut e.kind) {
                 mob.dirty |= mob.fire > 0;
                 mob.fire = 0;
+                let (sore, shy) = (mob.species.dreads_water(), mob.species.teleports);
+                if sore && self.entities.get(index).is_some_and(|e| crate::mobs::distance(e.pos, at) < 4.0) {
+                    self.hurt_mob(index, "indirect_magic", 1.0, Some(thrower));
+                    if shy {
+                        self.spook(index);
+                    }
+                }
             }
         }
         for pid in self.players_near(Aabb::standing(at, 0.25, 0.25).grown([4.0, 2.0, 4.0])) {

@@ -269,7 +269,7 @@ impl Server {
     fn lure(&mut self, entity: &mut Entity, float: &mut Float, block: BlockPos) {
         let sky = self.world.surface(block.x, block.z).is_some_and(|top| top <= block.y + 1);
         let mut pace = 1;
-        pace += i32::from(self.rng.f32() < 0.25 && sky && self.level.rain > 0.2);
+        pace += i32::from(self.rng.f32() < 0.25 && sky && self.pours());
         pace -= i32::from(self.rng.f32() < 0.5 && !sky);
         let [x, y, z] = entity.pos;
         let top = y.floor() + 1.0;

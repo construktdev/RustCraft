@@ -9,8 +9,8 @@ administration features you know from there. Players connect with the unmodified
 RustCraft is written from scratch based on the publicly documented network protocol. It contains no code and no game
 files from Mojang or PaperMC and is not affiliated with either.
 
-> **Up front:** The focus is on building, survival and player versus player in the Overworld and the Nether,
-> including redstone. There is no End, and Bukkit or Paper plugins (`.jar`) do not run here.
+> **Up front:** The focus is on building, survival and player versus player in the Overworld, the Nether
+> and the End, including redstone. Bukkit or Paper plugins (`.jar`) do not run here.
 > Everything else is listed under [Limitations](#limitations).
 
 ## Quick start
@@ -47,8 +47,8 @@ If you open the server to others, the
 
 | Area | Scope |
 |---|---|
-| **World** | Vanilla seeds: the same seed gives the same Overworld as in the game, including biomes, caves, ores, plants and structures such as villages, mineshafts, strongholds, ocean monuments and woodland mansions; flat worlds; sky and block light; storage in the game's region format |
-| **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, ender dragon (through `/summon`), elder guardian and evoker; monsters that charge with spears, on foot or mounted |
+| **World** | Vanilla seeds: the same seed gives the same Overworld as in the game, including biomes, caves, ores, plants and structures such as villages, mineshafts, strongholds, ocean monuments and woodland mansions; the Nether and the End with its outer islands, chorus, gateways, end cities and ships; flat worlds; sky and block light; storage in the game's region format |
+| **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, elder guardian and evoker; the fight with the ender dragon with crystals, exit, gateways, egg and revival; endermen, endermites and shulkers; monsters that charge with spears, on foot or mounted |
 | **Maps** | Drawing while held, with players, banners and item frames as markers; enlarging, locking and copying in the cartography table or crafting grid; explorer maps from chests and cartographers that lead to the real structure; `/locate` |
 | **Redstone** | Wire, torches with burnout, repeaters with locking, comparators, observers, pistons with slime and honey, quasi-connectivity and short pulses, dispensers with their special behaviors, droppers, hoppers, crafters, note blocks, jukeboxes, lamps, copper bulbs, targets, daylight detectors, tripwires, pressure plates, trapped chests, lightning rods, sculk sensors, shelves, all rails and the hopper and TNT minecarts; command blocks (impulse, repeating, chain, conditional) and their minecart |
 | **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, boats and rafts, also with a chest or on a leash, armor stands, item frames and paintings; carts and stands also appear in generated structures |
@@ -110,7 +110,7 @@ unknown entries are left untouched.
 
 **`server.properties`** contains the usual: `server-ip`, `server-port`, `motd`, `max-players`, `online-mode`,
 `white-list`, `level-name`, `level-seed`, `level-type` (`normal` or `flat`), `generator-settings` (layers and biome of
-the flat world, such as `bedrock,2*dirt,grass_block;plains`), `generate-structures`, `allow-nether`, `gamemode`, `difficulty`, `hardcore`, `pvp`,
+the flat world, such as `bedrock,2*dirt,grass_block;plains`), `generate-structures`, `allow-nether`, `allow-end`, `gamemode`, `difficulty`, `hardcore`, `pvp`,
 `spawn-protection`, `view-distance`, `simulation-distance`, `player-idle-timeout`, `enable-command-block`, `enable-rcon` and more. World settings
 such as `level-seed`, `generate-structures`, `difficulty` and `hardcore` only apply when the world is created; after that, what is stored in the
 world counts.
@@ -224,12 +224,12 @@ server folder and enter its name as `level-name`. **Work with a copy of the worl
 
 - The server adopts the seed, game rules, time, weather, difficulty and spawn point. Anything it does not recognize, such
   as the recipe book, is written back unchanged.
-- The Nether of the world is continued as well. With `allow-nether=false` it stays untouched and portals lead nowhere.
-- The game keeps mobs and the End in separate files. RustCraft neither loads nor touches them, so existing animals and
+- The Nether and the End of the world are continued as well. With `allow-nether=false` or `allow-end=false` they stay
+  untouched and portals lead nowhere.
+- The game keeps mobs in separate files. RustCraft neither loads nor touches them, so existing animals and
   villagers do not appear.
 - New chunks continue the terrain of worlds generated with 26.3 seamlessly. Next to chunks from other versions, or from
   RustCraft versions before vanilla seeds were supported, a visible border remains.
-- Players who were in the End appear at the spawn point.
 - Worlds from before 26.1 have a different layout. Open them once with Minecraft 26.3, which converts them. Until then
   RustCraft rejects them, as it does worlds from newer versions.
 
@@ -368,18 +368,18 @@ git push origin v0.1.0
 ## Limitations
 
 - **Mobs are close to the game, but not identical.** Parrots do not sit on shoulders, llamas do not form caravans,
-  and there are no shulkers. The ender dragon has no End to live in: it circles the place where it was summoned and
-  never lands.
+  and mobs do not suffer from effects such as levitation or wither.
 - **Chest contents** come from the game's loot tables and are fixed by the seed, but individual rolls differ from the
   game.
 - **Redstone gaps:** sculk shriekers do not summon a warden, and big dripleaves do not tilt.
 - **Commands:** there are no teams, functions or data storage. `/execute` can only `store` into scores and lacks the
   conditions `data`, `items`, `predicate` and `function`. Blocks and items cannot be given with data (`{…}`).
 - **Scoreboards:** criteria based on statistics, such as `minecraft.mined:…`, and number formats are missing.
-- **No End.** Strongholds exist, but their portals lead nowhere.
-- **Nether gaps:** it stands still while no player is in it. Entity selectors such as `@e`, and the world functions of
-  scripts and plugins, only reach the dimension they run in. Piglins do not open doors, and mobs do not suffer from the
-  wither effect.
+- **End gaps:** chorus plants at chunk borders can differ from the game, where they depend on the order in which chunks are
+  generated. In worlds from the game, the exit on the main island
+  tells whether the dragon has been defeated.
+- **Nether and End:** they stand still while no player is in them. Entity selectors such as `@e`, and the world functions of
+  scripts and plugins, only reach the dimension they run in. Piglins do not open doors.
 - **Workstations:** the enchanting table follows the rules of the game but rolls its own offers. Rain and dripstone do
   not fill cauldrons.
 - **Decorative only:** campfire, flower pot, sponge and beehive.

@@ -25,6 +25,11 @@ const BURNS: i32 = 160;
 const SPARKS: i32 = 3002;
 
 impl Server {
+    /// Is it raining in this dimension, wherever the sky is open?
+    pub fn pours(&self) -> bool {
+        self.world.dim.has_weather() && self.level.rain > 0.2
+    }
+
     /// Strikes somewhere in the loaded area from time to time as long as the thunderstorm lasts.
     pub fn tick_storm(&mut self) {
         if self.level.thunder * self.level.rain <= 0.9 {

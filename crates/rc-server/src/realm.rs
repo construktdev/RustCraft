@@ -169,7 +169,7 @@ impl Server {
     fn arrive(&mut self, pid: Pid, pos: [f64; 3], yaw: f32, pitch: f32) {
         self.send_respawn(pid, true);
         let time = self.time_packet();
-        let sky = self.world.dim.has_sky();
+        let sky = self.world.dim.has_weather();
         let (difficulty, rain, thunder) = (self.level.difficulty, self.level.rain, self.level.thunder);
         let player = &mut self.players[pid];
         let abilities = player.abilities();

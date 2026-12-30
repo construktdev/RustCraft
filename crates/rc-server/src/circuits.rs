@@ -669,3 +669,42 @@ fn the_heat_changes_water_and_fire() {
     lab.run(2);
     assert_eq!(lab.name(at(12, 1, 0)), "basalt");
 }
+
+#[test]
+fn chorus_grows_until_every_flower_is_dead() {
+    let Some(mut lab) = lab("chorus") else { return };
+    let (stem, flower) = ("chorus_plant", "chorus_flower");
+    let (mut stems, mut branches) = (0, 0);
+    for round in 0..4 {
+        let root = at(-8 + 16 * (round % 2), 1, -8 + 16 * (round / 2));
+        lab.put(root.offset(0, -1, 0), "end_stone");
+        lab.put(root, flower);
+        let cells: Vec<_> = (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))).collect();
+        let chunks: Vec<_> =
+            cells.iter().map(|(x, z)| rc_world::ChunkPos::of(root.offset(x * 16, 0, z * 16))).collect();
+        let spots = || (0..30).flat_map(|y| (-7..=7).flat_map(move |x| (-7..=7).map(move |z| (x, y, z))));
+        let alive = |lab: &Lab| {
+            spots().any(|(x, y, z)| {
+                let pos = root.offset(x, y, z);
+                lab.name(pos) == flower && lab.prop(pos, "age") != "5"
+            })
+        };
+        for _ in 0..3000 {
+            if !alive(&lab) {
+                break;
+            }
+            let Lab { world, tables, rng, .. } = &mut lab;
+            world.random_ticks(tables, &chunks, 200, rng);
+            lab.run(2);
+        }
+        assert!(!alive(&lab), "it never stops growing");
+        assert_eq!(lab.name(root), stem);
+        let here: Vec<_> = spots().map(|(x, y, z)| root.offset(x, y, z)).collect();
+        stems += here.iter().filter(|pos| lab.name(**pos) == stem).count();
+        branches += here.iter().filter(|pos| lab.name(**pos) == flower).count();
+        // Its stems know their neighbors.
+        assert_eq!((lab.prop(root, "down"), lab.prop(root, "up")), ("true", "true"));
+    }
+    assert!(stems > 8 && branches > 4, "{stems} stems, {branches} flowers");
+    assert!(!lab.seen.iter().any(|(_, effect)| matches!(effect, Effect::Drop(..))), "nothing breaks while it grows");
+}

@@ -1083,7 +1083,7 @@ impl Server {
             return Ok(Some(self.spawn_prop(prop, pos, 0.0).ok_or(unloaded)?));
         }
         let species = species::by_name(name).ok_or_else(|| format!("The creature `{name}` does not exist here"))?;
-        if self.level.difficulty == 0 && species.monster() {
+        if self.level.difficulty == 0 && species.menacing() {
             return Err("There are no monsters on peaceful difficulty".into());
         }
         Ok(Some(self.spawn_mob(species, pos, |_| {}).ok_or(unloaded)?))

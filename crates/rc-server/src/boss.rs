@@ -2,14 +2,15 @@
 
 use std::f64::consts::TAU;
 
-use rc_protocol::{BlockPos, Compound, Nbt, Text};
+use rc_protocol::{BlockPos, Compound, Text};
 use rc_world::ItemStack;
-use rc_world::chunk::{MAX_Y, MIN_Y};
 
 use crate::clouds::Cloud;
 use crate::combat::Blame;
 use crate::combat::Mark;
+use crate::dragon::{Drake, Phase};
 use crate::effects::Effect;
+use crate::ender::Seeker;
 use crate::entity::{Entity, Kind};
 use crate::fishing::Float;
 use crate::missiles::Missile;
@@ -21,18 +22,11 @@ use crate::props::{Prop, field};
 use crate::raid::{Bar, fresh_id};
 use crate::server::Server;
 use crate::species;
-use crate::world::Pid;
 
 /// Ticks in which a freshly built wither gathers its strength
 const BIRTH: i32 = 220;
-/// Ticks the dragon takes to dissolve
-const FAREWELL: i32 = 200;
-/// Radius and height of the circles the dragon flies
-const CIRCLE: (f64, f64) = (36.0, 18.0);
 /// Distance up to which bars are visible
 const AUDIENCE: f64 = 100.0;
-/// Parts of the dragon that clients can hit separately. The first is the head.
-pub const PARTS: i32 = 8;
 
 /// Special projectiles without an item
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,8 +43,12 @@ pub enum Bolt {
     Gust,
     /// Firework rocket: ticks until it goes off, who is pulled along by it, and whether it was aimed
     Rocket { fuse: u32, rider: Option<i32>, aimed: bool },
+    /// Eye of ender: where it flies, and whether it can be used again
+    Eye { goal: [f64; 3], lasting: bool },
     /// Float of a fishing rod
     Float(Float),
+    /// Bullet of a shulker that follows its target
+    Seeker(Seeker),
 }
 
 /// State of bosses and spellcasters. Everyone else never uses it.
@@ -63,13 +61,8 @@ pub struct Craft {
     ready: [u32; 3],
     /// Ticks until the wither breaks through the blocks around it
     wrath: i32,
-    /// Place around which the dragon circles
-    home: Option<[f64; 3]>,
-    angle: f64,
-    phase: i32,
-    timer: i32,
-    /// Crystal that heals the dragon
-    crystal: Option<i32>,
+    /// What only the ender dragon needs
+    pub drake: Option<Box<Drake>>,
     /// Spell, its remaining ticks and until it takes effect
     spell: i32,
     cast: i32,
@@ -90,16 +83,14 @@ impl Craft {
         if self.life > 0 {
             tag.put("LifeTicks", self.life);
         }
-        if let Some(home) = self.home {
-            tag.put("DragonHome", home.into_iter().map(Nbt::Double).collect::<Vec<_>>());
-        }
     }
 
     pub fn restore(&mut self, tag: &Compound) {
         let int = |key: &str| tag.int(key).map_or(0, |v| v as i32);
         (self.birth, self.life) = (int("Invul").clamp(0, BIRTH), int("LifeTicks").max(0));
-        let home = tag.list("DragonHome").map(|h| h.iter().filter_map(Nbt::as_f64).collect::<Vec<_>>());
-        self.home = home.and_then(|home| home.try_into().ok());
+        if tag.get("DragonPhase").is_some() {
+            self.drake = Some(Box::new(Drake::restore(tag)));
+        }
     }
 }
 
@@ -119,10 +110,10 @@ impl Mob {
             return false;
         }
         match self.species.name {
+            "shulker" => self.sealed() && matches!(kind, "arrow" | "trident"),
             "wither" => {
                 self.craft.birth > 0 || projectile && self.armored() || matches!(kind, "drown" | "wither_skull")
             }
-            "ender_dragon" => !matches!(kind, "player_attack" | "arrow" | "thrown" | "explosion" | "trident" | "magic"),
             _ => false,
         }
     }
@@ -142,7 +133,9 @@ impl Mob {
                 }
                 number("WitherBoss.DATA_ID_INV", craft.birth);
             }
-            "ender_dragon" => number("EnderDragon.DATA_PHASE", if self.alive() { craft.phase } else { 9 }),
+            "ender_dragon" => {
+                number("EnderDragon.DATA_PHASE", craft.drake.as_ref().map_or(Phase::default(), |d| d.phase) as i32);
+            }
             "guardian" | "elder_guardian" => number("Guardian.DATA_ID_ATTACK_TARGET", craft.beam),
             "evoker" | "illusioner" => {
                 if let Some(index) = field("SpellcasterIllager.DATA_SPELL_CASTING_ID", 0) {
@@ -162,16 +155,16 @@ fn spin(angle: f64, reach: f64) -> [f64; 2] {
 impl Server {
     // ---- Bars ------------------------------------------------------------------------
 
-    /// Shows the health of all bosses to everyone nearby.
+    /// Shows the health of all withers to everyone nearby. The dragon has its bar from its fight.
     pub fn tick_bars(&mut self) {
         let mut bars = std::mem::take(&mut self.saga.bars);
         let mut live = Vec::new();
         for (_, entity) in self.entities.iter() {
             if let Kind::Mob(mob) = &entity.kind
-                && mob.boss()
+                && mob.species.name == "wither"
                 && mob.alive()
             {
-                live.push((entity.id, mob.species.name, mob.health / mob.max_health(), entity.pos));
+                live.push((entity.id, mob.health / mob.max_health(), entity.pos));
             }
         }
         bars.retain_mut(|(id, bar)| {
@@ -181,14 +174,13 @@ impl Server {
             }
             stays
         });
-        for (id, name, share, pos) in live {
+        for (id, share, pos) in live {
             let place = bars.iter().position(|(other, _)| *other == id).unwrap_or_else(|| {
                 bars.push((id, Bar::new(fresh_id())));
                 bars.len() - 1
             });
-            let color = if name == "wither" { boss_bar::PURPLE } else { boss_bar::PINK };
-            let title = Text::translate(&format!("entity.minecraft.{name}"), Vec::new());
-            self.show_bar(&mut bars[place].1, &title, share.clamp(0.0, 1.0), color, |p| {
+            let title = Text::translate("entity.minecraft.wither", Vec::new());
+            self.show_bar(&mut bars[place].1, &title, share.clamp(0.0, 1.0), boss_bar::PURPLE, |p| {
                 distance(p.pos, pos) < AUDIENCE
             });
         }
@@ -344,9 +336,6 @@ impl Server {
         if mob.species.name == "wither" && self.level.rules.mob_drops {
             self.scatter(entity.pos, ItemStack::new(self.data.item_id("nether_star").unwrap_or(0), 1));
         }
-        if mob.species.name == "ender_dragon" {
-            self.sound_everywhere("entity.ender_dragon.death");
-        }
     }
 
     /// A sound everyone in this dimension hears no matter how far away they are
@@ -378,6 +367,7 @@ impl Server {
             let victim = victim.map(|(mark, _)| mark);
             if let Some(hit) = block.as_ref().filter(|_| victim.is_none()) {
                 self.struck_block(hit.pos, hit.face, at, false);
+                self.fell_flower(owner, hit.pos);
             }
             if bolt == Bolt::Gust {
                 // It bursts slightly in front of the wall, otherwise the wall would take the brunt.
@@ -408,11 +398,16 @@ impl Server {
     }
 
     fn burst(&mut self, at: [f64; 3], bolt: Bolt, owner: i32, victim: Option<Mark>) {
-        let name = if bolt == Bolt::Breath { "ender_dragon" } else { "wither" };
-        let foe = Foe { id: owner, pos: at, name };
+        let foe = Foe { id: owner, pos: at, name: "wither" };
         if bolt == Bolt::Breath {
-            self.spawn_prop(Prop::Cloud(Cloud::breath(owner)), at, 0.0);
-            self.sound("entity.dragon_fireball.explode", sound::HOSTILE, at, 1.0, 1.0);
+            // The cloud settles on whoever stands close to the impact.
+            let area = Aabb::standing(at, 1.0, 1.0).grown([4.0, 2.0, 4.0]);
+            let players = self.players_near(area).into_iter().map(|pid| self.players[pid].pos);
+            let mobs = self.mobs_near(area).into_iter().filter_map(|index| self.entities.get(index));
+            let mobs = mobs.filter(|e| e.id != owner).map(|e| e.pos);
+            let near = players.chain(mobs).find(|pos| distance(*pos, at) < 4.0);
+            self.tracker.emit(rc_world::ChunkPos::at(at[0], at[2]), &packets::level_event(2006, block_at(at), 1));
+            self.spawn_prop(Prop::Cloud(Cloud::breath(owner)), near.unwrap_or(at), 0.0);
             return;
         }
         let hit = match victim {
@@ -437,148 +432,6 @@ impl Server {
             shooter.health = (shooter.health + 5.0).min(shooter.max_health());
         }
         self.blast(at, 1.0, Blame::Mob(foe), self.level.rules.mob_griefing, false);
-    }
-
-    // ---- Dragon ----------------------------------------------------------------------
-
-    /// One tick in the life of the dragon. `false` once it has dissolved.
-    pub fn soar(&mut self, entity: &mut Entity, mob: &mut Mob) -> bool {
-        if !mob.alive() {
-            mob.dying += 1;
-            entity.pos[1] += 0.1;
-            entity.yaw = (entity.yaw + 5.0).rem_euclid(360.0);
-            // The experience comes in portions, the largest at the end.
-            let share = if mob.dying == FAREWELL { 100 } else { 40 };
-            if (mob.dying > 150 && mob.dying % 5 == 0 || mob.dying == FAREWELL)
-                && self.level.rules.mob_drops
-                && let Some((pid, _)) = self.nearest_player(entity.pos, 150.0, |p| p.alive())
-            {
-                self.give_experience(pid, share);
-            }
-            return mob.dying < FAREWELL;
-        }
-        let home = *mob.craft.home.get_or_insert(entity.pos);
-        let prey = self.nearest_player(home, 150.0, |p| p.mode.mortal()).map(|(pid, _)| pid);
-        let prey = prey.filter(|_| self.level.difficulty > 0);
-        let craft = &mut mob.craft;
-        craft.timer += 1;
-        let before = craft.phase;
-        let [cx, cz] = spin(craft.angle, CIRCLE.0);
-        let orbit = [home[0] + cx, home[1] + CIRCLE.1 + (craft.angle * 1.7).sin() * 5.0, home[2] + cz];
-        let (goal, pace) = match (craft.phase, prey) {
-            (1, Some(pid)) => {
-                let pos = self.players[pid].pos;
-                ([pos[0], pos[1] + 12.0, pos[2]], 0.7)
-            }
-            (8, Some(pid)) => (self.players[pid].pos, 1.2),
-            _ => (orbit, 0.8),
-        };
-        let away = distance(goal, entity.pos);
-        match (craft.phase, prey) {
-            (1, Some(pid)) => {
-                let foe = self.players[pid].eyes();
-                let from = head(entity);
-                if craft.timer > 20 && distance(foe, from) < 64.0 && self.sees(from, foe) {
-                    let aim = std::array::from_fn(|i| foe[i] - from[i]);
-                    self.fire_bolt(entity.id, "dragon_fireball", Bolt::Breath, from, aim);
-                    self.sound("entity.ender_dragon.shoot", sound::HOSTILE, entity.pos, 10.0, 1.0);
-                    (craft.phase, craft.timer) = (0, 0);
-                } else if craft.timer > 200 {
-                    (craft.phase, craft.timer) = (0, 0);
-                }
-            }
-            (8, Some(_)) if away > 4.0 && craft.timer < 120 => {}
-            (0, _) => {
-                if away < 12.0 {
-                    craft.angle = (craft.angle + TAU / 8.0) % TAU;
-                    if prey.is_some() && craft.timer > 60 && self.rng.below(4) == 0 {
-                        (craft.phase, craft.timer) = (if self.rng.below(2) == 0 { 1 } else { 8 }, 0);
-                    }
-                }
-            }
-            _ => (craft.phase, craft.timer) = (0, 0),
-        }
-        mob.dirty |= before != craft.phase;
-        for axis in 0..3 {
-            let wanted = (goal[axis] - entity.pos[axis]) / away.max(1e-6) * pace;
-            entity.velocity[axis] += (wanted - entity.velocity[axis]) * 0.06;
-            entity.pos[axis] += entity.velocity[axis];
-        }
-        entity.pos[1] = entity.pos[1].clamp(f64::from(MIN_Y), f64::from(MAX_Y) + 40.0);
-        // Its model looks backwards.
-        let ahead = std::array::from_fn(|i| entity.pos[i] + entity.velocity[i]);
-        entity.yaw = turn(entity.yaw, facing(entity.pos, ahead) + 180.0, 6.0);
-        mob.head = entity.yaw;
-        self.collide(entity, mob);
-        if self.level.rules.mob_griefing && entity.age.is_multiple_of(4) {
-            self.crush(entity, mob);
-        }
-        self.recover(entity, mob);
-        if self.rng.below(200) == 0 {
-            self.sound("entity.ender_dragon.growl", sound::HOSTILE, entity.pos, 2.5, 1.0);
-        }
-        true
-    }
-
-    /// The body rams, the wings throw everyone aside.
-    fn collide(&mut self, entity: &Entity, mob: &Mob) {
-        let foe = Foe { id: entity.id, pos: entity.pos, name: "ender_dragon" };
-        let body = mob.body(entity.pos);
-        for pid in self.players_near(body.grown([3.0, 0.0, 3.0])) {
-            let player = &self.players[pid];
-            if !player.mode.mortal() {
-                continue;
-            }
-            let near = body.touches(&player.body());
-            let way = [player.pos[0] - entity.pos[0], player.pos[2] - entity.pos[2]];
-            let harm = if near { 10.0 } else { 5.0 };
-            if self.hurt_by(pid, "mob_attack", self.scaled(harm), None, Some(foe)) {
-                self.push(pid, way, 1.5);
-            }
-        }
-    }
-
-    fn crush(&mut self, entity: &Entity, mob: &Mob) {
-        let hard = self.data.tag("minecraft:block", "minecraft:dragon_immune");
-        let soft = self.data.tag("minecraft:block", "minecraft:dragon_transparent");
-        let mut last = None;
-        for pos in mob.body(entity.pos).blocks().collect::<Vec<_>>() {
-            let state = self.world.block(pos);
-            let block = i32::from(self.data.block_of[usize::from(state)]);
-            if !self.data.is_air(state) && !hard.contains(&block) && !soft.contains(&block) {
-                self.world.place(pos, 0);
-                last = Some((pos, state));
-            }
-        }
-        if let Some((pos, state)) = last {
-            self.tracker.emit(entity.cell, &packets::level_event(2001, pos, i32::from(state)));
-        }
-    }
-
-    /// Crystals nearby heal it.
-    fn recover(&mut self, entity: &Entity, mob: &mut Mob) {
-        if !entity.age.is_multiple_of(10) {
-            return;
-        }
-        let area = mob.body(entity.pos).grown([32.0; 3]);
-        let crystals = self.props_near(area).filter_map(|i| self.entities.get(i));
-        let crystals = crystals.filter(|e| matches!(&e.kind, Kind::Prop(p) if matches!(**p, Prop::Crystal(_))));
-        let near = crystals.min_by(|a, b| distance(a.pos, entity.pos).total_cmp(&distance(b.pos, entity.pos)));
-        mob.craft.crystal = near.map(|e| e.id);
-        if mob.craft.crystal.is_some() && mob.health < mob.max_health() {
-            mob.health = (mob.health + 1.0).min(mob.max_health());
-            mob.dirty = true;
-        }
-    }
-
-    /// If the crystal that is healing it bursts, the dragon suffers too.
-    pub fn crystal_broken(&mut self, id: i32, by: Option<Pid>) {
-        let hangs = |e: &Entity| matches!(&e.kind, Kind::Mob(mob) if mob.craft.crystal == Some(id));
-        let dragons: Vec<usize> = self.entities.iter().filter(|(_, e)| hangs(e)).map(|(i, _)| i).collect();
-        let source = by.map(|pid| self.players[pid].entity);
-        for index in dragons {
-            self.hurt_mob(index, "explosion", 10.0, source);
-        }
     }
 
     // ---- Magic -----------------------------------------------------------------------
@@ -808,20 +661,10 @@ impl Server {
     }
 }
 
-/// Place of the dragon's head
-pub fn head(entity: &Entity) -> [f64; 3] {
-    let (sin, cos) = f64::from(entity.yaw + 180.0).to_radians().sin_cos();
-    [entity.pos[0] - sin * 6.5, entity.pos[1] + 2.0, entity.pos[2] + cos * 6.5]
-}
-
-/// Damage that reaches the dragon: only its head feels it in full.
-pub fn softened(amount: f32, head: bool) -> f32 {
-    if head { amount } else { amount / 4.0 + amount.min(1.0) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dragon::softened;
     use rc_data::Rng;
 
     fn mob(name: &str) -> Option<Mob> {
@@ -851,6 +694,5 @@ mod tests {
         assert_eq!(softened(8.0, false), 3.0);
         let Some(dragon) = mob("ender_dragon") else { return };
         assert_eq!(dragon.max_health(), 200.0);
-        assert!(dragon.shrugs(false, "in_wall") && !dragon.shrugs(true, "arrow"));
     }
 }

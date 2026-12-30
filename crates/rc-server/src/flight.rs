@@ -244,7 +244,7 @@ impl Server {
                 self.hurt_by(pid, "wind_charge", 1.0, thrower, self.foe(owner));
             }
             Some(Mark::Mob(index)) if matches!(self.entities.get(index).map(|e| &e.kind), Some(Kind::Prop(_))) => {
-                self.hit_prop(index, thrower, 1.0);
+                self.hit_prop(index, thrower, 1.0, false);
             }
             Some(Mark::Mob(index)) => _ = self.hurt_mob(index, "wind_charge", 1.0, Some(owner)),
             _ => {}
@@ -330,6 +330,6 @@ impl Server {
         };
         let block = player.block();
         let sky = |block: BlockPos| self.world.surface(block.x, block.z).is_some_and(|top| top <= block.y);
-        player.body().blocks().any(soaked) || self.level.rain > 0.2 && sky(block)
+        player.body().blocks().any(soaked) || self.pours() && sky(block)
     }
 }

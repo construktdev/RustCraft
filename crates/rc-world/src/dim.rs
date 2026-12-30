@@ -7,16 +7,18 @@ pub enum Dim {
     #[default]
     Overworld,
     Nether,
+    End,
 }
 
 impl Dim {
-    pub const ALL: [Self; 2] = [Self::Overworld, Self::Nether];
+    pub const ALL: [Self; 3] = [Self::Overworld, Self::Nether, Self::End];
 
     /// Full name as in the protocol and in saved data
     pub const fn name(self) -> &'static str {
         match self {
             Self::Overworld => "minecraft:overworld",
             Self::Nether => "minecraft:the_nether",
+            Self::End => "minecraft:the_end",
         }
     }
 
@@ -29,7 +31,7 @@ impl Dim {
     pub const fn min_y(self) -> i32 {
         match self {
             Self::Overworld => MIN_Y,
-            Self::Nether => 0,
+            Self::Nether | Self::End => 0,
         }
     }
 
@@ -37,15 +39,16 @@ impl Dim {
     pub const fn max_y(self) -> i32 {
         match self {
             Self::Overworld => MIN_Y + HEIGHT,
-            Self::Nether => 256,
+            Self::Nether | Self::End => 256,
         }
     }
 
     /// First height above the generated terrain. In the Nether nothing grows above the bedrock.
+    /// Cities in the End reach far beyond it.
     pub const fn roof(self) -> i32 {
         match self {
             Self::Overworld => MIN_Y + HEIGHT,
-            Self::Nether => 128,
+            Self::Nether | Self::End => 128,
         }
     }
 
@@ -63,11 +66,17 @@ impl Dim {
         match self {
             Self::Overworld => 63,
             Self::Nether => 32,
+            Self::End => 0,
         }
     }
 
-    /// Is there daylight, weather and an open sky?
+    /// Does light fall from an open sky?
     pub const fn has_sky(self) -> bool {
+        !matches!(self, Self::Nether)
+    }
+
+    /// Are there day and night, rain and snow?
+    pub const fn has_weather(self) -> bool {
         matches!(self, Self::Overworld)
     }
 
@@ -84,7 +93,7 @@ impl Dim {
     /// One block here is as far as this many in the Overworld.
     pub const fn scale(self) -> f64 {
         match self {
-            Self::Overworld => 1.0,
+            Self::Overworld | Self::End => 1.0,
             Self::Nether => 8.0,
         }
     }
@@ -100,6 +109,8 @@ mod tests {
         assert_eq!(Dim::Nether.sections(), 4..20);
         assert!(Dim::Nether.holds(0) && Dim::Nether.holds(255) && !Dim::Nether.holds(-1) && !Dim::Nether.holds(256));
         assert_eq!(Dim::by_name("the_nether"), Some(Dim::Nether));
-        assert_eq!(Dim::by_name("minecraft:the_end"), None);
+        assert_eq!(Dim::by_name("minecraft:the_end"), Some(Dim::End));
+        assert_eq!(Dim::End.sections(), Dim::Nether.sections());
+        assert_eq!(Dim::by_name("minecraft:the_moon"), None);
     }
 }

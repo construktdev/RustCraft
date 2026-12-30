@@ -5,10 +5,10 @@ use rc_protocol::BlockPos;
 use rc_world::{ChunkPos, Dim};
 use rustc_hash::FxHashSet;
 
-use crate::entity::Kind;
+use crate::entity::{Entity, Kind};
 use crate::motion::Aabb;
 use crate::packets;
-use crate::player::{GameMode, WIDTH};
+use crate::player::{GameMode, Relay, WIDTH};
 use crate::server::Server;
 use crate::species;
 use crate::world::{Pid, World};
@@ -20,7 +20,7 @@ const REACH: [i32; 2] = [16, 128];
 /// How far around the target there is a search for a building site
 const SITE: i32 = 16;
 /// Ticks until the next passage: for players and for everything else
-const REST: [i32; 2] = [10, 300];
+pub const REST: [i32; 2] = [10, 300];
 
 /// Horizontal axis of a portal: `x` or `z`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +105,8 @@ pub struct Passage {
     pub rest: i32,
     /// Where the way out is being looked for
     goal: Option<BlockPos>,
+    /// End portal or gateway in which it waits for the other side
+    pub beyond: Option<BlockPos>,
 }
 
 impl World {
@@ -369,7 +371,12 @@ impl Server {
         }
         passage.time += 1;
         let here = self.world.dim;
-        let there = if here == Dim::Nether { Dim::Overworld } else { Dim::Nether };
+        let there = match here {
+            Dim::Overworld => Dim::Nether,
+            Dim::Nether => Dim::Overworld,
+            // Nether portals lead nowhere in the End.
+            Dim::End => return None,
+        };
         if passage.time <= wait || !self.has_dim(there) {
             return None;
         }
@@ -407,17 +414,22 @@ impl Server {
         if let Some((dim, pos, turn)) = found {
             self.journey(pid, dim, pos, yaw + turn, pitch);
             self.chime(pid);
+        } else {
+            self.tick_voyage(pid);
         }
     }
 
     /// The sound of the passage, only for whoever made it
-    fn chime(&mut self, pid: Pid) {
+    pub fn chime(&mut self, pid: Pid) {
         self.players[pid].out.send(packets::level_event(1032, BlockPos::new(0, 0, 0), 0));
     }
 
     /// Everything else in a portal goes through at once, together with whoever sits on it.
     pub fn send_through(&mut self, index: usize) {
-        if self.world.portals.is_empty() && self.entities.get(index).is_none_or(|e| e.passage.rest == 0) {
+        if self.world.portals.is_empty()
+            && self.world.rifts.is_empty()
+            && self.entities.get(index).is_none_or(|e| e.passage.rest == 0)
+        {
             return;
         }
         let Some(entity) = self.entities.get_mut(index) else { return };
@@ -444,25 +456,44 @@ impl Server {
                 entity.set_resting(false);
             }
         }
-        let Some((dim, at, turn)) = found else { return };
-        let Some(sent) = self.send_entity(index, dim, at, yaw + turn) else { return };
+        let found = found.map(|(dim, at, turn)| (dim, at, yaw + turn, turn != 0.0));
+        let found = found.or_else(|| {
+            let (dim, at, look) = self.carry_beyond(index)?;
+            passage = Passage { rest, ..Passage::default() };
+            Some((dim, at, look.unwrap_or(yaw), false))
+        });
+        let Some((dim, at, yaw, turned)) = found else { return };
+        if let Some(Entity { kind: Kind::Missile(missile), .. }) = self.entities.get(index)
+            && self.data.item(missile.item.id).short_name() == "ender_pearl"
+        {
+            // The other side may lie where nothing moves, so it takes its owner along at once.
+            let owner = missile.owner;
+            self.remove_entity(index);
+            self.visit(dim, |server| server.follow_pearl(owner, at, REST[0]));
+            return;
+        }
+        if dim == self.world.dim {
+            self.shift(index, at, passage);
+            return;
+        }
+        let Some(sent) = self.send_entity(index, dim, at, yaw) else { return };
         let mut vehicle = 0;
         self.visit(dim, |server| {
             if let Some(entity) = server.entities.get_mut(sent) {
                 let [x, y, z] = velocity;
-                entity.velocity = if turn == 0.0 { velocity } else { [-z, y, x] };
+                entity.velocity = if turned { [-z, y, x] } else { velocity };
                 (entity.passage, vehicle) = (passage.clone(), entity.id);
             }
         });
         for rider in riders {
             if let Some(pid) = self.players.by_entity(rider) {
-                let (yaw, pitch) = (self.players[pid].yaw, self.players[pid].pitch);
+                let (own, pitch) = (self.players[pid].yaw, self.players[pid].pitch);
                 self.players[pid].passage = passage.clone();
-                self.journey(pid, dim, at, yaw + turn, pitch);
+                self.journey(pid, dim, at, if turned { own + 90.0 } else { own }, pitch);
                 self.chime(pid);
                 self.visit(dim, |server| server.mount(rider, vehicle));
             } else if let Some(seat) = self.entities.by_id(rider)
-                && let Some(sent) = self.send_entity(seat, dim, at, yaw + turn)
+                && let Some(sent) = self.send_entity(seat, dim, at, yaw)
             {
                 self.visit(dim, |server| {
                     if let Some(id) = server.entities.get(sent).map(|entity| entity.id) {
@@ -470,6 +501,26 @@ impl Server {
                     }
                 });
             }
+        }
+    }
+
+    /// Puts an entity somewhere else within its dimension, riders stay on it.
+    fn shift(&mut self, index: usize, at: [f64; 3], passage: Passage) {
+        let Some(mut entity) = self.entities.take(index) else { return };
+        (entity.pos, entity.passage) = (at, passage);
+        if let Kind::Mob(mob) = &mut entity.kind {
+            mob.halt();
+        }
+        self.rehome(index, &mut entity);
+        let packet = self.sync_packet(entity.id, entity.pos, entity.yaw, entity.pitch, false);
+        self.tracker.emit(entity.cell, &packet);
+        entity.relay = Relay::new(entity.pos, entity.yaw, entity.pitch, false);
+        let riders = entity.riders.clone();
+        self.entities.put(index, entity);
+        for id in riders {
+            let Some(pid) = self.players.by_entity(id) else { continue };
+            let player = &mut self.players[pid];
+            (player.pos, player.trail) = (at, [at; 3]);
         }
     }
 
