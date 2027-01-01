@@ -7,6 +7,7 @@ pub mod buf;
 pub mod crypto;
 pub mod frame;
 pub mod nbt;
+pub mod snbt;
 pub mod text;
 
 pub use buf::{BlockPos, DecodeError, Reader, Uuid, Write};

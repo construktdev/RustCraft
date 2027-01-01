@@ -202,6 +202,8 @@ pub enum BlockEntity {
     Shelf(Box<Shelf>),
     Parcel(Box<Parcel>),
     Order(Box<Order>),
+    Hearth(Box<Hearth>),
+    Hive(Box<Hive>),
     /// Unknown content, is saved and sent along unchanged.
     Other(Compound),
 }
@@ -237,6 +239,9 @@ pub struct Crafter {
     /// Ticks until it closes its mouth again
     pub busy: i32,
 }
+
+/// Ticks until food on a campfire is done
+pub const ROASTING: i32 = 600;
 
 /// Chiseled bookshelf
 #[derive(Clone, Debug)]
@@ -316,6 +321,54 @@ impl Order {
     }
 }
 
+/// Food roasting on a campfire
+#[derive(Clone, Debug, Default)]
+pub struct Hearth {
+    pub items: [ItemStack; 4],
+    /// Ticks each piece has been over the fire
+    pub spent: [i32; 4],
+}
+
+/// A bee inside its hive
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lodger {
+    /// The bee as it is saved outside
+    pub bee: Compound,
+    pub ticks: i32,
+    /// It stays at least this long.
+    pub stay: i32,
+}
+
+impl Lodger {
+    fn to_nbt(&self) -> Nbt {
+        let tag = Compound::new().with("entity_data", self.bee.clone());
+        tag.with("ticks_in_hive", self.ticks).with("min_ticks_in_hive", self.stay).into()
+    }
+
+    fn from_nbt(tag: &Compound) -> Self {
+        let int = |key| tag.int(key).unwrap_or(0) as i32;
+        let bee = tag.compound("entity_data").cloned();
+        Self {
+            bee: bee.unwrap_or_else(|| Compound::new().with("id", "minecraft:bee")),
+            ticks: int("ticks_in_hive"),
+            stay: int("min_ticks_in_hive"),
+        }
+    }
+}
+
+/// Beehive or bee nest
+#[derive(Clone, Debug, Default)]
+pub struct Hive {
+    pub bees: Vec<Lodger>,
+    /// The flower the last bee praised
+    pub flower: Option<[i32; 3]>,
+}
+
+impl Hive {
+    /// No more bees fit in.
+    pub const ROOM: usize = 3;
+}
+
 /// Shelf that shows three items
 #[derive(Clone, Debug, Default)]
 pub struct Shelf {
@@ -354,7 +407,8 @@ impl BlockEntity {
             Self::Container(_) | Self::Furnace(_) | Self::Brewing(_) | Self::Crafter(_) | Self::Books(_) => {
                 Compound::new()
             }
-            Self::Parcel(_) | Self::Order(_) => Compound::new(),
+            Self::Parcel(_) | Self::Order(_) | Self::Hive(_) => Compound::new(),
+            Self::Hearth(h) => Compound::new().with("Items", items_to_nbt(&h.items)),
             Self::Shelf(_) => self.to_nbt(),
             Self::Sign(sign) => Compound::new()
                 .with("front_text", Sign::side(&sign.front))
@@ -399,6 +453,17 @@ impl BlockEntity {
                 }
             }
             Self::Order(order) => order.to_nbt(),
+            Self::Hearth(h) => Compound::new()
+                .with("Items", items_to_nbt(&h.items))
+                .with("CookingTimes", Nbt::IntArray(h.spent.to_vec()))
+                .with("CookingTotalTimes", Nbt::IntArray(vec![ROASTING; 4])),
+            Self::Hive(h) => {
+                let mut tag = Compound::new().with("bees", h.bees.iter().map(Lodger::to_nbt).collect::<Vec<Nbt>>());
+                if let Some(flower) = h.flower {
+                    tag.put("flower_pos", Nbt::IntArray(flower.to_vec()));
+                }
+                tag
+            }
             Self::Sign(_) => self.client_nbt(),
             Self::Other(tag) => tag.clone(),
         }
@@ -469,6 +534,24 @@ impl BlockEntity {
             let low = tag.int("align_items_to_bottom").is_some_and(|v| v != 0);
             return Self::Shelf(Box::new(Shelf { items, low }));
         }
+        if name.ends_with("campfire") {
+            let mut slots = items(4).into_iter();
+            let items = std::array::from_fn(|_| slots.next().unwrap_or_default());
+            let spent = match tag.get("CookingTimes") {
+                Some(Nbt::IntArray(times)) => std::array::from_fn(|i| times.get(i).copied().unwrap_or(0)),
+                _ => [0; 4],
+            };
+            return Self::Hearth(Box::new(Hearth { items, spent }));
+        }
+        if matches!(name, "beehive" | "bee_nest") {
+            let bees = tag.list("bees").unwrap_or_default().iter().filter_map(Nbt::as_compound);
+            let flower = match tag.get("flower_pos") {
+                Some(Nbt::IntArray(at)) => at.as_slice().try_into().ok(),
+                _ => None,
+            };
+            let bees = bees.take(Hive::ROOM).map(Lodger::from_nbt).collect();
+            return Self::Hive(Box::new(Hive { bees, flower }));
+        }
         if name.ends_with("sign") {
             return Self::Sign(Box::new(Sign {
                 front: Sign::read_side(tag.compound("front_text")),
@@ -495,6 +578,11 @@ impl BlockEntity {
                 order.name = Some(item.custom_name()?);
                 Some(Self::Order(order))
             }
+            Self::Hive(mut hive) => {
+                hive.bees = item.bees();
+                hive.bees.truncate(Hive::ROOM);
+                Some(Self::Hive(hive))
+            }
             _ => item.imprint().map(Self::Other),
         }
     }
@@ -509,7 +597,8 @@ impl BlockEntity {
             Self::Books(b) => &b.items,
             Self::Shelf(s) => &s.items,
             Self::Parcel(p) => &p.items,
-            Self::Sign(_) | Self::Order(_) | Self::Other(_) => &[],
+            Self::Hearth(h) => &h.items,
+            Self::Sign(_) | Self::Order(_) | Self::Hive(_) | Self::Other(_) => &[],
         }
     }
 
@@ -522,7 +611,8 @@ impl BlockEntity {
             Self::Books(b) => &mut b.items,
             Self::Shelf(s) => &mut s.items,
             Self::Parcel(p) => &mut p.items,
-            Self::Sign(_) | Self::Order(_) | Self::Other(_) => &mut [],
+            Self::Hearth(h) => &mut h.items,
+            Self::Sign(_) | Self::Order(_) | Self::Hive(_) | Self::Other(_) => &mut [],
         }
     }
 
@@ -536,12 +626,13 @@ impl BlockEntity {
             Self::Books(b) => std::mem::take(&mut b.items).into(),
             Self::Shelf(s) => std::mem::take(&mut s.items).into(),
             Self::Parcel(p) => std::mem::take(&mut p.items),
+            Self::Hearth(h) => std::mem::take(&mut h.items).into(),
             // The book on a lectern, the disc in a jukebox, what lies in a pot
             Self::Other(tag) => {
                 let single = ["Book", "RecordItem", "item"].into_iter().filter_map(|key| tag.compound(key));
                 single.map(ItemStack::from_nbt).collect()
             }
-            Self::Sign(_) | Self::Order(_) => Vec::new(),
+            Self::Sign(_) | Self::Order(_) | Self::Hive(_) => Vec::new(),
         };
         items.into_iter().filter(|i| !i.is_empty()).collect()
     }

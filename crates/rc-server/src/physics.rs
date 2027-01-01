@@ -1,11 +1,13 @@
 //! What the world does on its own: neighbor updates, fluids, growth and decay.
 
+use std::collections::VecDeque;
+
 use rc_data::loot::{self, LootContext};
 use rc_data::{Rng, state_flags};
 use rc_protocol::BlockPos;
-use rc_world::chunk::{BlockEntity, Parcel};
-use rc_world::chunk::{Chunk, ChunkPos};
+use rc_world::chunk::{BlockEntity, Chunk, ChunkPos, Hive, Parcel};
 use rc_world::{Dim, ItemStack};
+use rustc_hash::FxHashSet;
 
 use crate::blocks::{Growth, Pair, Tables, Usage, face_of, opposite, step};
 use crate::motion::Aabb;
@@ -19,6 +21,12 @@ const MAX_TICKS: usize = 40_000;
 
 /// Probability that a random tick makes copper look around, and how far it looks
 const AGING: (f32, i32) = (0.056_888_89, 4);
+
+/// Cells of water a sponge holds, and how far it draws them in
+const THIRST: (u32, u32) = (64, 6);
+/// Effects the clients know: a fire goes out, a sponge dries
+const HISS: i32 = 1009;
+const STEAM: i32 = 2009;
 
 const WATER: u8 = 1;
 const LAVA: u8 = 2;
@@ -116,6 +124,26 @@ impl World {
             self.schedule(pos, 20, TickKind::Block);
         }
         let traits = tables.of(data, state);
+        if traits.support == Support::Fire {
+            self.schedule(pos, 30 + u64::from(rng.below(10)), TickKind::Block);
+        }
+        if traits.usage == Usage::Campfire && self.waterlogged(state) && data.prop(state, "lit") == Some("true") {
+            self.douse(pos, state);
+            return;
+        }
+        if traits.usage == Usage::Hive && self.hive_burns(pos) {
+            self.spill(pos);
+        }
+        if block == tables.sponges[0] && self.soak_up(pos, rng) {
+            self.place(pos, data.blocks[usize::from(tables.sponges[1])].default_state);
+            return;
+        }
+        if block == tables.sponges[1] && self.dim.is_hot() {
+            self.effects.push(Effect::Level(STEAM, pos, 0));
+            self.effects.push(Effect::Sound(pos, "block.wet_sponge.dries", 1.0, 0.7 + rng.f32() * 0.14));
+            self.place(pos, data.blocks[usize::from(tables.sponges[0])].default_state);
+            return;
+        }
         if traits.falls && self.can_fall_into(pos.offset(0, -1, 0)) {
             self.schedule(pos, if traits.usage == Usage::Egg { 5 } else { 2 }, TickKind::Block);
         }
@@ -185,7 +213,7 @@ impl World {
             self.effects.push(Effect::Sound(pos, "block.composter.ready", 1.0, 1.0));
         } else if data.block(state).short_name() == "frosted_ice" {
             self.thaw(pos, state, rng);
-        } else if data.block(state).short_name() == "fire" {
+        } else if tables.of(data, state).support == Support::Fire {
             self.burn(tables, pos, state, rng);
         } else {
             let block = data.block_of[usize::from(state)];
@@ -273,66 +301,56 @@ impl World {
         }
     }
 
-    // ---- Fire ---------------------------------------------------------------------
-
-    /// Does rain fall on this cell right now?
-    pub fn rained_on(&self, tables: &Tables, pos: BlockPos) -> bool {
-        self.raining
-            && self.live(ChunkPos::of(pos)).is_some_and(|live| {
-                let biome = live.chunk.biome(pos.x, pos.y, pos.z);
-                pos.y >= live.chunk.top_y(pos.x, pos.z) && tables.climate.rains(biome, pos.x, pos.y, pos.z)
-            })
+    /// Fire right next to a hive smokes out its bees.
+    fn hive_burns(&self, pos: BlockPos) -> bool {
+        let fire = self.data.block_of[usize::from(self.data.known.fire)];
+        matches!(self.entity(pos), Some(BlockEntity::Hive(hive)) if !hive.bees.is_empty())
+            && around(pos).into_iter().any(|side| self.block_id_at(side) == fire)
     }
 
-    /// Something flammable next to this cell
-    fn tinder(&self, pos: BlockPos) -> bool {
-        (0..6).any(|face| self.data.has(self.block(step(pos, face)), state_flags::FLAMMABLE))
+    /// Puts out a campfire. What lies on it stays there.
+    pub fn douse(&mut self, pos: BlockPos, state: u16) {
+        self.place(pos, self.data.with(state, "lit", "false"));
+        self.effects.push(Effect::Level(HISS, pos, 0));
     }
 
-    /// Lights a fire here. `false` if none can exist.
-    pub fn kindle(&mut self, pos: BlockPos, rng: &mut Rng) -> bool {
-        if let Some(gate) = self.gate_around(pos).filter(|_| self.get(pos).is_some_and(|state| self.data.is_air(state)))
-        {
-            self.open_gate(gate);
-            return true;
+    // ---- Sponge -------------------------------------------------------------------
+
+    /// A sponge takes in the water around it, and what grows only in water perishes. `false` if it stays dry.
+    fn soak_up(&mut self, pos: BlockPos, rng: &mut Rng) -> bool {
+        let mut seen = FxHashSet::from_iter([pos]);
+        let mut waiting = VecDeque::from([(pos, 0)]);
+        let mut soaked = 0;
+        while let Some((at, depth)) = waiting.pop_front() {
+            if at != pos {
+                let state = self.block(at);
+                if self.fluid_kind(state) != WATER {
+                    continue;
+                }
+                if self.waterlogged(state) {
+                    self.place(at, self.data.with(state, "waterlogged", "false"));
+                } else {
+                    if self.submerged_plant(state) && self.data.collision(state).is_empty() {
+                        self.drop_loot(at, state, &ItemStack::EMPTY, rng);
+                    }
+                    self.place(at, 0);
+                }
+                soaked += 1;
+                if soaked == THIRST.0 {
+                    break;
+                }
+            }
+            if depth < THIRST.1 {
+                waiting.extend(around(at).into_iter().filter(|side| seen.insert(*side)).map(|side| (side, depth + 1)));
+            }
         }
-        let ground = self.block(step(pos, 0));
-        let soul = self.data.block(ground).short_name();
-        if matches!(soul, "soul_sand" | "soul_soil") && self.get(pos).is_some_and(|state| self.data.is_air(state)) {
-            // Burns without end.
-            self.place(pos, self.data.known.soul_fire);
-            return true;
+        if soaked > 0 {
+            self.effects.push(Effect::Sound(pos, "block.sponge.absorb", 1.0, 1.0));
         }
-        if !self.get(pos).is_some_and(|state| self.data.is_air(state))
-            || !self.data.is_sturdy(ground, 1) && !self.tinder(pos)
-        {
-            return false;
-        }
-        self.place(pos, self.data.known.fire);
-        self.schedule(pos, 30 + u64::from(rng.below(10)), TickKind::Block);
-        true
+        soaked > 0
     }
 
-    /// Fire goes out after a while. It does not spread and leaves what it burns on intact.
-    fn burn(&mut self, tables: &Tables, pos: BlockPos, state: u16, rng: &mut Rng) {
-        let data = self.data;
-        let ground = self.block(step(pos, 0));
-        let eternal = if self.dim == Dim::End { &tables.eternal_end } else { &tables.eternal };
-        let eternal = eternal.contains(data.block_of[usize::from(ground)]);
-        let age = data.prop(state, "age").and_then(|age| age.parse::<i32>().ok()).unwrap_or(0);
-        let wet = std::iter::once(pos).chain((2..6).map(|face| step(pos, face))).any(|p| self.rained_on(tables, p));
-        let doused = wet && rng.f32() < 0.2 + age as f32 * 0.03;
-        let spent = if self.tinder(pos) { age >= 15 && rng.below(4) == 0 } else { age > 3 };
-        if !eternal && (doused || spent) {
-            self.place(pos, 0);
-            return;
-        }
-        let older = (age + rng.below(3) as i32 / 2).min(15);
-        if older != age {
-            self.set(pos, data.with(state, "age", &older.to_string()));
-        }
-        self.schedule(pos, 30 + u64::from(rng.below(10)), TickKind::Block);
-    }
+    // ---- Ice ----------------------------------------------------------------------
 
     fn frosted(&self, pos: BlockPos) -> bool {
         self.data.block(self.block(pos)).short_name() == "frosted_ice"
@@ -407,11 +425,16 @@ impl World {
     pub fn drop_loot(&mut self, pos: BlockPos, state: u16, tool: &ItemStack, rng: &mut Rng) {
         let entity = self.entity(pos).cloned();
         self.drop_loot_of(pos, state, entity.as_ref(), tool, rng);
-        if matches!(entity, Some(BlockEntity::Parcel(_)))
-            && let Some(entity) = self.entity_mut(pos)
-        {
-            // It is in the item now.
-            entity.take_items();
+        // What is in the item now is no longer in the block.
+        let packed = match entity {
+            Some(BlockEntity::Parcel(_)) => true,
+            Some(BlockEntity::Hive(_)) => self.gentle(tool),
+            _ => false,
+        };
+        match self.entity_mut(pos).filter(|_| packed) {
+            Some(BlockEntity::Hive(hive)) => hive.bees.clear(),
+            Some(entity) => _ = entity.take_items(),
+            None => {}
         }
     }
 
@@ -429,6 +452,7 @@ impl World {
         }
         let Some(table) = self.data.loot_table(state) else { return };
         let enchantments = tool.enchantments();
+        let gentle = self.gentle(tool);
         let context = LootContext { state, tool: tool.id, enchantments: &enchantments, ..LootContext::default() };
         for (item, mut count) in loot::roll(self.data, table, &context, rng) {
             let max = i32::from(self.data.item(item).max_stack);
@@ -436,13 +460,25 @@ impl World {
             let keeps = name == "decorated_pot" || name.ends_with("_banner");
             while count > 0 {
                 let mut stack = ItemStack::new(item, count.min(max));
-                if keeps && let Some(BlockEntity::Other(tag)) = entity {
-                    stack.restore_imprint(tag);
+                match entity {
+                    Some(BlockEntity::Other(tag)) if keeps => stack.restore_imprint(tag),
+                    Some(BlockEntity::Hive(hive)) if gentle => self.stock(&mut stack, state, hive),
+                    _ => {}
                 }
                 self.effects.push(Effect::Drop(pos, stack));
                 count -= max;
             }
         }
+    }
+
+    fn gentle(&self, tool: &ItemStack) -> bool {
+        tool.enchantments().iter().any(|(name, level)| rc_data::short(name) == "silk_touch" && *level > 0)
+    }
+
+    /// Puts bees and honey of a hive into its item.
+    pub fn stock(&self, item: &mut ItemStack, state: u16, hive: &Hive) {
+        item.set_bees(&hive.bees);
+        item.set_block_prop("honey_level", self.data.prop(state, "honey_level").unwrap_or("0"));
     }
 
     /// Shulker box as an item with everything in it
@@ -462,6 +498,13 @@ impl World {
                 let item = self.packed(self.block(pos), parcel);
                 self.effects.push(Effect::Drop(pos, item));
                 self.entity_mut(pos).map(BlockEntity::take_items);
+            }
+            return;
+        }
+        if let Some(BlockEntity::Hive(hive)) = self.entity_mut(pos) {
+            let bees = std::mem::take(&mut hive.bees);
+            if !bees.is_empty() {
+                self.effects.push(Effect::Swarm(pos, self.block(pos), bees));
             }
             return;
         }

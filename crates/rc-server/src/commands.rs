@@ -9,10 +9,14 @@ use rc_protocol::{BlockPos, Text, Uuid, Write};
 use rc_world::{ChunkPos, Dim, ItemStack};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::bars;
 use crate::config::Config;
+use crate::content::slot_names;
+use crate::datum;
 use crate::effects::{ENDLESS, Effect};
 use crate::entity::{Entity, Kind};
 use crate::execute::{self, Hint, Scene, Who};
+use crate::functions;
 use crate::inventory::OFFHAND;
 use crate::level::{self, DAY, Rules};
 use crate::net;
@@ -25,6 +29,8 @@ use crate::scores;
 use crate::selectors::{self, Found};
 use crate::server::Server;
 use crate::species;
+use crate::stats::Criterion;
+use crate::teams;
 use crate::world::Pid;
 use crate::{Event, access};
 
@@ -54,7 +60,7 @@ pub struct Args<'a> {
 
 impl<'a> Args<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { words: text.split_whitespace().collect(), text }
+        Self { words: words(text), text }
     }
 
     pub fn get(&self, index: usize) -> Option<&'a str> {
@@ -70,6 +76,43 @@ impl<'a> Args<'a> {
     }
 }
 
+/// Separates the words. What is in brackets or quotation marks stays together, as in `@e[name="a b"]`.
+fn words(text: &str) -> Vec<&str> {
+    let (mut out, open) = group(text);
+    // What is never closed is nothing but text.
+    out.extend(open.into_iter().flat_map(|start| text[start..].split_whitespace()));
+    out
+}
+
+/// All complete words, and where one begins whose brackets or quotation marks are still open
+fn group(text: &str) -> (Vec<&str>, Option<usize>) {
+    let (mut out, mut start) = (Vec::new(), None);
+    let (mut depth, mut quote, mut escaped, mut last) = (0_usize, None, false, ' ');
+    for (at, c) in text.char_indices() {
+        if let Some(mark) = quote {
+            if c == mark && !escaped {
+                quote = None;
+            }
+            escaped = c == '\\' && !escaped;
+        } else if depth == 0 && c.is_whitespace() {
+            out.extend(start.take().map(|start| &text[start..at]));
+        } else {
+            match c {
+                // Elsewhere it is an apostrophe.
+                '"' | '\'' if depth > 0 || start.is_none() || last == '.' => quote = Some(c),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            start.get_or_insert(at);
+        }
+        last = c;
+    }
+    let open = depth > 0 || quote.is_some();
+    out.extend(start.filter(|_| !open).map(|start| &text[start..]));
+    (out, start.filter(|_| open))
+}
+
 type Outcome = Result<(), String>;
 type Destination = (Dim, [f64; 3], Option<(f32, f32)>);
 
@@ -83,6 +126,8 @@ pub enum Arg {
     /// Name of a command
     Command,
     Objective,
+    Criterion,
+    Team,
     Item,
     Block,
     Rule,
@@ -90,6 +135,14 @@ pub enum Arg {
     Effect,
     Creature,
     Structure,
+    Function,
+    Predicate,
+    Stopwatch,
+    /// Name of something that commands have stored
+    Storage,
+    /// Bar at the top of the screen
+    Bar,
+    Slots,
     Position,
     Choice(&'static [&'static str]),
     Any,
@@ -152,15 +205,24 @@ const COMMANDS: &[Command] = commands! {
         [Arg::Choice(&["add", "query", "set"]), Arg::Player, Arg::Any, Arg::Choice(&["levels", "points"])] => cmd_xp;
     "kill" 2 "[player | @e | creature]" "Kills players or all creatures of a kind" [Arg::Target] => cmd_kill;
     "execute" 2 "<parts> run <command>" "Runs a command as others, elsewhere or under a condition" [Arg::Any] => cmd_execute;
+    "function" 2 "<name> [<values> | with <block|entity|storage> <source> [path]]" "Runs a function of a data pack"
+        [Arg::Function, Arg::Choice(&["with"]), Arg::Choice(&["block", "entity", "storage"]), Arg::Any] => cmd_function;
+    "return" 2 "<value> | fail | run <command>" "Ends a function with a result" [Arg::Choice(&["fail", "run"])] => cmd_return;
+    "stopwatch" 2 "<create|query|restart|remove> <name> [scale]" "Measures real time"
+        [Arg::Choice(&["create", "query", "remove", "restart"]), Arg::Stopwatch, Arg::Any] => cmd_stopwatch;
+    "data" 2 "<get|merge|modify|remove> <block|entity|storage> ..." "Shows or changes data" [Arg::Any] => cmd_data;
+    "bossbar" 2 "<add|get|list|remove|set> ..." "Manages bars at the top of the screen" [Arg::Any] => cmd_bossbar;
     "scoreboard" 2 "<objectives|players> ..." "Manages objectives and scores" [Arg::Any] => cmd_scoreboard;
+    "team" 2 "<add|join|leave|modify|...> ..." "Manages teams" [Arg::Any] => cmd_team;
+    "teammsg" ["tm"] 0 "<text>" "Sends a message to your team" [Arg::Any] => cmd_teammsg;
     "tag" 2 "<who> <add|remove|list> [tag]" "Marks players and entities"
         [Arg::Target, Arg::Choice(&["add", "list", "remove"]), Arg::Any] => cmd_tag;
     "trigger" 0 "<objective> [add|set <value>]" "Changes a score that was enabled for you"
         [Arg::Objective, Arg::Choice(&["add", "set"]), Arg::Any] => cmd_trigger;
     "summon" 2 "<creature> [x y z]" "Summons an animal or monster"
         [Arg::Creature, Arg::Position, Arg::Position, Arg::Position] => cmd_summon;
-    "event" 2 "<raid|patrol|trader|stop> [player] [level]" "Sends raiders or a wandering trader, or ends all raids"
-        [Arg::Choice(&["raid", "patrol", "trader", "stop"]), Arg::Player, Arg::Any] => cmd_event;
+    "event" 2 "<raid|patrol|trader|trap|stop> [player] [level]" "Sends raiders, a wandering trader or a skeleton horse, or ends all raids"
+        [Arg::Choice(&["raid", "patrol", "trader", "trap", "stop"]), Arg::Player, Arg::Any] => cmd_event;
     "locate" 2 "<structure>" "Looks for the nearest structure" [Arg::Structure] => cmd_locate;
     "title" 2 "<player> <text> [| subtitle]" "Shows a title" [Arg::Player, Arg::Any] => cmd_title;
     "time" 2 "<set|add|query> [value]" "Sets the time of day"
@@ -189,7 +251,7 @@ const COMMANDS: &[Command] = commands! {
         [Arg::Choice(&["on", "off", "list", "add", "remove"]), Arg::Player] => cmd_whitelist;
     "op" 3 "<player>" "Makes someone an operator" [Arg::Player] => cmd_op;
     "deop" 3 "<player>" "Revokes operator rights" [Arg::Player] => cmd_deop;
-    "reload" ["rl"] 3 "" "Reloads chat and game settings, lists and scripts" [] => cmd_reload;
+    "reload" ["rl"] 3 "" "Reloads chat and game settings, lists, data packs and scripts" [] => cmd_reload;
     "save-all" 4 "" "Saves the world and players" [] => cmd_save;
     "stop" 4 "" "Stops the server" [] => cmd_stop;
 };
@@ -211,10 +273,21 @@ fn hint(level: u8, words: &[&str]) -> Arg {
             Hint::Arg(arg) => arg,
             Hint::Command(words) => hint(level, words),
         },
+        Some(command) if command.name == "return" && words.first() == Some(&"run") => hint(level, &words[1..]),
         Some(command) if command.name == "scoreboard" => scores::expected(words),
+        Some(command) if command.name == "data" => datum::expected(words),
+        Some(command) if command.name == "bossbar" => bars::expected(words),
+        Some(command) if command.name == "team" => teams::expected(words),
         Some(command) => command.args.get(words.len()).or(command.args.last()).copied().unwrap_or(Arg::Player),
         None => Arg::Player,
     }
+}
+
+/// Where the word begins that is being typed. Spaces in open brackets belong to it.
+fn typed_from(text: &str) -> usize {
+    let (words, open) = group(text);
+    let last = words.last().filter(|_| !text.ends_with(char::is_whitespace));
+    open.or(last.map(|word| word.as_ptr() as usize - text.as_ptr() as usize)).unwrap_or(text.len())
 }
 
 /// Replaces a marker in already formatted text. Color codes in `value` remain text.
@@ -246,12 +319,14 @@ impl Server {
     // ---- Execution -----------------------------------------------------------------------
 
     fn level_of(&self, source: &Source) -> u8 {
-        match source {
+        let most = if self.flow.depth > 0 { functions::LEVEL } else { u8::MAX };
+        let level = match source {
             Source::Player(pid) => self.players.get(*pid).map_or(0, |p| p.level),
             Source::Block(_) => orders::LEVEL,
             Source::Scene(scene) => self.level_of(&scene.base),
             _ => 4,
-        }
+        };
+        level.min(most)
     }
 
     fn name_of(&self, source: &Source) -> String {
@@ -269,6 +344,10 @@ impl Server {
     }
 
     pub fn reply(&mut self, source: &Source, text: impl Into<Text>) {
+        // Functions work in silence.
+        if self.flow.depth > 0 {
+            return;
+        }
         let text = text.into();
         match source {
             Source::Player(pid) => {
@@ -306,16 +385,22 @@ impl Server {
 
     /// Like [`Self::execute`], but leaves errors to the caller.
     pub fn dispatch(&mut self, source: &mut Source, line: &str) -> Result<u32, String> {
+        self.flow.enter(self.level.rules.max_command_sequence_length)?;
         let dim = match source {
             Source::Player(pid) => self.players.get(*pid).map_or(Dim::Overworld, |player| player.dim),
             Source::Scene(scene) => scene.dim,
             Source::Block(_) => self.world.dim,
             _ => Dim::Overworld,
         };
-        self.visit(dim, |server| server.dispatch_here(source, line))
+        let result = self.visit(dim, |server| server.dispatch_here(source, line));
+        self.flow.leave();
+        result
     }
 
     fn dispatch_here(&mut self, source: &mut Source, line: &str) -> Result<u32, String> {
+        // Only meant for this command, not for those that it runs
+        let (single, last) = (std::mem::take(&mut self.flow.single), std::mem::take(&mut self.flow.last));
+        self.flow.void = false;
         let line = line.trim().trim_start_matches('/');
         let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if name.is_empty() {
@@ -340,7 +425,9 @@ impl Server {
         } else {
             match find(&name) {
                 Some(command) if level < command.level => Err("You do not have permission to do that".into()),
-                Some(command) if command.name == "execute" => self.run_execute(source, &args),
+                Some(command) if command.name == "execute" => self.run_execute(source, &args, single, last),
+                Some(command) if command.name == "function" => self.run_function(source, &args, last),
+                Some(command) if command.name == "return" => self.run_return(source, &args),
                 Some(command) => (command.run)(self, source, &args).map(|()| 1),
                 None => Err(format!("Unknown command /{name}. /help shows an overview")),
             }
@@ -400,9 +487,9 @@ impl Server {
 
     /// Suggestions for the word currently being typed.
     pub fn complete(&mut self, pid: Pid, id: i32, text: &str) {
-        let start = text.rfind(' ').map_or(0, |i| i + 1);
+        let start = typed_from(text);
         let (before, word) = text.split_at(start);
-        let words: Vec<&str> = before.trim_start_matches('/').split_whitespace().collect();
+        let words: Vec<&str> = words(before.trim_start_matches('/'));
         if words.is_empty() {
             return;
         }
@@ -429,6 +516,8 @@ impl Server {
         };
         let mut found = match kind {
             Arg::Objective => matching(&self.board.names().collect::<Vec<_>>()),
+            Arg::Criterion => Criterion::suggestions(&typed, MAX_SUGGESTIONS),
+            Arg::Team => matching(&self.board.teams.names().collect::<Vec<_>>()),
             Arg::Command => matching(&self.command_names(level)),
             Arg::Player | Arg::Target => {
                 let names = self.players.iter().map(|(_, p)| p.name());
@@ -445,6 +534,12 @@ impl Server {
             Arg::Creature => resources(&mut species::names()),
             Arg::Structure => resources(&mut structures(data)),
             Arg::Biome => resources(&mut data.registry("minecraft:worldgen/biome").iter().map(String::as_str)),
+            Arg::Function => resources(&mut self.packs.function_names().iter().map(String::as_str)),
+            Arg::Predicate => resources(&mut self.packs.predicate_names().iter().map(String::as_str)),
+            Arg::Stopwatch => resources(&mut self.watches.names()),
+            Arg::Storage => resources(&mut self.stash.names()),
+            Arg::Bar => resources(&mut self.bars.names()),
+            Arg::Slots => slot_names(&typed, MAX_SUGGESTIONS),
             Arg::Rule => matching(Rules::NAMES),
             Arg::Choice(options) => matching(options),
             Arg::Position => matching(&["~"]),
@@ -1090,7 +1185,7 @@ impl Server {
     }
 
     fn cmd_event(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        let kind = args.get(0).ok_or("Usage: /event <raid|patrol|trader|stop> [player] [level]")?;
+        let kind = args.get(0).ok_or("Usage: /event <raid|patrol|trader|trap|stop> [player] [level]")?;
         if kind == "stop" {
             let ended = self.stop_raids();
             self.reply(from, format!("Ended {ended} raids"));
@@ -1105,6 +1200,7 @@ impl Server {
                 "raid" => (self.start_raid(pid, level), "There is no village here or raids are turned off"),
                 "patrol" => (self.send_patrol(Some(pid)), "There is no room for a patrol"),
                 "trader" => (self.send_trader(Some(pid)), "There is no room for a trader"),
+                "trap" => (self.send_trap(pid), "There is no room for a skeleton horse"),
                 _ => return Err(format!("Unknown event `{kind}`")),
             };
             if !done {
@@ -1175,7 +1271,15 @@ impl Server {
     }
 
     fn cmd_execute(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
-        self.run_execute(from, args).map(drop)
+        self.run_execute(from, args, false, false).map(drop)
+    }
+
+    fn cmd_function(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
+        self.run_function(from, args, false).map(drop)
+    }
+
+    fn cmd_return(&mut self, from: &mut Source, args: &Args<'_>) -> Outcome {
+        self.run_return(from, args).map(drop)
     }
 
     // ---- World ----------------------------------------------------------------------------
@@ -1510,6 +1614,7 @@ impl Server {
             self.players.iter().map(|(_, p)| (p.profile.id, access.level(p.profile.id))).collect()
         };
         levels.into_iter().for_each(|(id, level)| self.set_level(id, level));
+        self.load_packs();
         if self.plugins_busy {
             // Scripts cannot replace themselves while they are running.
             self.reload_plugins = true;
@@ -1546,6 +1651,17 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brackets_keep_words_together() {
+        assert_eq!(
+            words("as @e[name=\"a ] b\", tag=x] run say {a: 1} it's ok"),
+            ["as", "@e[name=\"a ] b\", tag=x]", "run", "say", "{a: 1}", "it's", "ok",]
+        );
+        assert_eq!(words("a.\"b c\".d  'e f'"), ["a.\"b c\".d", "'e f'"]);
+        assert_eq!(words("say [hi there :("), ["say", "[hi", "there", ":("]);
+        assert_eq!((typed_from("/a b"), typed_from("/a @e[x, y"), typed_from("/a b ")), (3, 3, 5));
+    }
 
     #[test]
     fn rest_keeps_the_original_spacing() {

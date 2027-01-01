@@ -80,6 +80,8 @@ pub struct Text {
     /// Command that is written to the input line when clicked.
     pub suggest: Option<String>,
     pub extra: Vec<Text>,
+    /// Finished component that is sent instead of everything else. `text` holds what it says.
+    raw: Option<Box<Nbt>>,
 }
 
 impl From<&str> for Text {
@@ -97,6 +99,24 @@ impl From<String> for Text {
 impl Text {
     pub fn new(text: impl Into<String>) -> Self {
         Self::from(text.into())
+    }
+
+    /// Takes over a component in its network form, for example one that was written in a command.
+    pub fn raw(tag: Nbt) -> Self {
+        fn read(tag: &Nbt, out: &mut String) {
+            match tag {
+                Nbt::String(text) => out.push_str(text),
+                Nbt::List(parts) => parts.iter().for_each(|part| read(part, out)),
+                Nbt::Compound(tag) => {
+                    out.push_str(tag.string("text").or_else(|| tag.string("translate")).unwrap_or_default());
+                    tag.list("extra").unwrap_or_default().iter().for_each(|part| read(part, out));
+                }
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        read(&tag, &mut text);
+        Self { text, raw: Some(Box::new(tag)), ..Self::default() }
     }
 
     pub fn translate(key: &str, args: Vec<Self>) -> Self {
@@ -242,6 +262,9 @@ impl Text {
     }
 
     pub fn to_nbt(&self) -> Nbt {
+        if let Some(raw) = &self.raw {
+            return (**raw).clone();
+        }
         if self.is_plain() {
             return Nbt::String(self.text.clone());
         }
@@ -281,6 +304,7 @@ impl Text {
     fn to_compound(&self) -> Compound {
         match self.to_nbt() {
             Nbt::Compound(c) => c,
+            Nbt::List(parts) => Compound::new().with("text", "").with("extra", parts),
             _ => Compound::new().with("text", self.text.as_str()),
         }
     }

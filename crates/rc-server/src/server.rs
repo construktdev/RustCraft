@@ -19,16 +19,20 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Event;
 use crate::access::Access;
+use crate::bars::Bars;
 use crate::blocks::Tables;
 use crate::commands::Source;
 use crate::config::Config;
 use crate::entity::{Entities, Kind};
+use crate::functions::{Flow, Stash, Watches};
 use crate::lair::Lair;
 use crate::level::Level;
 use crate::link;
 use crate::maps::Maps;
+use crate::mobs::block_at;
 use crate::net::{self, Join, Shared};
 use crate::packets::{self, Buf, game};
+use crate::packs::Packs;
 use crate::physics::MAX_UPDATES;
 use crate::player::{GameMode, Player, Players, Relay};
 use crate::plugins::Plugins;
@@ -261,6 +265,11 @@ pub struct Server {
     pub board: Board,
     /// Result of the last command, for `/execute store`
     pub outcome: i32,
+    pub flow: Flow,
+    pub packs: Packs,
+    pub stash: Stash,
+    pub bars: Bars,
+    pub watches: Watches,
     /// Steps of everyone near a sculk sensor
     pub strides: FxHashMap<i32, Stride>,
 }
@@ -291,7 +300,11 @@ impl Server {
         let saga = Saga::restore(&parts.level.saga);
         let lair = Lair::restore(&parts.level.lair);
         let board = Board::load(&parts.level.board);
+        let stash = Stash::new(parts.storage.load_stash().map_err(|e| format!("Command storage: {e}"))?);
+        let watches = Watches::load(&parts.storage.load_watches().map_err(|e| format!("Stopwatches: {e}"))?);
+        let bars = Bars::load(&parts.storage.load_bars().map_err(|e| format!("Bars: {e}"))?);
         let mut server = Self {
+            bars,
             ids: Ids::new(parts.data)?,
             tables: Tables::new(parts.data),
             recipes: Recipes::new(parts.data),
@@ -333,12 +346,17 @@ impl Server {
             callers: Vec::new(),
             board,
             outcome: 0,
+            flow: Flow::new(),
+            packs: Packs::default(),
+            stash,
+            watches,
             strides: FxHashMap::default(),
             saves: Arc::new(saves),
             simulated: Vec::new(),
             next_entity: 0,
             tree: Vec::new(),
         };
+        server.load_packs();
         let age = server.level.age.unsigned_abs();
         server.everywhere(|server| {
             server.world.tick = age;
@@ -486,6 +504,7 @@ impl Server {
             server.tick_machines();
         });
         self.follow_players();
+        self.tick_statistics();
         self.tick_time();
         self.stats.lap(5, &mut mark);
 
@@ -544,6 +563,7 @@ impl Server {
                     self.world.vibrate(at, if open { frequency::OPEN } else { frequency::CLOSE }, false);
                 }
                 Effect::Act(pos, act) => self.act(pos, act),
+                Effect::Swarm(pos, state, bees) => self.swarm(pos, state, &bees),
                 Effect::Ripple(from, pos, ticks) => {
                     if let Some(kind) = self.data.registry_id("minecraft:particle_type", "minecraft:vibration") {
                         self.tracker.emit(ChunkPos::of(pos), &packets::ripple(kind, from, pos, ticks));
@@ -623,6 +643,10 @@ impl Server {
 
     fn tick_world(&mut self) {
         let tick = self.world.tick;
+        self.world.embers.reach = self.level.rules.fire_spread_radius_around_player;
+        self.world.embers.difficulty = self.level.difficulty;
+        self.world.embers.players.clear();
+        self.world.embers.players.extend(self.players.locals().map(|(_, player)| block_at(player.pos)));
         self.world.calm(&self.tables, &mut self.rng);
         self.apply_effects();
         self.world.begin_ticks();
@@ -651,6 +675,8 @@ impl Server {
         self.world.run_block_events(|world| world.digest(tables, rng, &mut left));
         self.apply_effects();
         self.tick_furnaces();
+        self.tick_hearths();
+        self.tick_hives();
         self.tick_stands();
         self.tick_beacons();
         self.tick_spawners();
@@ -1215,6 +1241,7 @@ impl Server {
         }
         self.introduce(pid);
         self.send_board(pid);
+        self.send_bars(pid);
         let player = &mut self.players[pid];
         let (pos, yaw, pitch) = (player.pos, player.yaw, player.pitch);
         player.out.send(packets::game_event(game::AWAIT_CHUNKS, 0.0));
@@ -1310,6 +1337,7 @@ impl Server {
         if self.players.get(pid).is_none() {
             return;
         }
+        self.count(pid, crate::stats::Criterion::Custom("leave_game"), 1);
         self.close_window(pid, false);
         self.wake(pid);
         self.unseat(pid);
@@ -1346,7 +1374,8 @@ impl Server {
         state
     }
 
-    pub fn save_level(&self) {
+    pub fn save_level(&mut self) {
+        self.save_stash();
         let mode = GameMode::parse(&self.config.game_mode).unwrap_or(GameMode::Survival);
         let mut state = self.level.save(self.data, &self.config.level_name, mode as i32);
         let own = state.level.compound("RustCraft").cloned().unwrap_or_default();

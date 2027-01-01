@@ -17,6 +17,7 @@ use crate::portals::Passage;
 use crate::props::Prop;
 use crate::server::Server;
 use crate::species;
+use crate::stats::{Criterion, Deed};
 use crate::tracker::{Body, Tracker};
 use crate::vibrations::frequency;
 use crate::world::Pid;
@@ -193,10 +194,26 @@ impl Entity {
         .finish()
     }
 
-    /// File form. Except for tridents, projectiles do not survive unloading.
-    fn to_nbt(&self) -> Option<Nbt> {
+    /// What commands can find out. In contrast to the file form this is never missing.
+    pub fn describe(&self) -> Compound {
+        let mut tag = match self.to_nbt() {
+            Some(Nbt::Compound(tag)) => tag,
+            _ => match &self.kind {
+                Kind::Mob(mob) => mob.store(self.basics()),
+                Kind::Missile(missile) => self.basics().with("Item", missile.item.to_nbt()),
+                _ => self.basics(),
+            },
+        };
+        for key in ["id", "Riding"] {
+            tag.take(key);
+        }
+        tag.with("OnGround", self.ground)
+    }
+
+    /// What every entity has
+    fn basics(&self) -> Compound {
         let doubles = |v: [f64; 3]| v.into_iter().map(Nbt::Double).collect::<Vec<_>>();
-        let tag = Compound::new()
+        Compound::new()
             .with("UUID", crate::tame::uuid_nbt(self.uuid))
             .with("Tags", crate::scores::tags_to_nbt(&self.tags))
             .with("Pos", doubles(self.pos))
@@ -204,7 +221,12 @@ impl Entity {
             .with("Rotation", vec![Nbt::Float(self.yaw), Nbt::Float(self.pitch)])
             .with("Riding", self.vehicle.is_some())
             .with("Age", self.age as i32)
-            .with("PortalCooldown", self.passage.rest);
+            .with("PortalCooldown", self.passage.rest)
+    }
+
+    /// File form. Except for tridents, projectiles do not survive unloading.
+    fn to_nbt(&self) -> Option<Nbt> {
+        let tag = self.basics();
         let data = rc_data::data();
         let tag = match &self.kind {
             Kind::Item { stack, delay } => {
@@ -308,8 +330,15 @@ impl Server {
 
     /// Removes an entity for good.
     pub fn remove_entity(&mut self, index: usize) {
-        if let Some(entity) = self.entities.get(index) {
-            self.board.reset(&entity.uuid.to_string(), None);
+        // Writing out the ID would be wasted for the many who have neither scores nor a team.
+        if !self.board.is_blank()
+            && let Some(entity) = self.entities.get(index)
+        {
+            let holder = entity.uuid.to_string();
+            self.board.reset(&holder, None);
+            if let Some(note) = self.board.teams.leave(&holder) {
+                self.board.tell(note);
+            }
         }
         self.withdraw(index);
     }
@@ -469,6 +498,8 @@ impl Server {
         let look = player.direction();
         let angle = self.rng.f64() * std::f64::consts::TAU;
         let sway = self.rng.f64() * 0.02;
+        self.count(pid, Criterion::Deed(Deed::Dropped, stack.id), stack.count);
+        self.count(pid, Criterion::Custom("drop"), 1);
         let velocity = [
             look[0] * 0.3 + angle.cos() * sway,
             look[1] * 0.3 + 0.1 + (self.rng.f64() - self.rng.f64()) * 0.1,
@@ -785,9 +816,11 @@ impl Server {
                 continue;
             }
             let (id, left, cell) = (entity.id, stack.count, entity.cell);
+            let kind = stack.id;
             let meta = entity.metadata();
             let collector = self.players[pid].entity;
             self.tracker.emit(cell, &packets::take_item(id, collector, before - left));
+            self.count(pid, Criterion::Deed(Deed::PickedUp, kind), before - left);
             if left > 0 {
                 self.tracker.emit(cell, &meta);
                 self.world.touch(cell);
@@ -795,6 +828,44 @@ impl Server {
                 self.remove_entity(index);
             }
         }
+    }
+
+    /// Creates from saved data what an entity is.
+    pub fn revive(&mut self, tag: &Compound, at: [f64; 3]) -> Option<Kind> {
+        Some(match tag.string("id") {
+            Some("minecraft:item") => {
+                let stack = tag.compound("Item").map_or(ItemStack::EMPTY, ItemStack::from_nbt);
+                if stack.is_empty() {
+                    return None;
+                }
+                Kind::Item { stack, delay: tag.int("PickupDelay").unwrap_or(0) as i32 }
+            }
+            Some("minecraft:falling_block") => {
+                let state = tag.string("State").and_then(|s| self.data.parse_state(s))?;
+                let start = BlockPos::new(at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32);
+                Kind::Falling { state, start }
+            }
+            Some("minecraft:tnt") => Kind::Tnt { fuse: tag.int("fuse").unwrap_or(80).max(1) as i32, owner: None },
+            Some("minecraft:trident") => match Missile::restore(tag) {
+                Some(missile) => Kind::Missile(Box::new(missile)),
+                None => return None,
+            },
+            Some(_) if let Some(prop) = Prop::restore(tag) => Kind::Prop(Box::new(prop)),
+            Some(name) => {
+                let Some(species) = species::by_name(name) else { return None };
+                let mut mob = Mob::restore(species, tag, &mut self.rng);
+                // Residents of new structures have no appearance yet.
+                if tag.get("Look").is_none() {
+                    mob.look = match tag.compound("VillagerData") {
+                        Some(own) => species::villager_look(self.data, own),
+                        None => self.natural_look(species, crate::mobs::block_at(at)),
+                    };
+                    mob.head = self.rng.f32() * 360.0;
+                }
+                Kind::Mob(Box::new(mob))
+            }
+            None => return None,
+        })
     }
 
     /// Restores the saved entities of a loaded chunk.
@@ -808,40 +879,7 @@ impl Server {
                 values.try_into().ok()
             };
             let Some(at) = vector("Pos").filter(|p| ChunkPos::at(p[0], p[2]) == pos) else { continue };
-            let kind = match tag.string("id") {
-                Some("minecraft:item") => {
-                    let stack = tag.compound("Item").map_or(ItemStack::EMPTY, ItemStack::from_nbt);
-                    if stack.is_empty() {
-                        continue;
-                    }
-                    Kind::Item { stack, delay: tag.int("PickupDelay").unwrap_or(0) as i32 }
-                }
-                Some("minecraft:falling_block") => {
-                    let Some(state) = tag.string("State").and_then(|s| self.data.parse_state(s)) else { continue };
-                    let start = BlockPos::new(at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32);
-                    Kind::Falling { state, start }
-                }
-                Some("minecraft:tnt") => Kind::Tnt { fuse: tag.int("fuse").unwrap_or(80).max(1) as i32, owner: None },
-                Some("minecraft:trident") => match Missile::restore(tag) {
-                    Some(missile) => Kind::Missile(Box::new(missile)),
-                    None => continue,
-                },
-                Some(_) if let Some(prop) = Prop::restore(tag) => Kind::Prop(Box::new(prop)),
-                Some(name) => {
-                    let Some(species) = species::by_name(name) else { continue };
-                    let mut mob = Mob::restore(species, tag, &mut self.rng);
-                    // Residents of new structures have no appearance yet.
-                    if tag.get("Look").is_none() {
-                        mob.look = match tag.compound("VillagerData") {
-                            Some(own) => species::villager_look(self.data, own),
-                            None => self.natural_look(species, crate::mobs::block_at(at)),
-                        };
-                        mob.head = self.rng.f32() * 360.0;
-                    }
-                    Kind::Mob(Box::new(mob))
-                }
-                None => continue,
-            };
+            let Some(kind) = self.revive(tag, at) else { continue };
             let turned = tag.list("Rotation").and_then(|r| r.first()).and_then(Nbt::as_f64);
             let yaw = turned.map_or(0.0, |yaw| yaw as f32);
             let known = crate::tame::uuid_from(tag.get("UUID"));

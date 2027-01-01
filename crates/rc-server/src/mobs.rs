@@ -5,6 +5,7 @@ use rc_data::{Rng, data};
 use rc_protocol::{BlockPos, Compound, Nbt};
 use rc_world::{ChunkPos, ItemStack};
 
+use crate::bees::Forager;
 use crate::blocks::Hazard;
 use crate::boss::Craft;
 use crate::combat::Blame;
@@ -24,6 +25,7 @@ use crate::raid::Band;
 use crate::server::Server;
 use crate::spears::{Joust, armory};
 use crate::species::{self, Attack, CREATURE, GROUPS, Gait, MISC, Species, Temper};
+use crate::stats::Criterion;
 use crate::tame::{Bond, Rope};
 use crate::tribes::Tribe;
 use crate::vibrations::frequency;
@@ -72,6 +74,8 @@ pub struct Mob {
     pub last_damage: f32,
     /// Last player who injured it
     pub credit: Option<(String, u64)>,
+    /// Whoever injured it last, and when
+    pub attacker: Option<(i32, u64)>,
     pub target: Option<i32>,
     /// A peaceful creature stays angry for this long.
     pub anger: i32,
@@ -129,6 +133,10 @@ pub struct Mob {
     /// Belongings of a piglin
     pub hoard: Hoard,
     pub tribe: Tribe,
+    /// Ticks a skeleton horse has been waiting for a victim, `None` if it is not a trap
+    pub trap: Option<i32>,
+    /// State of a bee
+    pub forager: Forager,
     /// Ticks since it last saw its target
     pub lost: i32,
 }
@@ -204,6 +212,7 @@ impl Mob {
             hurt_at: None,
             last_damage: 0.0,
             credit: None,
+            attacker: None,
             target: None,
             anger: 0,
             cooldown: 0,
@@ -241,6 +250,8 @@ impl Mob {
             ender: Ender::default(),
             hoard: Hoard::default(),
             tribe: Tribe::default(),
+            trap: None,
+            forager: Forager::default(),
             lost: 0,
         };
         mob.health = mob.max_health();
@@ -406,7 +417,7 @@ impl Mob {
             meta = meta.name(name);
         }
         meta = self.ender_fields(self.fiend_fields(self.craft_fields(self.folk_fields(self.bond_fields(meta)))));
-        meta.finish()
+        self.bee_fields(meta).finish()
     }
 
     pub fn store(&self, tag: Compound) -> Compound {
@@ -445,6 +456,12 @@ impl Mob {
         self.fiend.store(&mut tag);
         self.ender.store(self.species.name, &mut tag);
         self.hoard.store(&mut tag);
+        if let Some(waited) = self.trap {
+            tag.put("SkeletonTrap", true).put("SkeletonTrapTime", waited);
+        }
+        if self.species.name == "bee" {
+            self.forager.store(&mut tag);
+        }
         if self.tribe.tabu {
             tag.put(if self.species.name == "hoglin" { "CannotBeHunted" } else { "CannotHunt" }, true);
         }
@@ -481,6 +498,8 @@ impl Mob {
         mob.fiend.restore(tag);
         mob.ender.restore(tag);
         mob.hoard.restore(tag);
+        mob.forager.restore(tag);
+        mob.trap = (int("SkeletonTrap", 0) != 0).then(|| int("SkeletonTrapTime", 0));
         mob.tribe.tabu = int("CannotHunt", 0) != 0 || int("CannotBeHunted", 0) != 0;
         mob
     }
@@ -708,6 +727,7 @@ impl Server {
         }
         entity.kind = Kind::Mob(mob);
         if keep {
+            self.spring_trap(entity);
             self.rehome(index, entity);
             self.carry(entity);
             self.relay_mob(entity);
@@ -747,7 +767,7 @@ impl Server {
             return true;
         }
         self.age(entity, mob);
-        if self.decay(entity, mob) {
+        if self.decay(entity, mob) || !self.stalk(mob) {
             return false;
         }
         self.warm_up(entity, mob);
@@ -867,6 +887,7 @@ impl Server {
                     self.spawn(Kind::Item { stack: item, delay: 10 }, entity.pos, [0.0, 0.1, 0.0]);
                 }
             }
+            "bee" => self.buzz(entity, mob),
             "sheep" if self.rng.below(if mob.baby() { 50 } else { 1000 }) == 0 && mob.target.is_none() => {
                 let below = block_at(entity.pos).offset(0, -1, 0);
                 if entity.ground && self.world.block(below) == self.data.known.grass_block {
@@ -896,7 +917,9 @@ impl Server {
                 2 => lava = true,
                 _ => {
                     let hazard = self.tables.of(self.data, state).hazard;
-                    if hazard != Hazard::None {
+                    // A campfire without flames is harmless.
+                    let cold = hazard == Hazard::Campfire && self.data.prop(state, "lit") == Some("false");
+                    if hazard != Hazard::None && !cold {
                         danger = hazard;
                     }
                 }
@@ -948,7 +971,9 @@ impl Server {
             mob.air = MAX_AIR;
         }
         let day = self.world.dim.has_weather() && self.level.is_day();
-        if species.burns_in_sun && mob.fire == 0 && !wet && !raining && day {
+        // A helmet keeps the sun off.
+        let shaded = !mob.hoard.plates[0].is_empty();
+        if species.burns_in_sun && !shaded && mob.fire == 0 && !wet && !raining && day {
             let sky = self.brightness(eyes).0;
             if sky == 15 && self.rng.f32() * 30.0 < 1.2 {
                 self.ignite(mob, 160);
@@ -1073,6 +1098,11 @@ impl Server {
                 return true;
             }
         }
+        if mob.species.name == "bee"
+            && let Some(stays) = self.forage(entity, mob)
+        {
+            return stays;
+        }
         let restless = match mob.species.gait {
             _ if mob.species.name == "strider" => 60,
             Gait::Fly => 10,
@@ -1107,7 +1137,7 @@ impl Server {
             (mob.target, mob.lost) = (None, 0);
             mob.dirty = true;
         }
-        if species.attack == Attack::None || mob.baby() && !species.monster() {
+        if species.attack == Attack::None || mob.baby() && !species.monster() || mob.forager.stung {
             return;
         }
         let mut found = None;
@@ -1201,6 +1231,10 @@ impl Server {
 
     /// Sets off. It only looks for new paths occasionally.
     pub fn go(&mut self, entity: &Entity, mob: &mut Mob, to: [f64; 3], pace: f64) {
+        if entity.vehicle.is_some() && self.on_horseback(entity) {
+            self.advance(entity, mob, to);
+            return;
+        }
         mob.pace = pace;
         let wet = self.data.fluid[usize::from(self.world.block(block_at(entity.pos)))] == 1;
         match mob.species.gait {
@@ -1287,6 +1321,7 @@ impl Server {
         if let Some((pid, _)) = self.nearest_player(entity.pos, 16.0, |_| true) {
             let reward = 1 + self.rng.below(7) as i32;
             self.give_experience(pid, reward);
+            self.count(pid, Criterion::Custom("animals_bred"), 1);
         }
         true
     }
@@ -1456,8 +1491,8 @@ impl Server {
         }
         if species.name == "bee" {
             // The stinger stays in, the bee dies soon afterwards.
-            mob.health = mob.health.min(1.0);
-            mob.target = None;
+            mob.forager.stung = true;
+            (mob.target, mob.anger) = (None, 0);
             mob.dirty = true;
         }
     }
@@ -1505,10 +1540,14 @@ impl Server {
             item.set_potion(kind);
         }
         let sway = (self.rng.f64() - self.rng.f64()) * 0.574;
+        let magic = mob.held.enchantments();
+        let magic =
+            |name: &str| magic.iter().find(|(own, _)| rc_data::short(own) == name).map_or(0, |(_, level)| *level);
+        let power = if magic("power") > 0 { f64::from(magic("power")) * 0.5 + 0.5 } else { 0.0 };
         let arrow = Arrow {
-            damage: (2.0 + f64::from(difficulty) * 0.11 + sway).max(0.5),
-            punch: 0,
-            fire: mob.fire > 0,
+            damage: (2.0 + f64::from(difficulty) * 0.11 + sway).max(0.5) + power,
+            punch: magic("punch"),
+            fire: mob.fire > 0 || magic("flame") > 0,
             ..Arrow::default()
         };
         self.hurl(entity.id, "arrow", item, from, aim, (1.6, f64::from(14 - difficulty * 4)), Some(arrow));
@@ -1970,6 +2009,9 @@ impl Server {
         if let Some(pid) = player {
             mob.credit = Some((self.players[pid].name().to_owned(), self.world.tick));
         }
+        if let Some(id) = source {
+            mob.attacker = Some((id, self.world.tick));
+        }
         let loudness = if mob.health > 0.0 { frequency::DAMAGE } else { frequency::DIE };
         self.world.vibrate(entity.pos, loudness, player.is_some());
         if !recent {
@@ -2155,7 +2197,7 @@ impl Server {
         let credit = mob.credit.as_ref().filter(|(_, at)| self.world.tick < at + CREDIT);
         let winner = killer.or_else(|| self.players.by_name(&credit?.0));
         if let Some(winner) = winner {
-            self.count_kill(winner, false);
+            self.count_kill(winner, &entity.uuid.to_string(), false, mob.species.kind);
         }
         if !self.level.rules.mob_drops {
             return;

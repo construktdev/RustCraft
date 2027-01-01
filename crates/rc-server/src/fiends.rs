@@ -403,8 +403,10 @@ impl Server {
             }
             None if foe.is_some() && !self.level.rules.mob_griefing => {}
             None => {
-                if let Some(hit) = block {
-                    self.world.kindle(crate::blocks::step(hit.pos, hit.face), &mut self.rng);
+                if let Some(hit) = block
+                    && !self.world.relight(hit.pos)
+                {
+                    self.world.kindle(&self.tables, crate::blocks::step(hit.pos, hit.face));
                 }
             }
         }

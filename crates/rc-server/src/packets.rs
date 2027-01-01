@@ -10,7 +10,8 @@ use rc_world::{ChunkPos, ItemStack};
 use crate::effects::{Effect, Modifier};
 use crate::folk::Offer;
 use crate::maps::Marker;
-use crate::scores::{Note, Objective};
+use crate::scores::{Format, Note, Objective};
+use crate::teams::TeamNote;
 
 pub type Buf = Vec<u8>;
 
@@ -182,6 +183,19 @@ pub fn block_update(pos: BlockPos, state: u16) -> Buf {
     out
 }
 
+/// Number format of an objective or a score, if it has one
+fn number_format(out: &mut Buf, format: Option<&Format>) {
+    out.boolean(format.is_some());
+    let (id, content) = match format {
+        None => return,
+        Some(Format::Blank) => (0, None),
+        Some(Format::Styled(style)) => (1, Some(Nbt::Compound(style.clone()))),
+        Some(Format::Fixed(text)) => (2, Some(text.clone())),
+    };
+    out.varint(id);
+    content.into_iter().for_each(|tag| tag.write_network(out));
+}
+
 /// Change of a scoreboard
 pub fn board(note: &Note) -> Buf {
     let ids = ids();
@@ -192,7 +206,7 @@ pub fn board(note: &Note) -> Buf {
         if let Some(objective) = objective {
             objective.title.write_network(&mut out);
             out.varint(i32::from(objective.hearts));
-            out.boolean(false);
+            number_format(&mut out, objective.format.as_ref());
         }
         out
     };
@@ -206,14 +220,14 @@ pub fn board(note: &Note) -> Buf {
             out.string(name.as_deref().unwrap_or_default());
             out
         }
-        Note::Score(holder, name, value) => {
+        Note::Score { holder, objective, value, label, format } => {
             let mut out = begin(ids.set_score);
             out.string(holder);
-            out.string(name);
+            out.string(objective);
             out.varint(*value);
-            // Neither a name nor a number format of its own
-            out.boolean(false);
-            out.boolean(false);
+            out.boolean(label.is_some());
+            label.iter().for_each(|label| label.write_network(&mut out));
+            number_format(&mut out, format.as_ref());
             out
         }
         Note::Reset(holder, name) => {
@@ -223,7 +237,34 @@ pub fn board(note: &Note) -> Buf {
             out.string(name);
             out
         }
+        Note::Team(name, change) => team(name, change),
     }
+}
+
+fn team(name: &str, change: &TeamNote) -> Buf {
+    let mut out = begin(ids().set_player_team);
+    out.string(name);
+    let (action, team, members) = match change {
+        TeamNote::Added(team, members) => (0, Some(team), Some(members)),
+        TeamNote::Removed => (1, None, None),
+        TeamNote::Changed(team) => (2, Some(team), None),
+        TeamNote::Joined(members) => (3, None, Some(members)),
+        TeamNote::Left(members) => (4, None, Some(members)),
+    };
+    out.put_u8(action);
+    if let Some(team) = team {
+        [&team.title, &team.prefix, &team.suffix].into_iter().for_each(|text| text.write_network(&mut out));
+        out.varint(i32::from(team.names));
+        out.varint(i32::from(team.pushes));
+        out.boolean(team.color.is_some());
+        team.color.into_iter().for_each(|color| out.varint(i32::from(color)));
+        out.put_u8(u8::from(team.fights) | u8::from(team.sees) << 1);
+    }
+    if let Some(members) = members {
+        out.varint(members.len() as i32);
+        members.iter().for_each(|member| out.string(member));
+    }
+    out
 }
 
 /// Content of a block for a single player
@@ -620,13 +661,15 @@ pub fn merchant_offers(window: i32, offers: &[Offer], level: i32, experience: i3
 pub fn recipes(data: &GameData) -> Buf {
     let mut out = begin(ids().update_recipes);
     let smelting = |kind: &str| data.smelting.iter().filter(|r| r.kind == kind).flat_map(|r| &r.input).collect();
-    let sets: [(&str, Vec<&i32>); 8] = [
+    let sets: [(&str, Vec<&i32>); 9] = [
         ("smithing_template", data.smithing.iter().flat_map(|r| &r.template).collect()),
         ("smithing_base", data.smithing.iter().flat_map(|r| &r.base).collect()),
         ("smithing_addition", data.smithing.iter().flat_map(|r| &r.addition).collect()),
         ("furnace_input", smelting("smelting")),
         ("blast_furnace_input", smelting("blasting")),
         ("smoker_input", smelting("smoking")),
+        // A campfire roasts whatever a smoker does.
+        ("campfire_input", smelting("smoking")),
         ("brewing_input", data.brewing.iter().map(|r| &r.input.0).collect()),
         ("brewing_reagent", data.brewing.iter().flat_map(|r| &r.reagent).collect()),
     ];
@@ -737,6 +780,34 @@ pub fn boss_bar_show(id: Uuid, title: &Text, progress: f32, color: i32, dread: b
     out.varint(color);
     out.varint(0);
     out.put_u8(if dread { 0b110 } else { 0 });
+    out
+}
+
+/// A bar with a look of its own: color and notches, and what it does to the sky, the music and the fog
+pub fn boss_bar_custom(id: Uuid, title: &Nbt, progress: f32, look: [u8; 2], flags: u8) -> Buf {
+    let mut out = boss_event(id, 0);
+    title.write_network(&mut out);
+    out.put_f32(progress);
+    look.into_iter().for_each(|part| out.varint(part.into()));
+    out.put_u8(flags);
+    out
+}
+
+pub fn boss_bar_fill(id: Uuid, progress: f32) -> Buf {
+    let mut out = boss_event(id, 2);
+    out.put_f32(progress);
+    out
+}
+
+pub fn boss_bar_name(id: Uuid, title: &Nbt) -> Buf {
+    let mut out = boss_event(id, 3);
+    title.write_network(&mut out);
+    out
+}
+
+pub fn boss_bar_look(id: Uuid, look: [u8; 2]) -> Buf {
+    let mut out = boss_event(id, 4);
+    look.into_iter().for_each(|part| out.varint(part.into()));
     out
 }
 

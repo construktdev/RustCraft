@@ -306,7 +306,7 @@ impl Server {
     }
 
     /// Dry surface at a random place in this ring
-    fn landing(&mut self, center: [f64; 3], (near, far): (f64, f64)) -> Option<[f64; 3]> {
+    pub fn landing(&mut self, center: [f64; 3], (near, far): (f64, f64)) -> Option<[f64; 3]> {
         for _ in 0..20 {
             let (sin, cos) = (self.rng.f64() * std::f64::consts::TAU).sin_cos();
             let reach = near + self.rng.f64() * (far - near);

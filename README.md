@@ -51,15 +51,15 @@ If you open the server to others, the
 | **Mobs** | Animals, monsters, fish and villagers with natural spawning by biome, light and structure, pathfinding, combat, drops, breeding and shearing; taming, riding, pack animals, leashes and name tags; working villagers with trading, reputation, breeding and curing; patrols, raids and wandering traders; wither, elder guardian and evoker; the fight with the ender dragon with crystals, exit, gateways, egg and revival; endermen, endermites and shulkers; monsters that charge with spears, on foot or mounted |
 | **Maps** | Drawing while held, with players, banners and item frames as markers; enlarging, locking and copying in the cartography table or crafting grid; explorer maps from chests and cartographers that lead to the real structure; `/locate` |
 | **Redstone** | Wire, torches with burnout, repeaters with locking, comparators, observers, pistons with slime and honey, quasi-connectivity and short pulses, dispensers with their special behaviors, droppers, hoppers, crafters, note blocks, jukeboxes, lamps, copper bulbs, targets, daylight detectors, tripwires, pressure plates, trapped chests, lightning rods, sculk sensors, shelves, all rails and the hopper and TNT minecarts; command blocks (impulse, repeating, chain, conditional) and their minecart |
-| **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, boats and rafts, also with a chest or on a leash, armor stands, item frames and paintings; carts and stands also appear in generated structures |
+| **Vehicles and decoration** | Minecarts on rails, also with chest, furnace, hopper or TNT, boats and rafts, also with a chest or on a leash, armor stands, item frames and paintings; flower pots; sponges that soak up water; carts and stands also appear in generated structures |
 | **Survival** | Mining with tools and enchantments, loot tables, hunger, healing, fall damage, drowning, fire, lava, beds, death and respawning, experience |
-| **Crafting** | 1185 crafting recipes and all with rules of their own, such as dyeing, repairing, fireworks, tipped arrows and copying banners or books; crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes that keep their contents and name as an item |
+| **Crafting** | 1185 crafting recipes and all with rules of their own, such as dyeing, repairing, fireworks, tipped arrows and copying banners or books; crafting table, furnace, blast furnace, smoker, composter, chests, double chests, ender chests, barrels, shulker boxes that keep their contents and name as an item; campfires that roast food and calm bees |
 | **Workstations** | Stonecutter, smithing table with armor trims, loom, anvil, grindstone, enchanting table with bookshelves, brewing stand, beacon, lectern with books, cauldron; each one gives a villager its profession |
 | **Combat** | Attack cooldown, critical hits and sweep attacks, armor, shields, enchantments, bows, crossbows, tridents with all their enchantments, maces with smash attacks, spears with jab, charge and lunge, snowballs, ender pearls, wind charges, splash and lingering potions, totem of undying, TNT |
 | **Flying and fishing** | Elytra with firework rockets, colorful fireworks, fishing rods with the catch of the game including treasure in open water |
 | **Effects** | Status effects from food, potions, arrows and `/effect`, including their modifiers |
-| **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, aging copper, bubble columns, time of day, weather, thunderstorms with lightning that seeks out rods, sets fires and transforms creatures |
-| **Administration** | 47 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
+| **Nature** | Flowing water and lava, falling blocks, plant growth, bone meal, grass spread, leaf decay, aging copper, bubble columns, time of day, weather, thunderstorms with lightning that seeks out rods, sets fires, transforms creatures and sometimes leaves a skeleton horse whose horsemen wait for players; fire that spreads and burns blocks away; bees that collect nectar, pollinate plants, make honey and defend their hive |
+| **Administration** | 54 commands with suggestions as you type, operators, whitelist, bans by name and address, RCON, protected spawn area |
 | **Protection** | Movement checks (speed, flying, through walls), reach checks, anti-xray, packet, connection and chat limits |
 | **Network** | Encrypted login with a Microsoft account, compression, Velocity forwarding |
 
@@ -148,28 +148,50 @@ internet.
 
 `/help` lists everything you are allowed to use.
 
-- **Everyone:** `help`, `list`, `tps`, `version`, `plugins`, `spawn`, `me`, `msg`, `trigger`
-- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `summon`, `execute`, `scoreboard`, `tag`, `event`, `say`, `title`, `time`,
+- **Everyone:** `help`, `list`, `tps`, `version`, `plugins`, `spawn`, `me`, `msg`, `teammsg`, `trigger`
+- **Level 2:** `gamemode`, `tp`, `give`, `clear`, `enchant`, `effect`, `xp`, `kill`, `summon`, `execute`, `function`, `return`,
+  `stopwatch`, `data`, `bossbar`, `scoreboard`, `team`, `tag`, `event`, `say`, `title`, `time`,
   `weather`, `difficulty`, `gamerule`, `seed`, `setblock`, `fill`, `setworldspawn`, `spawnpoint`, `mspt`
 - **Level 3:** `kick`, `ban`, `ban-ip`, `pardon`, `pardon-ip`, `banlist`, `whitelist`, `op`, `deop`, `reload`
 - **Level 4:** `save-all`, `stop`
 
-`/event raid|patrol|trader|stop [player] [level]` sends raiders, a patrol or a wandering trader right away. The game rules
-`raids`, `spawn_patrols` and `spawn_wandering_traders` turn off the visits that come on their own.
+`/event raid|patrol|trader|trap|stop [player] [level]` sends raiders, a patrol, a wandering trader or the skeleton horse of
+a thunderstorm right away. The game rules `raids`, `spawn_patrols` and `spawn_wandering_traders` turn off the visits that
+come on their own.
+
+The game rule `fire_spread_radius_around_player` says how close to a player fire spreads and burns blocks away: 128 blocks
+by default, 0 stops it, -1 lifts the limit.
 
 Players can be chosen by name or with `@a`, `@p`, `@r`, `@s`, for `kill`, `tp` and `execute` also entities with `@e` and
 `@n`. Selectors take
-`distance`, `x`, `y`, `z`, `dx`, `dy`, `dz`, `limit`, `sort`, `type`, `name`, `tag`, `scores`, `gamemode` and `level`, without spaces:
-`/kill @e[type=zombie,distance=..10]`. Positions may be relative with `~` or follow the view direction with `^`.
+`distance`, `x`, `y`, `z`, `dx`, `dy`, `dz`, `limit`, `sort`, `type`, `name`, `tag`, `team`, `scores`, `nbt`, `predicate`,
+`gamemode`, `level`, `x_rotation` and `y_rotation`: `/kill @e[type=zombie,distance=..10]`. Positions may be relative with
+`~` or follow the view direction with `^`.
 
-`/execute` runs a command as others (`as`, `on`, `summon`), elsewhere (`at`, `positioned`, `align`, `facing`, `rotated`,
-`anchored`) or only under a condition (`if`, `unless` with `block`, `blocks`, `entity`, `biome`, `loaded`, `dimension`, `score`):
+`/execute` works as in the game: as others (`as`, `on`, `summon`), elsewhere (`at`, `in`, `positioned`, `align`, `facing`,
+`rotated`, `anchored`) or only under a condition (`if`, `unless` with `biome`, `block`, `blocks`, `data`, `dimension`,
+`entity`, `function`, `items`, `loaded`, `predicate`, `score`, `slots`, `stopwatch`):
 `/execute as @a at @s if block ~ ~-1 ~ gold_block run effect give @s speed`. The rights remain those of whoever gave the
-command.
+command. `store` saves results in scores, in the data of blocks and entities, in the storage of commands or in a bar
+of `/bossbar`.
+
+`/data` shows and changes the data of blocks and entities and the storage of commands: `get`, `merge`, `remove` and `modify`
+with `append`, `insert`, `merge`, `prepend` and `set`. New values come from a `value`, `from` other data, from part of a
+`string` or from a number to `compute`: `/data modify storage my:data list append from entity @s Pos[1]`. The data of
+players can only be read.
+
+`/bossbar` shows bars at the top of the screen, with a name, color, style, value and maximum of their own. They survive a
+restart, and players get theirs back when they join again.
 
 `/scoreboard` keeps scores for players, entities and made-up names and displays them in the sidebar, in the player list or
-below names. Possible criteria are `dummy`, `trigger`, `deathCount`, `playerKillCount`, `totalKillCount`, `health`, `food`,
-`air`, `armor`, `xp` and `level`. `/execute store result score <who> <objective> run …` saves the result of a command.
+below names, also separately for each team color. All criteria of the game can be chosen, including statistics such as
+`minecraft.mined:minecraft.stone`, as well as its number formats. `/team` manages teams with colors, prefixes and their
+rules for friendly fire, name tags and death messages.
+
+**Data packs** in `world/datapacks`, as folders or ZIP files, may contain functions, tags of functions and predicates.
+`/reload` loads them again. `/function <name>` runs a function, also with values for its `$(…)`, and `/return` ends it. The
+game rule `max_command_sequence_length` limits how many commands may run at once. The rest of a data pack, such as recipes or loot
+tables, is ignored.
 
 Potions are available with `/give @s splash_potion[potion_contents=strong_healing]`.
 
@@ -372,9 +394,13 @@ git push origin v0.1.0
 - **Chest contents** come from the game's loot tables and are fixed by the seed, but individual rolls differ from the
   game.
 - **Redstone gaps:** sculk shriekers do not summon a warden, and big dripleaves do not tilt.
-- **Commands:** there are no teams, functions or data storage. `/execute` can only `store` into scores and lacks the
-  conditions `data`, `items`, `predicate` and `function`. Blocks and items cannot be given with data (`{…}`).
-- **Scoreboards:** criteria based on statistics, such as `minecraft.mined:…`, and number formats are missing.
+- **Commands:** `/data` can only change what this server knows about a block or an entity. For everything else, such as
+  `NoAI`, it says that nothing has changed. Blocks and items cannot be given with data (`{…}`). The functions in `#minecraft:load` and `#minecraft:tick` do not run on their own.
+  Functions that call themselves anywhere but in their last command can do so a few hundred times at most.
+- **Predicates:** structures, statistics, recipes, advancements, input and the block a player looks at are not supported. A
+  predicate that asks for them is not loaded, and the log says so.
+- **Scoreboards:** a few statistics never count, for example those for cauldrons, note blocks, jukeboxes, enchanting, raids
+  and targets.
 - **End gaps:** chorus plants at chunk borders can differ from the game, where they depend on the order in which chunks are
   generated. In worlds from the game, the exit on the main island
   tells whether the dragon has been defeated.
@@ -382,9 +408,8 @@ git push origin v0.1.0
   scripts and plugins, only reach the dimension they run in. Piglins do not open doors.
 - **Workstations:** the enchanting table follows the rules of the game but rolls its own offers. Rain and dripstone do
   not fill cauldrons.
-- **Decorative only:** campfire, flower pot, sponge and beehive.
-- **Fire** goes out on its own or in the rain, but does not spread and leaves the blocks it burns on intact.
-- **Lightning** never brings skeleton horsemen.
+- **Bees and fire:** trees that grow from saplings bring no bee nests, potted eyeblossoms do not open or close, and lava
+  does not set its surroundings on fire.
 - **Simplified:** experience goes directly to players instead of through orbs, and advancements and statistics are not
   tracked.
 - **Chat without signatures.** On joining, the game points out that messages cannot be verified.

@@ -643,7 +643,7 @@ impl Server {
     }
 
     /// Brightness of the moon, 1 at full moon and 0 at new moon
-    fn moonlight(&self) -> f32 {
+    pub fn moonlight(&self) -> f32 {
         let phase = self.level.clock.div_euclid(crate::level::DAY).rem_euclid(8);
         [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75][phase as usize]
     }

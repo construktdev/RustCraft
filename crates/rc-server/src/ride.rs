@@ -171,7 +171,7 @@ impl Server {
         let mount = |i: &usize| {
             self.entities.get(*i).is_some_and(|e| {
                 let bears =
-                    matches!(&e.kind, Kind::Mob(mob) if matches!(mob.species.name, "zombie_horse" | "camel_husk" | "strider" | "chicken" | "hoglin"));
+                    matches!(&e.kind, Kind::Mob(mob) if matches!(mob.species.name, "zombie_horse" | "skeleton_horse" | "camel_husk" | "strider" | "chicken" | "hoglin"));
                 bears && *i != index && e.riders.len() < seats(e)
             })
         };

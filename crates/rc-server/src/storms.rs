@@ -48,7 +48,13 @@ impl Server {
         let Some(top) = self.world.surface(x, z) else { return };
         let target = self.attracted(BlockPos::new(x, top, z));
         if self.world.rained_on(&self.tables, target) {
-            self.lightning([f64::from(target.x) + 0.5, f64::from(target.y), f64::from(target.z) + 0.5]);
+            let at = [f64::from(target.x) + 0.5, f64::from(target.y), f64::from(target.z) + 0.5];
+            if self.set_trap(at) {
+                // This bolt only looks dangerous.
+                self.spawn_prop(Prop::Lightning, at, 0.0);
+            } else {
+                self.lightning(at);
+            }
         }
     }
 
@@ -94,10 +100,10 @@ impl Server {
         self.world.vibrate(at, crate::vibrations::frequency::APPEAR, false);
         if self.level.difficulty >= 2 {
             let center = block_at(at);
-            self.world.kindle(center, &mut self.rng);
+            self.world.kindle(&self.tables, center);
             for _ in 0..4 {
                 let [dx, dy, dz] = std::array::from_fn(|_| self.rng.below(3) as i32 - 1);
-                self.world.kindle(center.offset(dx, dy, dz), &mut self.rng);
+                self.world.kindle(&self.tables, center.offset(dx, dy, dz));
             }
         }
         let struck = block_at([at[0], at[1] - 1e-6, at[2]]);

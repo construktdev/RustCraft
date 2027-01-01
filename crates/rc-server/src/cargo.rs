@@ -45,7 +45,7 @@ impl World {
             "composter" => return Some(Vessel::Composter(pos)),
             "jukebox" => return Some(Vessel::Jukebox(pos)),
             "decorated_pot" => return Some(Vessel::Pot(pos)),
-            "ender_chest" => return None,
+            "ender_chest" | "campfire" | "soul_campfire" => return None,
             _ => {}
         }
         if self.entity(pos)?.slots().is_empty() {

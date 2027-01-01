@@ -295,6 +295,12 @@ impl Scene<'_> {
         self.data.is_sturdy(self.at(pos, side), opposite(side))
     }
 
+    /// Does what lies on this side burn?
+    fn feeds(&self, pos: BlockPos, side: usize) -> bool {
+        let beside = self.at(pos, side);
+        self.tables.tinder(self.data, beside).catches > 0 && self.data.prop(beside, "waterlogged") != Some("true")
+    }
+
     fn center(&self, pos: BlockPos, side: usize) -> bool {
         self.data.supports_center(self.at(pos, side), opposite(side))
     }
@@ -473,14 +479,7 @@ impl Scene<'_> {
                     && (grounds.snow.contains(ground) || packed || covers(data.collision(below), UP))
             }
             Support::Wire => self.full(pos, 0) || self.is(below, "hopper"),
-            Support::Fire => {
-                // What burns is not known, so anything next to it feeds the fire.
-                let feeds = |side: usize| {
-                    let beside = self.at(pos, side);
-                    !self.air(beside) && !self.same(beside, state) && data.fluid[usize::from(beside)] == 0
-                };
-                self.full(pos, 0) || (0..6).any(feeds)
-            }
+            Support::Fire => self.full(pos, 0) || (0..6).any(|side| self.feeds(pos, side)),
         }
     }
 
@@ -571,6 +570,11 @@ impl Scene<'_> {
                 let above = self.at(pos, UP);
                 let covered = self.same(above, state) || self.is(above, "big_dripleaf_stem");
                 data.block_id("big_dripleaf_stem").filter(|_| covered).map_or(state, turn_into)
+            }
+            // Without ground, flames lick at whatever burns around them.
+            Support::Fire => {
+                let floating = !self.full(pos, 0) && !self.feeds(pos, 0);
+                (1..6).fold(state, |state, side| data.with(state, FACES[side], flag(floating && self.feeds(pos, side))))
             }
             Support::HangingMoss => data.with(state, "tip", flag(!self.same(self.at(pos, 0), state))),
             Support::Scaffolding => {

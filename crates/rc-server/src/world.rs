@@ -14,7 +14,7 @@ use crossbeam_channel::Sender;
 use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::frame::FrameEncoder;
 use rc_protocol::{BlockPos, Compound, Nbt, Write};
-use rc_world::chunk::{self, AntiXray, BlockEntity, Chunk, ChunkPos, LOOSE, Light, MIN_Y};
+use rc_world::chunk::{self, AntiXray, BlockEntity, Chunk, ChunkPos, LOOSE, Light, Lodger, MIN_Y};
 use rc_world::generator::Generator;
 use rc_world::light::{self, Region};
 use rc_world::storage::{Loaded, Storage};
@@ -22,6 +22,7 @@ use rc_world::{Dim, ItemStack};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Event;
+use crate::fire::Embers;
 use crate::pistons::Moving;
 use crate::pool::{Pool, Priority};
 use crate::redstone::{self, Part};
@@ -111,6 +112,8 @@ pub enum Effect {
     Swing(BlockPos, u16),
     /// A redstone component acts beyond its own block.
     Act(BlockPos, Act),
+    /// Bees leave the hive in this state all at once.
+    Swarm(BlockPos, u16, Vec<Lodger>),
     /// A vibration flies to a sensor and takes this many ticks.
     Ripple([f64; 3], BlockPos, i32),
 }
@@ -269,6 +272,12 @@ pub struct World {
     pub gone: Vec<ChunkPos>,
     /// It is raining, wherever the biome allows it.
     pub raining: bool,
+    /// Where fire may spread
+    pub embers: Embers,
+    /// Campfires that may have something on them
+    pub hearths: FxHashSet<BlockPos>,
+    /// Hives and nests
+    pub hives: FxHashSet<BlockPos>,
 }
 
 /// Returns the entities of a chunk that are to be saved.
@@ -336,6 +345,9 @@ impl World {
             newborn: FxHashSet::default(),
             gone: Vec::new(),
             raining: false,
+            embers: Embers::default(),
+            hearths: FxHashSet::default(),
+            hives: FxHashSet::default(),
         }
     }
 
@@ -487,9 +499,16 @@ impl World {
                 let entity = old.filter(|_| same_kind).unwrap_or_else(|| BlockEntity::fresh(after.short_name()));
                 chunk.block_entities.insert(key, entity);
             }
+            self.hearths.remove(&pos);
+            self.hives.remove(&pos);
             self.rifts.remove(&pos);
             if let Some(rift) = Rift::of(after.short_name()) {
                 self.rifts.insert(pos, rift);
+            }
+            match self.entity(pos) {
+                Some(BlockEntity::Hearth(_)) => _ = self.hearths.insert(pos),
+                Some(BlockEntity::Hive(_)) => _ = self.hives.insert(pos),
+                _ => {}
             }
         }
         self.changed.push(chunk_pos);
@@ -1199,7 +1218,7 @@ fn entity_updates(data: &GameData, chunk: &Chunk, keys: &[u32], out: &mut Vec<Ve
         let Some(entity) = chunk.block_entities.get(key) else { continue };
         // Whoever opens a container sees its content, the rest does not show.
         let visible = match entity {
-            BlockEntity::Sign(_) | BlockEntity::Shelf(_) => true,
+            BlockEntity::Sign(_) | BlockEntity::Shelf(_) | BlockEntity::Hearth(_) => true,
             BlockEntity::Other(tag) => tag.get("sherds").or(tag.get("patterns")).is_some(),
             _ => false,
         };

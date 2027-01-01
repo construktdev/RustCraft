@@ -616,6 +616,14 @@ pub fn hang_at(block: BlockPos, face: usize) -> [f64; 3] {
     std::array::from_fn(|i| corner[i] + 0.5 + away[i])
 }
 
+/// Where something that comes off a wall starts to fall: far enough in front not to get stuck in it.
+fn off_wall(pos: [f64; 3], face: usize) -> [f64; 3] {
+    let away = step(BlockPos::new(0, 0, 0), face);
+    // Under a ceiling the whole height of an item has to fit.
+    let away = [f64::from(away.x) * 0.16, f64::from(away.y.min(0)) * 0.26, f64::from(away.z) * 0.16];
+    std::array::from_fn(|i| pos[i] + away[i])
+}
+
 /// View direction of something hanging on this face.
 pub fn hang_yaw(face: usize) -> f32 {
     [0.0, 0.0, 180.0, 0.0, 90.0, 270.0][face]
@@ -734,6 +742,7 @@ impl Server {
     fn drop_prop(&mut self, entity: &mut Entity, whole: bool) {
         self.unload(entity);
         let pos = entity.pos;
+        let mut spot = [pos[0], pos[1] + 0.2, pos[2]];
         let mut out = Vec::new();
         let Kind::Prop(prop) = &mut entity.kind else { return };
         let mut name = prop.name().to_owned();
@@ -752,11 +761,12 @@ impl Server {
                     out.append(&mut hull.items);
                 }
             }
-            Prop::Painting(_) => {}
+            Prop::Painting(painting) => spot = off_wall(pos, painting.face),
             Prop::Stand(stand) => out.extend(stand.items.iter_mut().map(std::mem::take)),
             Prop::Frame(frame) => {
                 self.unhang(&frame.item, block_at(pos));
                 out.push(std::mem::take(&mut frame.item));
+                spot = off_wall(pos, frame.face);
                 self.world.show_frame(block_at(pos), frame.face, Some(0));
             }
             Prop::Cushion(color) => name = format!("{}_cushion", COLORS[*color as usize & 15]),
@@ -767,7 +777,7 @@ impl Server {
             out.push(ItemStack::new(id, 1));
         }
         for item in out {
-            self.scatter([pos[0], pos[1] + 0.2, pos[2]], item);
+            self.scatter(spot, item);
         }
         match name.as_str() {
             "armor_stand" => self.sound("entity.armor_stand.break", sound::BLOCKS, pos, 1.0, 1.0),
@@ -859,9 +869,10 @@ impl Server {
                     if by.is_some() && !frame.item.is_empty() {
                         let item = std::mem::take(&mut frame.item);
                         self.unhang(&item, block_at(pos));
+                        self.world.show_frame(block_at(pos), frame.face, Some(0));
                         let glow = if frame.glow { "glow_" } else { "" };
                         if !creative {
-                            self.scatter(pos, item);
+                            self.scatter(off_wall(pos, frame.face), item);
                         }
                         self.sound(&format!("entity.{glow}item_frame.remove_item"), sound::BLOCKS, pos, 1.0, 1.0);
                     } else {

@@ -548,6 +548,13 @@ impl Server {
         {
             self.channel(&item, [f64::from(block.x) + 0.5, f64::from(block.y) + 1.0, f64::from(block.z) + 0.5]);
         }
+        let allowed = match self.players.by_entity(owner) {
+            Some(pid) => self.may_edit(pid, block),
+            None => self.level.rules.mob_griefing,
+        };
+        if fire && allowed {
+            self.world.relight(block);
+        }
         if fire && self.data.block(self.world.block(block)).short_name() == "tnt" {
             self.world.place(block, 0);
             let owner = self.players.by_entity(owner).map(|pid| self.players[pid].name().to_owned());

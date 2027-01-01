@@ -658,8 +658,7 @@ fn the_heat_changes_water_and_fire() {
     assert_eq!(lab.name(at(6, 1, 6)), "air");
     lab.put(at(8, 1, 8), "soul_sand");
     lab.put(at(9, 1, 8), "netherrack");
-    let mut rng = Rng::new(3);
-    assert!(lab.world.kindle(at(8, 2, 8), &mut rng) && lab.world.kindle(at(9, 2, 8), &mut rng));
+    assert!(lab.world.kindle(&lab.tables, at(8, 2, 8)) && lab.world.kindle(&lab.tables, at(9, 2, 8)));
     lab.run(400);
     assert_eq!([lab.name(at(8, 2, 8)), lab.name(at(9, 2, 8))], ["soul_fire", "fire"]);
     // Basalt next to blue ice on soul soil
@@ -707,4 +706,153 @@ fn chorus_grows_until_every_flower_is_dead() {
     }
     assert!(stems > 8 && branches > 4, "{stems} stems, {branches} flowers");
     assert!(!lab.seen.iter().any(|(_, effect)| matches!(effect, Effect::Drop(..))), "nothing breaks while it grows");
+}
+
+#[test]
+fn a_sponge_drinks_what_is_within_reach() {
+    let Some(mut lab) = lab("sponge") else { return };
+    // A trough of water in a frame of stone
+    for x in 0..12 {
+        for z in 0..3 {
+            let block = if z == 1 && (1..11).contains(&x) { "water" } else { "stone" };
+            lab.put(at(x, 1, z), block);
+        }
+    }
+    lab.put(at(3, 1, 1), "oak_slab[type=bottom,waterlogged=true]");
+    lab.put(at(4, 1, 1), "seagrass");
+    lab.put(at(2, 1, 1), "sponge");
+    assert_eq!(lab.name(at(2, 1, 1)), "wet_sponge");
+    assert_eq!(lab.prop(at(3, 1, 1), "waterlogged"), "false");
+    assert_eq!([4, 8].map(|x| lab.name(at(x, 1, 1))), ["air", "air"]);
+    assert_eq!(lab.name(at(9, 1, 1)), "water", "it only reaches six blocks far");
+    // A wet one takes nothing more in, and dries in the heat.
+    lab.put(at(20, 1, 20), "wet_sponge");
+    lab.put(at(21, 1, 20), "water");
+    assert_eq!((lab.name(at(20, 1, 20)), lab.name(at(21, 1, 20))), ("wet_sponge", "water"));
+    lab.world.dim = rc_world::Dim::Nether;
+    lab.put(at(25, 1, 25), "wet_sponge");
+    assert_eq!(lab.name(at(25, 1, 25)), "sponge");
+}
+
+#[test]
+fn fire_eats_its_way_through_wood() {
+    let Some(mut lab) = lab("blaze") else { return };
+    let cells: Vec<BlockPos> = (0..125).map(|i| at(i % 5, 1 + i / 25, i / 5 % 5)).collect();
+    cells.iter().for_each(|pos| lab.put(*pos, "oak_planks"));
+    lab.put(at(12, 1, 2), "tnt");
+    lab.put(at(12, 1, 3), "netherrack");
+    let burning = |lab: &Lab| cells.iter().filter(|pos| lab.name(**pos) != "oak_planks").count();
+
+    // As long as nobody is near, nothing happens.
+    lab.world.embers.reach = 0;
+    assert!(lab.world.kindle(&lab.tables, at(5, 2, 2)));
+    lab.run(1000);
+    assert_eq!((lab.name(at(5, 2, 2)), lab.prop(at(5, 2, 2), "west")), ("fire", "true"));
+    assert_eq!(burning(&lab), 0);
+
+    lab.world.embers.reach = 16;
+    lab.world.embers.players = vec![at(5, 1, 5)];
+    assert!(lab.world.kindle(&lab.tables, at(12, 2, 3)));
+    lab.run(12_000);
+    assert!(burning(&lab) > 60, "only {} planks burnt", burning(&lab));
+    assert!(lab.acts().contains(&(at(12, 1, 2), Act::Prime)));
+    // Stone does not burn, and a flame on it dies soon.
+    lab.world.embers.reach = -1;
+    assert!(lab.world.kindle(&lab.tables, at(25, 1, 25)));
+    lab.run(600);
+    assert_eq!((lab.name(at(25, 1, 25)), lab.name(at(25, 0, 25))), ("air", "stone"));
+}
+
+#[test]
+fn everything_flammable_burns_as_in_the_game() {
+    let Some(data) = game_data() else { return };
+    let tables = Tables::new(data);
+    let odds = |name: &str| {
+        let tinder = tables.tinder(data, data.parse_state(name).unwrap_or_else(|| panic!("{name}")));
+        (tinder.catches, tinder.burns)
+    };
+    for (name, wanted) in [
+        ("oak_planks", (5, 20)),
+        ("birch_stairs", (5, 20)),
+        ("bamboo_mosaic_slab", (5, 20)),
+        ("cherry_fence_gate", (5, 20)),
+        ("stripped_spruce_wood", (5, 5)),
+        ("mangrove_leaves", (30, 60)),
+        ("red_wool", (30, 60)),
+        ("red_carpet", (60, 20)),
+        ("poppy", (60, 100)),
+        ("sunflower", (60, 100)),
+        ("tnt", (15, 100)),
+        ("oak_shelf", (30, 20)),
+        ("crimson_planks", (0, 0)),
+        ("warped_shelf", (0, 0)),
+        ("chest", (0, 0)),
+        ("oak_door", (0, 0)),
+        ("stone", (0, 0)),
+        ("fire", (0, 0)),
+    ] {
+        assert_eq!(odds(name), wanted, "{name}");
+    }
+    assert!(tables.potted.len() > 35);
+    let azalea = data.block_id("azalea").unwrap();
+    assert_eq!(tables.potted.get(&azalea).copied(), data.block_id("potted_azalea_bush"));
+}
+
+#[test]
+fn campfires_drown_and_smoke() {
+    let Some(mut lab) = lab("campfire") else { return };
+    let (fire, hive) = (at(3, 1, 3), at(3, 4, 3));
+    lab.put(at(3, 0, 3), "hay_block");
+    lab.put(fire, "campfire[lit=true]");
+    assert_eq!(lab.prop(fire, "signal_fire"), "true");
+    assert!(lab.world.smoky(hive) && !lab.world.smoky(at(3, 7, 3)));
+    lab.put(at(3, 3, 3), "stone");
+    assert!(!lab.world.smoky(hive), "stone holds the smoke back");
+    lab.put(at(3, 3, 3), "air");
+    lab.put(fire, "campfire[lit=true,waterlogged=true]");
+    assert_eq!(lab.prop(fire, "lit"), "false");
+    assert!(!lab.world.smoky(hive) && !lab.world.relight(fire));
+    lab.put(fire, "campfire[lit=false]");
+    assert!(lab.world.relight(fire) && lab.world.smoky(hive));
+}
+
+#[test]
+fn hives_keep_their_bees_and_flee_from_fire() {
+    let Some(mut lab) = lab("hives") else { return };
+    let bee = rc_world::chunk::Lodger { bee: Compound::new().with("HasNectar", true), ticks: 40, stay: 600 };
+    let fill = |lab: &mut Lab, pos: BlockPos| {
+        lab.put(pos, "bee_nest[honey_level=3]");
+        let Some(BlockEntity::Hive(hive)) = lab.world.entity_mut(pos) else { panic!("no hive") };
+        hive.bees.push(bee.clone());
+        lab.seen.clear();
+    };
+    let swarms =
+        |lab: &Lab| lab.seen.iter().filter(|(_, e)| matches!(e, Effect::Swarm(_, _, bees) if bees.len() == 1)).count();
+    let nest = at(4, 2, 4);
+
+    // Silk touch takes everything along, and it survives being placed again.
+    fill(&mut lab, nest);
+    let mut pick = ItemStack::new(lab.data().item_id("iron_axe").unwrap(), 1);
+    let silk = lab.data().synced.iter().find(|(name, _)| name == "minecraft:enchantment").unwrap();
+    pick.enchant(silk.1.iter().position(|name| name == "minecraft:silk_touch").unwrap() as i32, 1);
+    let state = lab.world.block(nest);
+    lab.world.drop_loot(nest, state, &pick, &mut Rng::new(1));
+    lab.world.spill(nest);
+    lab.settle();
+    let item = lab.seen.iter().find_map(|(_, e)| if let Effect::Drop(_, item) = e { Some(item.clone()) } else { None });
+    let item = ItemStack::from_nbt(&item.expect("a nest").to_nbt());
+    assert_eq!((item.block_prop("honey_level").as_deref(), swarms(&lab)), (Some("3"), 0));
+    assert_eq!(item.bees().len(), 1);
+    assert_eq!((item.bees()[0].ticks, item.bees()[0].bee.int("HasNectar")), (40, Some(1)));
+    assert!(matches!(BlockEntity::from_item("bee_nest", &item), Some(BlockEntity::Hive(hive)) if hive.bees.len() == 1));
+
+    // Without it the bees come out, and so they do next to a fire.
+    fill(&mut lab, at(8, 2, 4));
+    lab.world.demolish(at(8, 2, 4), &mut Rng::new(1));
+    lab.settle();
+    assert_eq!(swarms(&lab), 1);
+    fill(&mut lab, at(12, 1, 4));
+    lab.world.kindle(&lab.tables, at(13, 1, 4));
+    lab.settle();
+    assert_eq!(swarms(&lab), 1);
 }

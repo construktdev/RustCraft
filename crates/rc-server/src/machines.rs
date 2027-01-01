@@ -794,7 +794,7 @@ impl Server {
                     && !self.world.waterlogged(there)
                 {
                     self.world.place(front, self.world.flagged(there, "lit", true));
-                } else if !self.world.kindle(front, &mut self.rng) {
+                } else if !self.world.kindle(&self.tables, front) {
                     return Outcome::Failed;
                 }
                 Outcome::Done(worn(item), CLICK)
@@ -826,8 +826,7 @@ impl Server {
                 used(CLICK)
             }
             "shears" => {
-                if self.world.number(there, "honey_level") == 5 {
-                    self.world.place(front, self.world.numbered(there, "honey_level", 0));
+                if self.drain_hive(front) {
                     self.drop_at(front, ItemStack::new(data.item_id("honeycomb").unwrap_or(0), 3));
                     self.sound("block.beehive.shear", sound::BLOCKS, center, 1.0, 1.0);
                     return Outcome::Done(worn(item), CLICK);
@@ -836,8 +835,7 @@ impl Server {
                 if sheep.is_some() { Outcome::Done(worn(item), CLICK) } else { Outcome::Failed }
             }
             "glass_bottle" => {
-                if self.world.number(there, "honey_level") == 5 {
-                    self.world.place(front, self.world.numbered(there, "honey_level", 0));
+                if self.drain_hive(front) {
                     return Outcome::Done(plain("honey_bottle"), CLICK);
                 }
                 if data.fluid[usize::from(there)] != 1 {

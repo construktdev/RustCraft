@@ -195,6 +195,8 @@ pub struct Board<'a> {
     pub dropped: Vec<ItemStack>,
     /// Number of pieces taken from a furnace
     pub smelted: i32,
+    /// Item that was crafted in this click, and how many of it
+    pub crafted: (i32, i32),
     pub deal: Deal,
     pub bench: Bench,
     pub work: Work,
@@ -363,6 +365,10 @@ impl Board<'_> {
         if self.kind == Kind::Trade {
             self.settle();
             return;
+        }
+        if self.grid().is_some() || matches!(self.kind, Kind::Smithing | Kind::Stonecutter) {
+            let result = (0..self.slots.len()).find(|slot| self.is_result(*slot)).map(|slot| &self.slots[slot]);
+            self.crafted = result.map_or((0, 0), |item| (item.id, self.crafted.1 + item.count));
         }
         if self.kind.makes() {
             benches::spend(self.data, self.kind, &mut self.slots, &self.bench, self.creative, &mut self.work);

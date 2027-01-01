@@ -42,6 +42,7 @@ fn board<'a>(data: &'static GameData, recipes: &'a Recipes, kind: Kind) -> Board
         creative: false,
         dropped: Vec::new(),
         smelted: 0,
+        crafted: (0, 0),
         deal: Default::default(),
         bench: Bench::new(),
         work: Work::default(),

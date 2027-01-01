@@ -13,6 +13,7 @@ use crate::motion::Aabb;
 use crate::packets::{self, Meta, sound};
 use crate::player::{GameMode, MAX_AIR, Pose, WIDTH};
 use crate::server::Server;
+use crate::stats::Criterion;
 use crate::world::Pid;
 
 /// The average number of blocks per tick someone may move.
@@ -416,6 +417,8 @@ impl Server {
         let tick = self.world.tick;
         let player = &mut self.players[pid];
         player.sleeping = Some((head, tick));
+        self.board.restart(player.name(), Criterion::Custom("time_since_rest"));
+        self.board.tally(player.name(), Criterion::Custom("sleep_in_bed"), 1);
         player.pose = Pose::Sleeping;
         player.pos = [f64::from(head.x) + 0.5, f64::from(head.y) + 0.6875, f64::from(head.z) + 0.5];
         (player.fall, player.sprinting) = (0.0, false);

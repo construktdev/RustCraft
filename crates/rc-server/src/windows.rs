@@ -15,6 +15,7 @@ use crate::player::{GameMode, Player};
 use crate::props::{Load, Prop};
 use crate::recipes::furnace_kind;
 use crate::server::Server;
+use crate::stats::{Criterion, Deed};
 use crate::vibrations::frequency;
 use crate::world::{Pid, World};
 
@@ -173,12 +174,13 @@ impl Server {
             creative: player.mode == GameMode::Creative,
             dropped: Vec::new(),
             smelted: 0,
+            crafted: (0, 0),
             deal,
             bench,
             work: Work::default(),
         };
         board.click(click.slot, click.button, click.mode, &mut drag);
-        let Board { slots, cursor, dropped, smelted, deal, bench, work, .. } = board;
+        let Board { slots, cursor, dropped, smelted, crafted, deal, bench, work, .. } = board;
         (player.cursor, player.drag) = (cursor, drag);
         if let Some(window) = &mut player.window {
             window.bench = bench;
@@ -191,8 +193,10 @@ impl Server {
             self.finish_map(&mut item);
             self.throw(pid, item);
         }
+        self.count(pid, Criterion::Deed(Deed::Crafted, crafted.0), crafted.1);
         for index in deal.made {
             self.conclude(pid, index);
+            self.count(pid, Criterion::Custom("traded_with_villager"), 1);
         }
         if let Some(pos) = source.filter(|_| work.done > 0) {
             self.worked(pid, kind, pos, &work);
@@ -200,6 +204,7 @@ impl Server {
         if let Kind::Furnace(kind) = kind
             && smelted > 0
         {
+            self.count(pid, Criterion::Deed(Deed::Crafted, output), smelted);
             let experience = self.recipes.experience(kind, output) * smelted as f32;
             // Draw lots for the fraction, so that single pieces are right on average too.
             let extra = self.rng.f32() < experience.fract();
@@ -234,6 +239,7 @@ impl Server {
             creative: false,
             dropped: Vec::new(),
             smelted: 0,
+            crafted: (0, 0),
             deal: self.deal(pid),
             bench: Bench::new(),
             work: Work::default(),
@@ -269,6 +275,7 @@ impl Server {
             creative: self.players[pid].mode == GameMode::Creative,
             dropped: Vec::new(),
             smelted: 0,
+            crafted: (0, 0),
             deal: Default::default(),
             bench,
             work: Work::default(),

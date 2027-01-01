@@ -67,6 +67,8 @@ rules! {
     mob_drops: bool = true,
     /// Whether creatures change blocks, for example through explosions
     mob_griefing: bool = true,
+    /// Fire only spreads this close to a player, 0 stops it and -1 lifts the limit
+    fire_spread_radius_around_player: i32 = 128,
     raids: bool = true,
     /// Ticks one has to stand in a portal
     players_nether_portal_default_delay: i32 = 80,
@@ -390,6 +392,16 @@ impl Level {
         level.put("spawn", spawn);
         level.put("RustCraft", Compound::new().with("generator", self.generator.as_str()));
         out
+    }
+
+    /// Names of the data packs that are switched on and off
+    pub fn packs(&self) -> (Vec<String>, Vec<String>) {
+        let packs = self.kept.level.compound("DataPacks");
+        let names = |key: &str| {
+            let list = packs.and_then(|packs| packs.list(key)).unwrap_or_default();
+            list.iter().filter_map(|name| name.as_str().map(str::to_owned)).collect()
+        };
+        (names("Enabled"), names("Disabled"))
     }
 
     pub fn is_day(&self) -> bool {

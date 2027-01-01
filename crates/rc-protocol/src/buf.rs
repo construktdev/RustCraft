@@ -96,6 +96,18 @@ impl Uuid {
         u128::from_str_radix(&hex, 16).ok().map(Self)
     }
 
+    /// The usual notation with hyphens
+    pub fn letters(&self) -> [u8; 36] {
+        let (mut out, mut at) = ([b'-'; 36], 0);
+        for (index, byte) in self.0.to_be_bytes().into_iter().enumerate() {
+            at += usize::from(matches!(index, 4 | 6 | 8 | 10));
+            out[at] = b"0123456789abcdef"[usize::from(byte >> 4)];
+            out[at + 1] = b"0123456789abcdef"[usize::from(byte & 15)];
+            at += 2;
+        }
+        out
+    }
+
     pub fn simple(&self) -> String {
         format!("{:032x}", self.0)
     }
@@ -103,8 +115,7 @@ impl Uuid {
 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let h = format!("{:032x}", self.0);
-        write!(f, "{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        f.write_str(std::str::from_utf8(&self.letters()).map_err(|_| fmt::Error)?)
     }
 }
 

@@ -3,6 +3,7 @@
 //! This crate knows neither players nor network connections. Everything here can be executed on
 //! background threads and tested individually.
 
+pub mod archive;
 pub mod chunk;
 pub mod dim;
 pub mod generator;

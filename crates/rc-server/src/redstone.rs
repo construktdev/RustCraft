@@ -412,6 +412,11 @@ impl World {
 
     /// Notes a component that works on its own, without being set off by anything.
     pub fn enlist(&mut self, pos: BlockPos, state: u16) {
+        match self.entity(pos) {
+            Some(BlockEntity::Hearth(_)) => _ = self.hearths.insert(pos),
+            Some(BlockEntity::Hive(_)) => _ = self.hives.insert(pos),
+            _ => {}
+        }
         match self.part(state) {
             Part::Hopper => _ = self.hoppers.entry(pos).or_insert(self.tick),
             Part::Daylight => _ = self.daylight.insert(pos),

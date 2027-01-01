@@ -151,6 +151,68 @@ impl Storage {
         write_compressed(&dir.join(format!("{name}.dat")), file, false)
     }
 
+    /// Folder of the world
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Storage of the commands: names and their content
+    pub fn load_stash(&self) -> io::Result<Vec<(String, Compound)>> {
+        let mut out = Vec::new();
+        let folders = match fs::read_dir(self.root.join("data")) {
+            Ok(folders) => folders,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for folder in folders {
+            let folder = folder?;
+            let Some(file) = read_compressed(&folder.path().join("command_storage.dat"))? else { continue };
+            let space = folder.file_name();
+            let contents = file.compound("data").and_then(|data| data.compound("contents"));
+            for (name, content) in contents.into_iter().flat_map(|all| &all.0) {
+                if let Nbt::Compound(content) = content {
+                    out.push((format!("{}:{name}", space.to_string_lossy()), content.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replaces everything in the storage of one namespace.
+    pub fn save_stash(&self, data: &GameData, space: &str, contents: Compound) -> io::Result<()> {
+        let dir = self.root.join("data").join(space);
+        fs::create_dir_all(&dir)?;
+        let content = Compound::new().with("contents", contents);
+        let file = Compound::new().with("DataVersion", data.data_version).with("data", content);
+        write_compressed(&dir.join("command_storage.dat"), file, false)
+    }
+
+    /// Stopwatches with the milliseconds they have been running for
+    pub fn load_watches(&self) -> io::Result<Compound> {
+        let file = read_compressed(&self.record_path("stopwatches"))?.unwrap_or_default();
+        let watches = file.compound("data").and_then(|data| data.compound("stopwatches"));
+        Ok(watches.cloned().unwrap_or_default())
+    }
+
+    pub fn save_watches(&self, data: &GameData, watches: Compound) -> io::Result<()> {
+        fs::create_dir_all(self.root.join("data/minecraft"))?;
+        let content = Compound::new().with("stopwatches", watches);
+        let file = Compound::new().with("DataVersion", data.data_version).with("data", content);
+        write_compressed(&self.record_path("stopwatches"), file, false)
+    }
+
+    /// Bars at the top of the screen that commands have made, by name
+    pub fn load_bars(&self) -> io::Result<Compound> {
+        let file = read_compressed(&self.record_path("custom_boss_events"))?.unwrap_or_default();
+        Ok(file.compound("data").cloned().unwrap_or_default())
+    }
+
+    pub fn save_bars(&self, data: &GameData, bars: Compound) -> io::Result<()> {
+        fs::create_dir_all(self.root.join("data/minecraft"))?;
+        let file = Compound::new().with("DataVersion", data.data_version).with("data", bars);
+        write_compressed(&self.record_path("custom_boss_events"), file, false)
+    }
+
     fn record_path(&self, name: &str) -> PathBuf {
         self.root.join(format!("data/minecraft/{name}.dat"))
     }

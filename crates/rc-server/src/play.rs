@@ -15,6 +15,7 @@ use crate::packets::{self, sound};
 use crate::player::{Consuming, Digging, GameMode, Pose, WIDTH};
 use crate::redstone::Part;
 use crate::server::Server;
+use crate::stats::{Criterion, Deed};
 use crate::vibrations::frequency;
 use crate::world::{Pid, TickKind, World};
 
@@ -252,7 +253,9 @@ impl Server {
         }
         if delta[1] > 0.33 && !ground && player.airborne == 0 {
             player.exhaust(if player.sprinting { 0.2 } else { 0.05 });
+            self.count(pid, Criterion::Custom("jump"), 1);
         }
+        self.count_steps(pid, delta);
         if self.players[pid].soar.gliding > 0 {
             self.crash(pid, [delta[0], delta[2]]);
         }
@@ -645,6 +648,13 @@ impl Server {
             self.world.drop_loot(pos, state, &tool, &mut self.rng);
             self.ore_experience(pid, state, &tool);
         }
+        if self.tables.of(self.data, state).usage == Usage::Hive {
+            if creative {
+                self.keep_hive(pos, state);
+            } else if self.players[pid].enchantment(&tool, "silk_touch") == 0 {
+                self.raid_hive(pid, pos);
+            }
+        }
         self.world.spill(pos);
         if creative {
             self.remove_partner(pos, state);
@@ -660,6 +670,7 @@ impl Server {
             self.world.replace_with_fluid(pos, state);
         }
         if !creative {
+            self.count(pid, Criterion::Deed(Deed::Mined, i32::from(self.data.block_of[usize::from(state)])), 1);
             let damage = self.data.item(tool.id).tool.as_ref().map_or(0, |t| t.damage_per_block);
             if self.data.hardness[usize::from(state)] > 0.0 {
                 self.wear_hand(pid, false, damage);
@@ -704,6 +715,10 @@ impl Server {
 
     /// Wears the held item. Unbreaking lowers the probability.
     pub fn wear_hand(&mut self, pid: Pid, offhand: bool, amount: i32) {
+        let used = self.players[pid].hand(offhand).id;
+        if amount > 0 && self.data.item(used).max_damage > 0 {
+            self.count(pid, Criterion::Deed(Deed::Used, used), 1);
+        }
         let player = &mut self.players[pid];
         if player.mode == GameMode::Creative {
             return;
@@ -717,6 +732,7 @@ impl Server {
             if let Some(cell) = player.cell {
                 self.tracker.emit(cell, &packet);
             }
+            self.count(pid, Criterion::Deed(Deed::Broken, used), 1);
         }
     }
 
@@ -724,6 +740,8 @@ impl Server {
 
     /// Uses up one piece in the hand, except in creative mode.
     pub fn consume(&mut self, pid: Pid, offhand: bool) {
+        let used = self.players[pid].hand(offhand).id;
+        self.count(pid, Criterion::Deed(Deed::Used, used), 1);
         let player = &mut self.players[pid];
         if player.mode != GameMode::Creative {
             player.hand_mut(offhand).split(1);
@@ -764,7 +782,9 @@ impl Server {
         }
         let player = &self.players[pid];
         let busy = !player.hand(false).is_empty() || !player.hand(true).is_empty();
+        let block = self.world.block(pos);
         if !(player.sneaking && busy) && !offhand && self.use_block(pid, pos, face, cursor) {
+            self.count_use(pid, block);
             return;
         }
         let item = self.players[pid].hand(offhand).clone();
@@ -823,6 +843,9 @@ impl Server {
             Usage::Bench(_) => self.open_block(pid, pos, state),
             Usage::Lectern => return self.use_lectern(pid, pos, state),
             Usage::Cauldron => return self.use_cauldron(pid, pos, state),
+            Usage::Campfire => return self.use_campfire(pid, pos),
+            Usage::Pot => return self.use_pot(pid, pos, state),
+            Usage::Hive => return self.harvest_hive(pid, pos),
         }
         true
     }
@@ -969,6 +992,15 @@ impl Server {
                 self.wear_hand(pid, offhand, 1);
                 return true;
             }
+            if name.ends_with("_shovel")
+                && placing.face != 0
+                && self.tables.of(data, state).usage == Usage::Campfire
+                && data.prop(state, "lit") == Some("true")
+            {
+                self.world.douse(pos, state);
+                self.wear_hand(pid, offhand, 1);
+                return true;
+            }
             let (next, sound) = if name.ends_with("_shovel") {
                 if !open_above || !self.tables.path_from.contains(block) {
                     return false;
@@ -1039,13 +1071,7 @@ impl Server {
                     self.ignite_tnt(pos, 80, Some(owner));
                 } else if data.prop(state, "lit") == Some("false") && data.prop(state, "waterlogged") != Some("true") {
                     self.world.place(pos, data.with(state, "lit", "true"));
-                } else if data.is_air(self.world.block(target))
-                    && (self.world.gate_around(target).is_some()
-                        || data.is_sturdy(self.world.block(target.offset(0, -1, 0)), 1)
-                        || data.has(state, state_flags::FLAMMABLE))
-                {
-                    self.world.kindle(target, &mut self.rng);
-                } else {
+                } else if !self.world.kindle(&self.tables, target) {
                     return false;
                 }
                 if name == "fire_charge" {
@@ -1105,6 +1131,9 @@ impl Server {
         }
         if let Some(entity) = BlockEntity::from_item(data.block(state).short_name(), item) {
             self.world.set_entity(pos, entity);
+        }
+        if let Some(honey) = item.block_prop("honey_level") {
+            self.world.set(pos, data.with(state, "honey_level", &honey));
         }
         self.world.join_rails(pos);
         self.world.vibrate_block(pos, frequency::PLACE, true);
@@ -1403,7 +1432,10 @@ impl Server {
         if !self.reaches(pid, pos) {
             return;
         }
-        let item = self.data.block(self.world.block(pos)).item;
+        let state = self.world.block(pos);
+        // From a flower pot, one picks what grows in it.
+        let plant = self.tables.plant_in(self.data.block_of[usize::from(state)]);
+        let item = plant.map_or(self.data.block(state).item, |plant| self.data.blocks[usize::from(plant)].item);
         if item <= 0 {
             return;
         }

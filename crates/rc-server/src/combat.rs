@@ -18,6 +18,7 @@ use crate::play::Aim;
 use crate::player::{GameMode, MAX_HEALTH, Player};
 use crate::server::Server;
 use crate::spears::sharpness;
+use crate::stats::Criterion;
 use crate::vibrations::frequency;
 use crate::world::Pid;
 
@@ -60,6 +61,24 @@ impl Server {
 
     /// Performs a hit against players or creatures.
     pub fn strike(&mut self, target: Mark, kind: &str, amount: f32, by: Pid) -> bool {
+        if !self.board.counting {
+            return self.land(target, kind, amount, by);
+        }
+        let vigor = |server: &Self| match target {
+            Mark::Player(victim) => server.players.get(victim).map_or(0.0, |player| player.health),
+            Mark::Mob(index) => match server.entities.get(index).map(|entity| &entity.kind) {
+                Some(Kind::Mob(mob)) => mob.health.max(0.0),
+                _ => 0.0,
+            },
+        };
+        let before = vigor(self);
+        let hit = self.land(target, kind, amount, by);
+        let harm = (before - vigor(self)).max(0.0);
+        self.count(by, Criterion::Custom("damage_dealt"), (harm * 10.0).round() as i32);
+        hit
+    }
+
+    fn land(&mut self, target: Mark, kind: &str, amount: f32, by: Pid) -> bool {
         match target {
             Mark::Player(victim) => self.hurt(victim, kind, amount, Some(by)),
             Mark::Mob(index) => {
@@ -91,7 +110,7 @@ impl Server {
         let (body, cell) = match victim {
             Mark::Player(victim) => {
                 let them = &self.players[victim];
-                if !them.alive() || !(self.config.pvp && self.level.rules.pvp) {
+                if !them.alive() || !(self.config.pvp && self.level.rules.pvp) || !self.may_harm(pid, victim) {
                     return;
                 }
                 (them.body(), them.cell)
@@ -425,6 +444,9 @@ impl Server {
         if !player.alive() || !(absolute || player.mode.mortal()) || amount.is_nan() || amount <= 0.0 {
             return false;
         }
+        if attacker.is_some_and(|attacker| !self.may_harm(attacker, pid)) {
+            return false;
+        }
         let id = self.damage_type(kind);
         let is = |tag: &str| self.data.tag("minecraft:damage_type", &format!("minecraft:{tag}")).contains(&id);
         let (piercing, fire) = (is("bypasses_armor"), is("is_fire"));
@@ -451,6 +473,7 @@ impl Server {
             if amount >= 3.0 {
                 self.wear_hand(pid, offhand, 1 + amount as i32);
             }
+            self.count(pid, Criterion::Custom("damage_blocked_by_shield"), (amount * 10.0).round() as i32);
             return false;
         }
 
@@ -480,8 +503,11 @@ impl Server {
                 }
             }
         }
+        let mut resisted = 0.0;
         if resistible {
+            let full = damage;
             damage *= (5 - player.effects.level("resistance").min(5)) as f32 / 5.0;
+            resisted = full - damage;
         }
         if enchanted {
             let guard: i32 = player.items[ARMOR..ARMOR + 4]
@@ -499,8 +525,11 @@ impl Server {
 
         player.last_damage = amount;
         player.exhaust(self.data.damage.get(id as usize).map_or(0.0, |(_, exhaustion)| *exhaustion));
-        if let Some((_, _, Some(name))) = &source {
-            player.last_attacker = Some((name.clone(), tick));
+        if let Some((_, id, name)) = &source {
+            player.attacker = Some((*id, tick));
+            if let Some(name) = name {
+                player.last_attacker = Some((name.clone(), tick));
+            }
         }
         // Extra hearts absorb the damage first.
         let soaked = damage.min(player.absorption);
@@ -508,6 +537,14 @@ impl Server {
         player.health = (player.health - (damage - soaked)).max(0.0);
         let (entity, pos, yaw) = (player.entity, player.pos, player.yaw);
         let fatal = player.health <= 0.0;
+        if self.board.counting {
+            let losses =
+                [("damage_taken", damage - soaked), ("damage_absorbed", soaked), ("damage_resisted", resisted)];
+            for (statistic, loss) in losses {
+                self.count(pid, Criterion::Custom(statistic), (loss * 10.0).round() as i32);
+            }
+        }
+        let player = &mut self.players[pid];
         if !recent {
             player.last_hurt = tick;
             let direction = source.as_ref().map(|(from, ..)| [pos[0] - from[0], pos[2] - from[2]]);
@@ -575,7 +612,7 @@ impl Server {
 
     fn death_message(&self, pid: Pid, kind: &str, attacker: Option<Pid>, foe: Option<Foe>) -> Text {
         let player = &self.players[pid];
-        let name = |name: &str| Text::new(name);
+        let name = |name: &str| self.styled_name(name);
         if kind == "bad_respawn_point" {
             let link = Text::translate("death.attack.badRespawnPoint.link", Vec::new());
             let link = Text::new("[").push(link).push(Text::new("]"));
@@ -632,17 +669,24 @@ impl Server {
             self.tracker.emit(cell, &packets::entity_event(entity, 3));
         }
         self.tracker.emit_from(&mut self.players, pid, &metadata);
-        let name = self.players[pid].name().to_owned();
-        self.board.tally(&name, "deathCount");
+        let registry = "minecraft:entity_type";
+        let human = self.ids.player;
+        let cause = match foe {
+            _ if attacker.is_some() => Some(human),
+            Some(foe) => self.data.registry_id(registry, &format!("minecraft:{}", rc_data::short(foe.name))),
+            None => None,
+        };
+        self.count_death(pid, cause);
         if let Some(killer) = attacker.filter(|killer| *killer != pid) {
-            self.count_kill(killer, true);
+            let name = self.players[pid].name().to_owned();
+            self.count_kill(killer, &name, true, human);
         }
         let killer = attacker.and_then(|a| self.players.get(a)).map(|a| a.name().to_owned());
         let blamed = killer.or(foe.map(|foe| foe.name.to_owned())).map(|name| format!(", opponent: {name}"));
         info!("{} died ({kind}{})", self.players[pid].name(), blamed.unwrap_or_default());
         if self.level.rules.show_death_messages {
             // Every client builds the finished sentence in its own language.
-            self.broadcast(&packets::system_chat(&message, false));
+            self.announce_death(pid, &message);
         }
     }
 
@@ -709,6 +753,7 @@ impl Server {
         (player.health, player.food, player.saturation, player.exhaustion) = (MAX_HEALTH, 20, 5.0, 0.0);
         (player.air, player.fire, player.fall, player.food_timer) = (crate::player::MAX_AIR, 0, 0.0, 0);
         (player.last_hurt, player.last_attacker, player.sprinting) = (0, None, false);
+        player.attacker = None;
         if hardcore {
             player.mode = GameMode::Spectator;
             player.flying = true;
@@ -818,7 +863,7 @@ impl Server {
         for pos in blocks.into_iter().filter(|_| fire) {
             let ground = self.world.block(pos.offset(0, -1, 0));
             if self.data.has(ground, state_flags::FULL_OPAQUE) && self.rng.below(3) == 0 {
-                self.world.kindle(pos, &mut self.rng);
+                self.world.kindle(&self.tables, pos);
             }
         }
     }

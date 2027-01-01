@@ -12,6 +12,7 @@ use crate::mobs::{block_at, distance};
 use crate::packets::{self, sound};
 use crate::play::Aim;
 use crate::server::Server;
+use crate::stats::Criterion;
 use crate::world::Pid;
 
 /// Length of the line
@@ -34,7 +35,7 @@ pub struct Float {
     /// Direction from which the fish comes in degrees
     angle: f32,
     /// There is nothing but water around it, only then is there treasure.
-    open: bool,
+    pub open: bool,
     /// Ticks spent above the water, 10 at most
     dry: u8,
     stranded: u32,
@@ -103,6 +104,7 @@ impl Server {
                     self.spawn(Kind::Item { stack, delay: 0 }, at, [way[0], way[1] + rise, way[2]]);
                     let experience = 1 + self.rng.below(6) as i32;
                     self.give_experience(pid, experience);
+                    self.count(pid, Criterion::Custom("fish_caught"), 1);
                 }
                 harm = 1;
             }

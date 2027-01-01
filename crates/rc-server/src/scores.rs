@@ -1,14 +1,20 @@
 //! Scoreboards: objectives, the scores of players and entities, and where they are displayed. Plus tags.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use rc_protocol::{Compound, Nbt, Text};
+use rc_data::short;
+use rc_protocol::{Compound, Nbt, Text, Uuid, snbt};
 use rc_world::item::plain_text;
+use rustc_hash::FxHashMap;
 
 use crate::commands::{Arg, Args, Source, count, number};
+use crate::entity::Kind;
 use crate::packets;
-use crate::selectors::Found;
+use crate::selectors::{Found, Target};
 use crate::server::Server;
+use crate::stats::Criterion;
+use crate::teams::{TeamNote, Teams};
 use crate::world::Pid;
 
 /// Places for a display in the order of the network
@@ -34,139 +40,250 @@ pub const SLOTS: &[&str] = &[
     "sidebar.team.white",
 ];
 
-/// Values that follow the players on their own and cannot be set
-const LIVE: [&str; 6] = ["health", "food", "air", "armor", "xp", "level"];
-pub const CRITERIA: &[&str] = &[
-    "dummy",
-    "trigger",
-    "deathCount",
-    "playerKillCount",
-    "totalKillCount",
-    "health",
-    "food",
-    "air",
-    "armor",
-    "xp",
-    "level",
-];
 /// An entity can carry this many tags.
 const MAX_TAGS: usize = 1024;
 
+/// How a number is displayed
 #[derive(Clone, Debug, PartialEq)]
-pub struct Objective {
-    pub criterion: String,
-    pub title: Nbt,
-    /// Shown as hearts in the player list instead of as a number
-    pub hearts: bool,
-    /// What was saved along with it but has no meaning here
-    rest: Compound,
+pub enum Format {
+    Blank,
+    Styled(Compound),
+    /// Always this text
+    Fixed(Nbt),
+}
+
+impl Format {
+    fn load(tag: &Compound) -> Option<Self> {
+        Some(match short(tag.string("type")?) {
+            "blank" => Self::Blank,
+            "styled" => {
+                let mut style = tag.clone();
+                style.take("type");
+                Self::Styled(style)
+            }
+            "fixed" => Self::Fixed(tag.get("value")?.clone()),
+            _ => return None,
+        })
+    }
+
+    fn save(&self) -> Compound {
+        match self {
+            Self::Blank => Compound::new().with("type", "minecraft:blank"),
+            Self::Styled(style) => style.clone().with("type", "minecraft:styled"),
+            Self::Fixed(text) => Compound::new().with("type", "minecraft:fixed").with("value", text.clone()),
+        }
+    }
+
+    /// Reads the words of a command. Nothing at all means the usual display.
+    fn read(words: &[&str]) -> Result<Option<Self>, String> {
+        Ok(Some(match *words {
+            [] => return Ok(None),
+            ["blank"] => Self::Blank,
+            ["fixed", text] => Self::Fixed(read_title(text)?),
+            ["styled", style] => match snbt::parse(style)? {
+                Nbt::Compound(style) => Self::Styled(style),
+                _ => return Err("A style is written in braces, such as {color:red}".into()),
+            },
+            _ => return Err("A number format is blank, fixed <text> or styled <style>".into()),
+        }))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Objective {
+    pub criterion: Criterion,
+    pub title: Nbt,
+    /// Shown as hearts in the player list instead of as a number
+    pub hearts: bool,
+    pub format: Option<Format>,
+    /// Every new score takes over the name its holder is displayed with.
+    named: bool,
+    /// Displayed at this many places
+    shown: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Extra {
+    /// Shown instead of the holder
+    label: Option<Nbt>,
+    format: Option<Format>,
+}
+
+/// There can be very many of these, so they stay small.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Score {
+    objective: Arc<str>,
     pub value: i32,
     /// `/trigger` is not allowed at the moment.
     pub locked: bool,
-    rest: Compound,
+    /// Where the note about the last change is, counted from 1
+    note: u32,
+    extra: Option<Box<Extra>>,
+}
+
+impl Score {
+    fn new(objective: Arc<str>) -> Self {
+        Self { objective, value: 0, locked: true, note: 0, extra: None }
+    }
+
+    fn change_extra(&mut self, change: impl FnOnce(&mut Extra)) {
+        let mut extra = self.extra.take().unwrap_or_default();
+        change(&mut extra);
+        self.extra = Some(extra).filter(|extra| **extra != Extra::default());
+    }
 }
 
 /// What clients have to be told
 #[derive(Clone, Debug, PartialEq)]
 pub enum Note {
-    Added(String, Objective),
-    Changed(String, Objective),
-    Removed(String),
-    Shown(usize, Option<String>),
-    Score(String, String, i32),
-    Reset(String, String),
+    Added(Arc<str>, Objective),
+    Changed(Arc<str>, Objective),
+    Removed(Arc<str>),
+    Shown(usize, Option<Arc<str>>),
+    Score { holder: Box<str>, objective: Arc<str>, value: i32, label: Option<Nbt>, format: Option<Format> },
+    Reset(Box<str>, Arc<str>),
+    Team(Arc<str>, TeamNote),
+}
+
+fn note(holder: &str, score: &Score) -> Note {
+    let extra = score.extra.as_deref();
+    Note::Score {
+        holder: holder.into(),
+        objective: score.objective.clone(),
+        value: score.value,
+        label: extra.and_then(|extra| extra.label.clone()),
+        format: extra.and_then(|extra| extra.format.clone()),
+    }
 }
 
 #[derive(Default)]
 pub struct Board {
-    objectives: BTreeMap<String, Objective>,
-    /// By holder and then by objective. Holders are names of players, IDs of entities or made up.
-    scores: BTreeMap<String, BTreeMap<String, Score>>,
-    shown: [Option<String>; SLOTS.len()],
-    /// Teams have no meaning here yet, but must not be lost.
-    teams: Option<Nbt>,
+    objectives: BTreeMap<Arc<str>, Objective>,
+    /// By holder. These are names of players, IDs of entities or made up.
+    scores: FxHashMap<Box<str>, Vec<Score>>,
+    shown: [Option<Arc<str>>; SLOTS.len()],
+    pub teams: Teams,
+    /// Objectives something in the game counts for
+    watched: Vec<(Criterion, Arc<str>)>,
+    /// Some of them belong to a statistic.
+    pub counting: bool,
+    /// Changes when values that follow the players have to be entered again
+    pub era: u32,
     /// Clients only know the objectives that are displayed somewhere.
     notes: Vec<Note>,
-}
-
-fn without(tag: &Compound, known: &[&str]) -> Compound {
-    let mut out = tag.clone();
-    out.0.retain(|(key, _)| !known.contains(&key.as_str()));
-    out
+    /// Notes before this one must not change any more, because something else has happened since.
+    settled: usize,
+    /// Scores whose holder still has to be looked up for a name
+    unnamed: Vec<(Box<str>, Arc<str>)>,
 }
 
 impl Board {
     pub fn load(tag: &Compound) -> Self {
-        let mut out = Self { teams: tag.get("Teams").cloned(), ..Self::default() };
+        let mut out = Self::default();
         let list = |key: &str| tag.list(key).unwrap_or_default().iter().filter_map(Nbt::as_compound);
         for entry in list("Objectives") {
             let Some(name) = entry.string("Name") else { continue };
             let objective = Objective {
-                criterion: entry.string("CriteriaName").unwrap_or("dummy").to_owned(),
+                criterion: Criterion::parse(entry.string("CriteriaName").unwrap_or("dummy")),
                 title: entry.get("DisplayName").cloned().unwrap_or_else(|| name.into()),
                 hearts: entry.string("RenderType") == Some("hearts"),
-                rest: without(entry, &["Name", "CriteriaName", "DisplayName", "RenderType"]),
+                format: entry.compound("format").and_then(Format::load),
+                named: entry.int("display_auto_update").unwrap_or(0) != 0,
+                shown: 0,
             };
-            out.objectives.insert(name.to_owned(), objective);
+            out.objectives.insert(name.into(), objective);
         }
         for entry in list("PlayerScores") {
             let (Some(holder), Some(name)) = (entry.string("Name"), entry.string("Objective")) else { continue };
-            if !out.objectives.contains_key(name) {
-                continue;
-            }
-            let score = Score {
-                value: entry.int("Score").unwrap_or(0) as i32,
-                locked: entry.int("Locked").unwrap_or(0) != 0,
-                rest: without(entry, &["Name", "Objective", "Score", "Locked"]),
-            };
-            out.scores.entry(holder.to_owned()).or_default().insert(name.to_owned(), score);
+            let Some((name, _)) = out.objectives.get_key_value(name) else { continue };
+            let mut score = Score::new(name.clone());
+            score.value = entry.int("Score").unwrap_or(0) as i32;
+            score.locked = entry.int("Locked").unwrap_or(0) != 0;
+            score.change_extra(|extra| {
+                extra.label = entry.get("display").cloned();
+                extra.format = entry.compound("format").and_then(Format::load);
+            });
+            out.scores.entry(holder.into()).or_default().push(score);
         }
         for (slot, name) in tag.compound("DisplaySlots").into_iter().flat_map(|slots| &slots.0) {
             if let Some(index) = SLOTS.iter().position(|known| known == slot)
                 && let Nbt::String(name) = name
-                && out.objectives.contains_key(name.as_str())
+                && let Some((name, _)) = out.objectives.get_key_value(name.as_str())
             {
-                out.shown[index] = Some(name.to_string());
+                out.shown[index] = Some(name.clone());
             }
         }
+        for name in out.shown.iter().flatten() {
+            out.objectives.get_mut(name).into_iter().for_each(|objective| objective.shown += 1);
+        }
+        out.teams = Teams::load(tag.list("Teams").unwrap_or_default());
+        out.watch();
         out
     }
 
     pub fn save(&self) -> Compound {
         let objectives = self.objectives.iter().map(|(name, objective)| {
-            let render = if objective.hearts { "hearts" } else { "integer" };
-            let tag = objective.rest.clone().with("Name", name.as_str());
-            let tag = tag.with("CriteriaName", objective.criterion.as_str()).with("RenderType", render);
-            Nbt::from(tag.with("DisplayName", objective.title.clone()))
+            let mut tag = Compound::new()
+                .with("Name", &**name)
+                .with("CriteriaName", objective.criterion.name().as_str())
+                .with("DisplayName", objective.title.clone())
+                .with("RenderType", if objective.hearts { "hearts" } else { "integer" })
+                .with("display_auto_update", objective.named);
+            if let Some(format) = &objective.format {
+                tag.put("format", format.save());
+            }
+            Nbt::from(tag)
         });
-        let scores = self.scores.iter().flat_map(|(holder, scores)| {
-            scores.iter().map(move |(name, score)| {
-                let tag = score.rest.clone().with("Name", holder.as_str()).with("Objective", name.as_str());
-                Nbt::from(tag.with("Score", score.value).with("Locked", score.locked))
+        let scores = self.holders().into_iter().flat_map(|holder| {
+            self.scores[holder].iter().map(move |score| {
+                let mut tag = Compound::new()
+                    .with("Name", holder)
+                    .with("Objective", &*score.objective)
+                    .with("Score", score.value)
+                    .with("Locked", score.locked);
+                let extra = score.extra.as_deref();
+                if let Some(label) = extra.and_then(|extra| extra.label.as_ref()) {
+                    tag.put("display", label.clone());
+                }
+                if let Some(format) = extra.and_then(|extra| extra.format.as_ref()) {
+                    tag.put("format", format.save());
+                }
+                Nbt::from(tag)
             })
         });
         let mut shown = Compound::new();
         for (slot, name) in SLOTS.iter().zip(&self.shown) {
             if let Some(name) = name {
-                shown.put(slot, name.as_str());
+                shown.put(slot, &**name);
             }
         }
-        let mut out = Compound::new()
+        Compound::new()
             .with("Objectives", objectives.collect::<Vec<_>>())
             .with("PlayerScores", scores.collect::<Vec<_>>())
-            .with("DisplaySlots", shown);
-        if let Some(teams) = &self.teams {
-            out.put("Teams", teams.clone());
-        }
-        out
+            .with("DisplaySlots", shown)
+            .with("Teams", self.teams.save())
+    }
+
+    /// Notes which objectives wait for something to happen.
+    fn watch(&mut self) {
+        let active = self.objectives.iter().filter(|(_, objective)| objective.criterion.happens());
+        self.watched = active.map(|(name, objective)| (objective.criterion, name.clone())).collect();
+        self.counting = self.watched.iter().any(|(criterion, _)| criterion.is_statistic());
+        self.era += 1;
+    }
+
+    #[inline]
+    pub fn watches(&self, criterion: Criterion) -> bool {
+        self.watched.iter().any(|(known, _)| *known == criterion)
+    }
+
+    /// Nobody has scores or is in a team.
+    pub fn is_blank(&self) -> bool {
+        self.scores.is_empty() && self.teams.is_blank()
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.objectives.keys().map(String::as_str)
+        self.objectives.keys().map(|name| &**name)
     }
 
     pub fn objective(&self, name: &str) -> Result<&Objective, String> {
@@ -176,45 +293,52 @@ impl Board {
     /// Like [`Self::objective`], but only if its scores can be changed.
     pub fn writable(&self, name: &str) -> Result<&Objective, String> {
         let objective = self.objective(name)?;
-        if LIVE.contains(&objective.criterion.as_str()) {
+        if objective.criterion.follows().is_some() {
             return Err(format!("The scores of {name} cannot be changed"));
         }
         Ok(objective)
     }
 
-    fn visible(&self, name: &str) -> bool {
-        self.shown.iter().flatten().any(|shown| shown == name)
+    /// Notes something after which earlier notes have to stay as they are.
+    pub fn tell(&mut self, note: Note) {
+        self.notes.push(note);
+        self.settled = self.notes.len();
     }
 
-    pub fn add(&mut self, name: &str, criterion: &str, title: Nbt) -> Result<(), String> {
+    pub fn add(&mut self, name: &str, criterion: Criterion, title: Nbt) -> Result<(), String> {
         if self.objectives.contains_key(name) {
             return Err(format!("There already is an objective {name}"));
         }
-        let hearts = criterion == "health";
-        let objective = Objective { criterion: criterion.to_owned(), title, hearts, rest: Compound::new() };
-        self.objectives.insert(name.to_owned(), objective);
+        let hearts = criterion == Criterion::Health;
+        let objective = Objective { criterion, title, hearts, format: None, named: false, shown: 0 };
+        self.objectives.insert(name.into(), objective);
+        self.watch();
         Ok(())
     }
 
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
         self.objective(name)?;
-        if self.visible(name) {
-            self.notes.push(Note::Removed(name.to_owned()));
+        if let Some((name, objective)) = self.objectives.remove_entry(name)
+            && objective.shown > 0
+        {
+            self.tell(Note::Removed(name));
         }
-        self.objectives.remove(name);
         self.shown.iter_mut().filter(|shown| shown.as_deref() == Some(name)).for_each(|shown| *shown = None);
-        self.scores.values_mut().for_each(|scores| _ = scores.remove(name));
-        self.scores.retain(|_, scores| !scores.is_empty());
+        self.scores.retain(|_, scores| {
+            scores.retain(|score| *score.objective != *name);
+            !scores.is_empty()
+        });
+        self.watch();
         Ok(())
     }
 
     pub fn change(&mut self, name: &str, change: impl FnOnce(&mut Objective)) -> Result<(), String> {
         self.objective(name)?;
-        let visible = self.visible(name);
         if let Some(objective) = self.objectives.get_mut(name) {
             change(objective);
-            if visible {
-                self.notes.push(Note::Changed(name.to_owned(), objective.clone()));
+            if objective.shown > 0 {
+                let note = Note::Changed(name.into(), objective.clone());
+                self.tell(note);
             }
         }
         Ok(())
@@ -225,146 +349,188 @@ impl Board {
         if self.shown[slot].as_deref() == name {
             return Err("Nothing changes, that is already displayed there".into());
         }
+        let mut next = None;
         if let Some(name) = name {
-            self.objective(name)?;
-            if !self.visible(name) {
-                self.notes.extend(self.introduction(name));
+            if self.objective(name)?.shown == 0 {
+                let notes = self.introduction(name);
+                self.notes.extend(notes);
             }
+            next = self.objectives.get_key_value(name).map(|(name, _)| name.clone());
+            self.objectives.get_mut(name).into_iter().for_each(|objective| objective.shown += 1);
         }
-        let old = std::mem::replace(&mut self.shown[slot], name.map(str::to_owned));
-        self.notes.push(Note::Shown(slot, name.map(str::to_owned)));
-        if let Some(old) = old.filter(|old| !self.visible(old)) {
-            self.notes.push(Note::Removed(old));
+        let old = std::mem::replace(&mut self.shown[slot], next.clone());
+        self.tell(Note::Shown(slot, next));
+        if let Some(name) = old
+            && let Some(objective) = self.objectives.get_mut(&name)
+        {
+            objective.shown -= 1;
+            if objective.shown == 0 {
+                self.tell(Note::Removed(name));
+            }
         }
         Ok(())
     }
 
     /// An objective with all its scores
     fn introduction(&self, name: &str) -> Vec<Note> {
-        let Some(objective) = self.objectives.get(name) else { return Vec::new() };
-        let scores = self.scores.iter().filter_map(|(holder, scores)| Some((holder, scores.get(name)?)));
-        let scores = scores.map(|(holder, score)| Note::Score(holder.clone(), name.to_owned(), score.value));
-        std::iter::once(Note::Added(name.to_owned(), objective.clone())).chain(scores).collect()
+        let Some((name, objective)) = self.objectives.get_key_value(name) else { return Vec::new() };
+        let scores = self.scores.iter().flat_map(|(holder, scores)| {
+            scores.iter().filter(|score| score.objective == *name).map(move |score| note(holder, score))
+        });
+        std::iter::once(Note::Added(name.clone(), objective.clone())).chain(scores).collect()
     }
 
     /// Everything a new client has to know
     pub fn overview(&self) -> Vec<Note> {
-        let visible = self.names().filter(|name| self.visible(name));
-        let mut out: Vec<Note> = visible.flat_map(|name| self.introduction(name)).collect();
+        let mut out = self.teams.overview();
+        let visible = self.objectives.iter().filter(|(_, objective)| objective.shown > 0);
+        out.extend(visible.flat_map(|(name, _)| self.introduction(name)));
         let shown = self.shown.iter().enumerate().filter(|(_, name)| name.is_some());
         out.extend(shown.map(|(slot, name)| Note::Shown(slot, name.clone())));
         out
     }
 
     pub fn take_notes(&mut self) -> Vec<Note> {
+        self.settled = 0;
         std::mem::take(&mut self.notes)
     }
 
     pub fn score(&self, holder: &str, name: &str) -> Option<&Score> {
-        self.scores.get(holder)?.get(name)
+        // Without this, every lookup on an empty board would still hash the name.
+        if self.scores.is_empty() {
+            return None;
+        }
+        self.scores.get(holder)?.iter().find(|score| *score.objective == *name)
     }
 
     pub fn value(&self, holder: &str, name: &str) -> Option<i32> {
         self.score(holder, name).map(|score| score.value)
     }
 
-    /// Everyone who has any score
-    pub fn holders(&self) -> Vec<String> {
-        self.scores.keys().cloned().collect()
+    /// Everyone who has any score, in alphabetical order
+    pub fn holders(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.scores.keys().map(|holder| &**holder).collect();
+        out.sort_unstable();
+        out
     }
 
-    fn entry(&mut self, holder: &str, name: &str) -> (bool, &mut Score) {
-        let scores = self.scores.entry(holder.to_owned()).or_default();
-        let fresh = !scores.contains_key(name);
-        let new = || Score { value: 0, locked: true, rest: Compound::new() };
-        (fresh, scores.entry(name.to_owned()).or_insert_with(new))
+    /// Changes a score and creates it if necessary. Tells the clients if something they see is different then.
+    fn edit(&mut self, holder: &str, name: &str, change: impl FnOnce(&mut Score) -> bool) {
+        let Some((key, objective)) = self.objectives.get_key_value(name) else { return };
+        if !self.scores.contains_key(holder) {
+            self.scores.insert(holder.into(), Vec::new());
+        }
+        let Some(scores) = self.scores.get_mut(holder) else { return };
+        let place = scores.iter().position(|score| score.objective == *key);
+        let place = place.unwrap_or_else(|| {
+            scores.reserve_exact(1);
+            scores.push(Score::new(key.clone()));
+            scores.len() - 1
+        });
+        let score = &mut scores[place];
+        // A new one is news in any case.
+        let fresh = score.note == 0 && score.value == 0 && score.extra.is_none();
+        if !change(score) && !fresh || objective.shown == 0 {
+            return;
+        }
+        // If it changes several times in a tick, only the last state matters.
+        let known = (score.note as usize).checked_sub(1).filter(|at| *at >= self.settled);
+        let known = known
+            .and_then(|at| self.notes.get_mut(at))
+            .filter(|known| matches!(known, Note::Score { holder: h, objective: o, .. } if **h == *holder && o == key));
+        match known {
+            Some(known) => *known = note(holder, score),
+            None => {
+                self.notes.push(note(holder, score));
+                score.note = self.notes.len() as u32;
+            }
+        }
     }
 
     /// Sets a score. The objective has to exist.
     pub fn set(&mut self, holder: &str, name: &str, value: i32) {
-        if self.value(holder, name) == Some(value) || !self.objectives.contains_key(name) {
-            return;
+        if let Some((key, objective)) = self.objectives.get_key_value(name)
+            && objective.named
+        {
+            self.unnamed.push((holder.into(), key.clone()));
         }
-        self.entry(holder, name).1.value = value;
-        if self.visible(name) {
-            self.notes.push(Note::Score(holder.to_owned(), name.to_owned(), value));
+        if self.value(holder, name) != Some(value) {
+            self.edit(holder, name, |score| std::mem::replace(&mut score.value, value) != value);
         }
     }
 
     /// Allows or forbids `/trigger`.
     pub fn lock(&mut self, holder: &str, name: &str, locked: bool) {
-        let (fresh, score) = self.entry(holder, name);
-        score.locked = locked;
-        let value = score.value;
-        if fresh && self.visible(name) {
-            self.notes.push(Note::Score(holder.to_owned(), name.to_owned(), value));
-        }
+        self.edit(holder, name, |score| {
+            score.locked = locked;
+            false
+        });
+    }
+
+    /// Changes the name or the number format of a single score. It is created if it does not exist.
+    fn decorate(&mut self, holder: &str, name: &str, change: impl FnOnce(&mut Extra)) {
+        self.edit(holder, name, |score| {
+            let before = score.extra.clone();
+            score.change_extra(change);
+            score.extra != before
+        });
     }
 
     /// Deletes a score, or all of them.
     pub fn reset(&mut self, holder: &str, name: Option<&str>) {
         let Some(scores) = self.scores.get_mut(holder) else { return };
-        let gone: Vec<String> = match name {
-            Some(name) => scores.remove(name).map(|_| name.to_owned()).into_iter().collect(),
-            None => std::mem::take(scores).into_keys().collect(),
+        let gone: Vec<Score> = match name {
+            Some(name) => scores.extract_if(.., |score| *score.objective == *name).collect(),
+            None => std::mem::take(scores),
         };
         if scores.is_empty() {
             self.scores.remove(holder);
         }
-        for name in gone {
-            if self.visible(&name) {
-                self.notes.push(Note::Reset(holder.to_owned(), name));
+        for score in gone {
+            if self.objectives.get(&score.objective).is_some_and(|objective| objective.shown > 0) {
+                self.tell(Note::Reset(holder.into(), score.objective));
             }
         }
-    }
-
-    fn following(&self, criterion: &str) -> Vec<String> {
-        let fits = self.objectives.iter().filter(|(_, objective)| objective.criterion == criterion);
-        fits.map(|(name, _)| name.clone()).collect()
     }
 
     /// Counts an event such as a death.
-    pub fn tally(&mut self, holder: &str, criterion: &str) {
-        for name in self.following(criterion) {
-            let value = self.value(holder, &name).unwrap_or(0);
-            self.set(holder, &name, value.wrapping_add(1));
-        }
-    }
-
-    fn is_idle(&self) -> bool {
-        self.objectives.is_empty()
-    }
-}
-
-/// Reads a text with color codes, or a formatted one as JSON.
-fn read_title(text: &str) -> Result<Nbt, String> {
-    if !text.starts_with(['{', '[', '"']) {
-        return Ok(Text::legacy(text).to_nbt());
-    }
-    fn convert(value: serde_json::Value) -> Nbt {
-        match value {
-            serde_json::Value::Null => Nbt::from(""),
-            serde_json::Value::Bool(on) => Nbt::from(on),
-            serde_json::Value::Number(number) => match number.as_i64().and_then(|n| i32::try_from(n).ok()) {
-                Some(number) => Nbt::from(number),
-                None => Nbt::Double(number.as_f64().unwrap_or(0.0)),
-            },
-            serde_json::Value::String(text) => Nbt::from(text.as_str()),
-            serde_json::Value::Array(list) => Nbt::from(list.into_iter().map(convert).collect::<Vec<_>>()),
-            serde_json::Value::Object(map) => {
-                Nbt::from(map.into_iter().fold(Compound::new(), |tag, (key, value)| tag.with(&key, convert(value))))
+    pub fn tally(&mut self, holder: &str, criterion: Criterion, amount: i32) {
+        for index in 0..self.watched.len() {
+            if self.watched[index].0 == criterion {
+                let name = self.watched[index].1.clone();
+                let value = self.value(holder, &name).unwrap_or(0);
+                self.set(holder, &name, value.wrapping_add(amount));
             }
         }
     }
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("That is not valid JSON: {e}"))?;
-    let usable = match &value {
-        serde_json::Value::Object(map) => {
-            ["text", "translate", "keybind", "selector"].iter().any(|k| map.contains_key(*k))
+
+    /// Starts counting again from zero.
+    pub fn restart(&mut self, holder: &str, criterion: Criterion) {
+        for index in 0..self.watched.len() {
+            if self.watched[index].0 == criterion {
+                let name = self.watched[index].1.clone();
+                self.set(holder, &name, 0);
+            }
         }
-        serde_json::Value::Array(list) => !list.is_empty(),
-        value => value.is_string(),
-    };
-    if usable { Ok(convert(value)) } else { Err("That is not a formatted text".into()) }
+    }
+}
+
+/// Reads a text with color codes, or a formatted one as the game writes it in commands.
+pub fn read_title(text: &str) -> Result<Nbt, String> {
+    fn usable(tag: &Nbt) -> bool {
+        const KINDS: [&str; 7] = ["text", "translate", "keybind", "selector", "score", "nbt", "object"];
+        match tag {
+            Nbt::String(_) => true,
+            Nbt::Compound(tag) => KINDS.iter().any(|kind| tag.get(kind).is_some()),
+            Nbt::List(list) => !list.is_empty() && list.iter().all(usable),
+            _ => false,
+        }
+    }
+    if !text.starts_with(['{', '[', '"', '\'']) {
+        return Ok(Text::legacy(text).to_nbt());
+    }
+    let tag = snbt::parse(text)?;
+    if usable(&tag) { Ok(tag) } else { Err("That is not a formatted text".into()) }
 }
 
 /// Computes `a <operation> b`. The second value is the new one of `b`.
@@ -392,22 +558,31 @@ fn operate(operation: &str, a: i32, b: i32) -> Result<(i32, i32), String> {
 
 const OPERATIONS: Arg = Arg::Choice(&["=", "+=", "-=", "*=", "/=", "%=", "<", ">", "><"]);
 
+const FORMATS: Arg = Arg::Choice(&["blank", "fixed", "styled"]);
+
 /// What `/scoreboard` expects after these words
 pub fn expected(words: &[&str]) -> Arg {
+    const SWITCH: Arg = Arg::Choice(&["true", "false"]);
     let args: &[Arg] = match words {
         [] => return Arg::Choice(&["objectives", "players"]),
         ["objectives"] => return Arg::Choice(&["add", "list", "modify", "remove", "setdisplay"]),
         ["players"] => {
-            return Arg::Choice(&["add", "enable", "get", "list", "operation", "remove", "reset", "set"]);
+            return Arg::Choice(&["add", "display", "enable", "get", "list", "operation", "remove", "reset", "set"]);
         }
-        ["objectives", "add", ..] => &[Arg::Any, Arg::Choice(CRITERIA)],
+        ["objectives", "add", ..] => &[Arg::Any, Arg::Criterion],
         ["objectives", "remove", ..] => &[Arg::Objective],
         ["objectives", "setdisplay", ..] => &[Arg::Choice(SLOTS), Arg::Objective],
         ["objectives", "modify", _, "rendertype", ..] => {
             &[Arg::Objective, Arg::Any, Arg::Choice(&["hearts", "integer"])]
         }
-        ["objectives", "modify", ..] => &[Arg::Objective, Arg::Choice(&["displayname", "rendertype"])],
+        ["objectives", "modify", _, "numberformat", ..] => &[Arg::Objective, Arg::Any, FORMATS],
+        ["objectives", "modify", _, "displayautoupdate", ..] => &[Arg::Objective, Arg::Any, SWITCH],
+        ["objectives", "modify", ..] => {
+            &[Arg::Objective, Arg::Choice(&["displayautoupdate", "displayname", "numberformat", "rendertype"])]
+        }
         ["players", "operation", ..] => &[Arg::Target, Arg::Objective, OPERATIONS, Arg::Target, Arg::Objective],
+        ["players", "display", "numberformat", ..] => &[Arg::Any, Arg::Target, Arg::Objective, FORMATS],
+        ["players", "display", ..] => &[Arg::Choice(&["name", "numberformat"]), Arg::Target, Arg::Objective],
         ["players", ..] => &[Arg::Target, Arg::Objective],
         _ => &[],
     };
@@ -415,7 +590,7 @@ pub fn expected(words: &[&str]) -> Arg {
 }
 
 const USAGE: &str = "Usage: /scoreboard objectives <list|add|remove|setdisplay|modify> … or \
-                     players <list|get|set|add|remove|reset|enable|operation> …";
+                     players <list|get|set|add|remove|reset|enable|operation|display> …";
 
 impl Server {
     // ---- Upkeep -------------------------------------------------------------------------
@@ -432,8 +607,34 @@ impl Server {
 
     /// Tells everyone what has changed.
     pub fn publish_board(&mut self) {
+        for (holder, name) in std::mem::take(&mut self.board.unnamed) {
+            let label = self.label(&holder);
+            if label.is_some() && self.board.score(&holder, &name).is_some() {
+                self.board.decorate(&holder, &name, |extra| extra.label = label);
+            }
+        }
+        if self.board.notes.is_empty() {
+            return;
+        }
         let notes = self.board.take_notes();
         self.send_notes(&notes, |_, informed| informed);
+    }
+
+    /// Name a holder of scores is displayed with. Made-up ones have none.
+    fn label(&mut self, holder: &str) -> Option<Nbt> {
+        if self.players.by_name(holder).is_some() {
+            return Some(self.styled_name(holder).to_nbt());
+        }
+        let id = Uuid::parse(holder)?;
+        let mut label = None;
+        self.everywhere(|server| {
+            if let Some((_, entity)) = server.entities.iter().find(|(_, entity)| entity.uuid == id) {
+                let kind = || Text::translate(&format!("entity.minecraft.{}", server.kind_name(entity)), Vec::new());
+                let given = if let Kind::Mob(mob) = &entity.kind { mob.name.clone() } else { None };
+                label = Some(given.unwrap_or_else(|| kind().to_nbt()));
+            }
+        });
+        label
     }
 
     /// A new player gets everything that is displayed.
@@ -446,34 +647,35 @@ impl Server {
 
     /// Keeps the scores up to date that follow the players on their own.
     pub fn follow_players(&mut self) {
-        if self.board.is_idle() {
+        let wanted = self.board.watched.iter().filter_map(|(criterion, name)| Some((criterion.follows()?, name)));
+        let wanted: Vec<(usize, Arc<str>)> = wanted.map(|(index, name)| (index, name.clone())).collect();
+        if wanted.is_empty() {
             return;
         }
-        for (index, criterion) in LIVE.iter().enumerate() {
-            let names = self.board.following(criterion);
-            if names.is_empty() {
+        let era = self.board.era;
+        for (_, player) in self.players.iter_mut() {
+            let now = [
+                (player.health + player.absorption).ceil() as i32,
+                player.food,
+                player.air,
+                // Only this one takes some effort.
+                if wanted.iter().any(|(index, _)| *index == 3) {
+                    player.armor_points(self.data).0.floor() as i32
+                } else {
+                    0
+                },
+                player.xp_total,
+                player.xp_level,
+            ];
+            let known = std::mem::replace(&mut player.tracked, (era, now));
+            if known == (era, now) {
                 continue;
             }
-            for (_, player) in self.players.iter() {
-                let value = match index {
-                    0 => (player.health + player.absorption).ceil() as i32,
-                    1 => player.food,
-                    2 => player.air,
-                    3 => player.armor_points(self.data).0.floor() as i32,
-                    4 => player.xp_total,
-                    _ => player.xp_level,
-                };
-                names.iter().for_each(|name| self.board.set(player.name(), name, value));
+            for (index, name) in &wanted {
+                if known.0 != era || known.1[*index] != now[*index] {
+                    self.board.set(player.name(), name, now[*index]);
+                }
             }
-        }
-    }
-
-    /// Someone was killed by a player.
-    pub fn count_kill(&mut self, killer: Pid, of_player: bool) {
-        let Some(killer) = self.players.get(killer) else { return };
-        self.board.tally(killer.name(), "totalKillCount");
-        if of_player {
-            self.board.tally(killer.name(), "playerKillCount");
         }
     }
 
@@ -489,21 +691,28 @@ impl Server {
 
     /// Holders of scores for a selector, `*` or any name
     pub fn holders(&mut self, source: &Source, text: &str) -> Result<Vec<String>, String> {
-        let found = match text {
-            "*" => self.board.holders(),
-            _ if text.starts_with('@') => {
-                self.select(source, text)?.into_iter().map(|found| self.holder(found)).collect()
-            }
-            _ => vec![text.to_owned()],
+        self.holders_of(source, &Target::parse(text)?)
+    }
+
+    pub fn holders_of(&mut self, source: &Source, target: &Target<'_>) -> Result<Vec<String>, String> {
+        let found = match target {
+            Target::Name("*") => self.board.holders().into_iter().map(str::to_owned).collect(),
+            Target::Name(name) => vec![(*name).to_owned()],
+            Target::Pick(wanted) => self.pick(source, wanted).into_iter().map(|found| self.holder(found)).collect(),
         };
         if found.is_empty() { Err("Nothing was found".into()) } else { Ok(found) }
     }
 
     /// Exactly one holder
     pub fn single_holder(&mut self, source: &Source, text: &str) -> Result<String, String> {
-        match &self.holders(source, text)?[..] {
-            [one] if text != "*" => Ok(one.clone()),
-            _ => Err(format!("{text} may only stand for a single one here")),
+        self.holder_of(source, &Target::parse(text)?)
+    }
+
+    pub fn holder_of(&mut self, source: &Source, target: &Target<'_>) -> Result<String, String> {
+        let mut found = self.holders_of(source, target)?;
+        match found.pop() {
+            Some(one) if found.is_empty() && *target != Target::Name("*") => Ok(one),
+            _ => Err("Only a single holder is allowed here".into()),
         }
     }
 
@@ -512,7 +721,7 @@ impl Server {
     pub fn cmd_scoreboard(&mut self, from: &mut Source, args: &Args<'_>) -> Result<(), String> {
         match args.words[..] {
             ["objectives", ref rest @ ..] => self.edit_objectives(from, rest, args),
-            ["players", ref rest @ ..] => self.edit_scores(from, rest),
+            ["players", ref rest @ ..] => self.edit_scores(from, rest, args),
             _ => Err(USAGE.into()),
         }
     }
@@ -525,9 +734,8 @@ impl Server {
                 format!("{}: {}", count(names.len(), "objective", "objectives"), names.join(", "))
             }
             ["add", name, criterion, ..] => {
-                if !CRITERIA.contains(&criterion) {
-                    return Err(format!("The criterion `{criterion}` does not exist here"));
-                }
+                let criterion = Criterion::known(criterion)
+                    .ok_or_else(|| format!("The criterion `{criterion}` does not exist here"))?;
                 let title = args.rest(4);
                 let title = if title.is_empty() { Nbt::from(name) } else { read_title(title)? };
                 self.board.add(name, criterion, title)?;
@@ -560,13 +768,26 @@ impl Server {
                 self.board.change(name, |objective| objective.hearts = kind == "hearts")?;
                 format!("{name} is now displayed as {kind}")
             }
+            ["modify", name, "numberformat", ref format @ ..] => {
+                let format = Format::read(format)?;
+                self.outcome = 0;
+                let cleared = format.is_none();
+                self.board.change(name, |objective| objective.format = format)?;
+                format!("{} the number format of {name}", if cleared { "Cleared" } else { "Changed" })
+            }
+            ["modify", name, "displayautoupdate", on @ ("true" | "false")] => {
+                self.outcome = 0;
+                let on = on == "true";
+                self.board.change(name, |objective| objective.named = on)?;
+                format!("Names in {name} are {} updated automatically", if on { "now" } else { "no longer" })
+            }
             _ => return Err(USAGE.into()),
         };
         self.reply(from, answer);
         Ok(())
     }
 
-    fn edit_scores(&mut self, from: &Source, words: &[&str]) -> Result<(), String> {
+    fn edit_scores(&mut self, from: &Source, words: &[&str], args: &Args<'_>) -> Result<(), String> {
         let listed = |holders: &[String]| match holders {
             [one] => one.clone(),
             many => count(many.len(), "holder", "holders"),
@@ -626,7 +847,7 @@ impl Server {
                 format!("Reset {} for {}", name.first().unwrap_or(&"all scores"), listed(&holders))
             }
             ["enable", who, name] => {
-                if self.board.objective(name)?.criterion != "trigger" {
+                if self.board.objective(name)?.criterion != Criterion::Trigger {
                     return Err("Only objectives with the criterion trigger can be enabled".into());
                 }
                 let mut holders = self.holders(from, who)?;
@@ -637,6 +858,28 @@ impl Server {
                 holders.iter().for_each(|holder| self.board.lock(holder, name, false));
                 self.outcome = holders.len() as i32;
                 format!("Enabled the trigger {name} for {}", listed(&holders))
+            }
+            ["display", "name", who, name, ref label @ ..] => {
+                self.board.objective(name)?;
+                let label = if label.is_empty() { None } else { Some(read_title(args.rest(5))?) };
+                let holders = self.holders(from, who)?;
+                for holder in &holders {
+                    self.board.decorate(holder, name, |extra| extra.label.clone_from(&label));
+                }
+                self.outcome = holders.len() as i32;
+                let action = if label.is_some() { "Changed" } else { "Cleared" };
+                format!("{action} the display name of {} in {name}", listed(&holders))
+            }
+            ["display", "numberformat", who, name, ref format @ ..] => {
+                self.board.objective(name)?;
+                let format = Format::read(format)?;
+                let holders = self.holders(from, who)?;
+                for holder in &holders {
+                    self.board.decorate(holder, name, |extra| extra.format.clone_from(&format));
+                }
+                self.outcome = holders.len() as i32;
+                let action = if format.is_some() { "Changed" } else { "Cleared" };
+                format!("{action} the number format of {} in {name}", listed(&holders))
             }
             ["operation", who, name, operation, whose, other] => {
                 self.board.writable(name)?;
@@ -672,7 +915,7 @@ impl Server {
     pub fn cmd_trigger(&mut self, from: &mut Source, args: &Args<'_>) -> Result<(), String> {
         let pid = self.caller(from).ok_or("Only players can do that")?;
         let name = args.get(0).ok_or("Usage: /trigger <objective> [add|set <value>]")?;
-        if self.board.objective(name)?.criterion != "trigger" {
+        if self.board.objective(name)?.criterion != Criterion::Trigger {
             return Err(format!("{name} is not a trigger"));
         }
         let holder = self.players[pid].name().to_owned();
@@ -773,8 +1016,8 @@ mod tests {
 
     fn board() -> Board {
         let mut board = Board::default();
-        board.add("kills", "playerKillCount", "Kills".into()).unwrap();
-        board.add("coins", "dummy", "Coins".into()).unwrap();
+        board.add("kills", Criterion::PlayerKills, "Kills".into()).unwrap();
+        board.add("coins", Criterion::Dummy, "Coins".into()).unwrap();
         board
     }
 
@@ -796,12 +1039,18 @@ mod tests {
         assert!(board.take_notes().is_empty() && board.overview().is_empty());
         board.show(1, Some("kills")).unwrap();
         let notes = board.take_notes();
-        assert!(matches!(&notes[..], [Note::Added(..), Note::Score(_, _, 2), Note::Shown(1, Some(_))]), "{notes:?}");
-        assert_eq!(board.overview(), notes);
-        board.tally("Anna", "playerKillCount");
+        assert!(
+            matches!(&notes[..], [Note::Added(..), Note::Score { value: 2, .. }, Note::Shown(1, Some(_))]),
+            "{notes:?}"
+        );
+        assert_eq!(format!("{:?}", board.overview()), format!("{notes:?}").replace("shown: 0", "shown: 1"));
+        board.tally("Anna", Criterion::PlayerKills, 1);
         board.set("Anna", "kills", 3);
         board.set("Anna", "coins", 5);
-        assert_eq!(board.take_notes(), [Note::Score("Anna".into(), "kills".into(), 3)]);
+        assert_eq!(
+            board.take_notes(),
+            [Note::Score { holder: "Anna".into(), objective: "kills".into(), value: 3, label: None, format: None }]
+        );
         // In two places at once, it stays known until it is gone from both.
         board.show(0, Some("kills")).unwrap();
         board.show(1, Some("coins")).unwrap();
@@ -823,7 +1072,9 @@ mod tests {
         board.lock("Ben", "kills", false);
         board.show(2, Some("coins")).unwrap();
         let team = Nbt::from(vec![Nbt::from(Compound::new().with("Name", "red"))]);
-        let saved = board.save().with("Teams", team);
+        // Missing values of a team are added.
+        let saved = Board::load(&board.save().with("Teams", team)).save();
+        assert_eq!(saved.list("Teams").map(<[Nbt]>::len), Some(1));
         let back = Board::load(&saved);
         assert_eq!(back.save(), saved);
         assert_eq!(

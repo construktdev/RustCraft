@@ -6,7 +6,9 @@ use rc_data::{BlockSet, GameData, state_flags};
 use rc_protocol::BlockPos;
 use rc_world::ChunkPos;
 use rc_world::worldgen::Temperatures;
+use rustc_hash::FxHashMap;
 
+use crate::fire::Tinder;
 use crate::inventory::Kind;
 use crate::support::{Grounds, Scene, Support, gaze};
 use crate::world::World;
@@ -86,6 +88,10 @@ pub enum Usage {
     Bench(Kind),
     Lectern,
     Cauldron,
+    Campfire,
+    /// Flower pot, empty or not
+    Pot,
+    Hive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,6 +185,14 @@ pub struct Tables {
     /// The same in the End
     pub eternal_end: BlockSet,
     pub climate: Temperatures,
+    tinder: Vec<Tinder>,
+    /// Flowers bees look for, and plants their nectar helps along
+    pub blossoms: BlockSet,
+    pub nectar: BlockSet,
+    /// Sponge, dry and wet
+    pub sponges: [u16; 2],
+    /// Plants and the flower pot each of them goes into
+    pub potted: FxHashMap<u16, u16>,
 }
 
 /// Name of the block an axe leaves behind. Not every one of them exists.
@@ -240,6 +254,11 @@ impl Tables {
             eternal: set("infiniburn_overworld"),
             eternal_end: set("infiniburn_end"),
             climate: Temperatures::new(&data.worldgen).expect("complete biomes in the data file"),
+            tinder: crate::fire::tinder(data),
+            potted: potted(data),
+            blossoms: set("bee_attractive"),
+            nectar: set("bee_growables"),
+            sponges: ["sponge", "wet_sponge"].map(|name| data.block_id(name).unwrap_or(0)),
         }
     }
 
@@ -247,6 +266,26 @@ impl Tables {
     pub fn of(&self, data: &GameData, state: u16) -> &Traits {
         &self.traits[usize::from(data.block_of[usize::from(state)])]
     }
+
+    pub fn tinder(&self, data: &GameData, state: u16) -> Tinder {
+        self.tinder[usize::from(data.block_of[usize::from(state)])]
+    }
+
+    /// The plant in this flower pot
+    pub fn plant_in(&self, pot: u16) -> Option<u16> {
+        self.potted.iter().find(|(_, full)| **full == pot).map(|(plant, _)| *plant)
+    }
+}
+
+/// Every plant that fits into a flower pot
+fn potted(data: &GameData) -> FxHashMap<u16, u16> {
+    let pots = data.blocks.iter().zip(0u16..).filter_map(|(block, id)| {
+        let plant = block.short_name().strip_prefix("potted_")?;
+        // Azaleas go by another name in the pot.
+        let plant = if plant.ends_with("azalea_bush") { plant.trim_end_matches("_bush") } else { plant };
+        Some((data.block_id(plant)?, id))
+    });
+    pots.collect()
 }
 
 fn classify(data: &GameData, grounds: &mut Grounds) -> Vec<Traits> {
@@ -308,6 +347,9 @@ fn classify(data: &GameData, grounds: &mut Grounds) -> Vec<Traits> {
                 "crafter" => Usage::Container,
                 _ if rc_world::chunk::container_size(name).is_some() => Usage::Container,
                 "respawn_anchor" => Usage::Anchor,
+                "campfire" | "soul_campfire" => Usage::Campfire,
+                "beehive" | "bee_nest" => Usage::Hive,
+                _ if name == "flower_pot" || name.starts_with("potted_") => Usage::Pot,
                 _ if pair == Pair::Bed => Usage::Bed,
                 _ if name.ends_with("_sign") => Usage::Sign,
                 _ if block.has("candles") => Usage::Candle,
@@ -450,6 +492,9 @@ impl World {
             }
             if tables.of(data, state).waterloggable {
                 state = data.with(state, "waterlogged", if still(old) { "true" } else { "false" });
+            }
+            if tables.of(data, state).usage == Usage::Campfire && still(old) {
+                state = data.with(state, "lit", "false");
             }
             state = data.with(state, "persistent", "true");
             let mut parts = vec![(pos, state)];
@@ -717,6 +762,11 @@ impl World {
                     let above = data.block(self.block(pos.offset(0, 1, 0))).short_name();
                     let snowy = matches!(above, "snow" | "snow_block" | "powder_snow");
                     return data.with(state, "snowy", if snowy { "true" } else { "false" });
+                }
+                if data.block(state).has("signal_fire") {
+                    // Hay below makes the smoke rise higher.
+                    let hay = data.block(self.block(step(pos, 0))).short_name() == "hay_block";
+                    return data.with(state, "signal_fire", if hay { "true" } else { "false" });
                 }
                 self.scene(tables, |scene| scene.grown(pos, state))
             }

@@ -866,7 +866,7 @@ impl Server {
             self.tracker.emit(entity.cell, &packets::entity_event(entity.id, 3));
             self.set_phase(drake, Phase::Dying);
             if let Some(pid) = player {
-                self.count_kill(pid, false);
+                self.count_kill(pid, &entity.uuid.to_string(), false, mob.species.kind);
             }
         }
         if sits {

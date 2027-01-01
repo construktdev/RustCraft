@@ -11,6 +11,8 @@ use rc_data::{GameData, Rng, data};
 use rc_protocol::buf::{DecodeError, Result};
 use rc_protocol::{Compound, Nbt, Reader, Text, Write};
 
+use crate::chunk::Lodger;
+
 /// The server does not accept more components per stack.
 const MAX_COMPONENTS: usize = 128;
 /// A box full of written books is large.
@@ -97,6 +99,7 @@ struct Ids {
     map_goals: i32,
     map_change: i32,
     charged: i32,
+    bundle: i32,
     contents: i32,
     rocket: i32,
     star: i32,
@@ -104,6 +107,8 @@ struct Ids {
     shards: i32,
     base_color: i32,
     painting: i32,
+    bees: i32,
+    block_state: i32,
 }
 
 fn ids() -> &'static Ids {
@@ -132,6 +137,7 @@ fn ids() -> &'static Ids {
             map_goals: id("minecraft:map_decorations"),
             map_change: id("minecraft:map_post_processing"),
             charged: id("minecraft:charged_projectiles"),
+            bundle: id("minecraft:bundle_contents"),
             contents: id("minecraft:container"),
             rocket: id("minecraft:fireworks"),
             star: id("minecraft:firework_explosion"),
@@ -139,6 +145,8 @@ fn ids() -> &'static Ids {
             shards: id("minecraft:pot_decorations"),
             base_color: id("minecraft:base_color"),
             painting: id("minecraft:painting/variant"),
+            bees: id("minecraft:bees"),
+            block_state: id("minecraft:block_state"),
         }
     })
 }
@@ -172,6 +180,7 @@ fn readable() -> &'static [(i32, &'static str, Form)] {
             ("minecraft:map_id", Form::Number),
             ("minecraft:container", Form::Items),
             // Not text, but likewise a tag in both forms
+            ("minecraft:custom_data", Form::Text),
             ("minecraft:map_decorations", Form::Text),
         ]
         .into_iter()
@@ -274,6 +283,69 @@ impl Form {
             }
         }
         Some(out)
+    }
+}
+
+/// Components an item has without anyone having given them to it
+fn inherent(item: &rc_data::Item, component: &str) -> bool {
+    let name = item.short_name();
+    match component {
+        "attack_animation"
+        | "attribute_modifiers"
+        | "break_sound"
+        | "enchantments"
+        | "interact_animation"
+        | "item_model"
+        | "item_name"
+        | "lore"
+        | "max_stack_size"
+        | "rarity"
+        | "repair_cost"
+        | "tooltip_display"
+        | "use_effects" => true,
+        "damage" | "max_damage" => item.max_damage > 0,
+        "cooking_fuel" => item.fuel > 0,
+        "brewing_fuel" => item.brew_fuel > 0,
+        "compostable" => item.compost > 0.0,
+        "equippable" => item.equip.is_some(),
+        "enchantable" => item.enchantable > 0,
+        "repairable" => !item.mended_by.is_empty(),
+        "food" => item.food.is_some(),
+        "consumable" => item.consume_seconds > 0.0,
+        "tool" => item.tool.is_some(),
+        "weapon" => item.tool.is_some() || item.spear.is_some() || name == "trident" || name == "mace",
+        "kinetic_weapon" | "piercing_weapon" | "attack_range" => item.spear.is_some(),
+        "jukebox_playable" => item.song.is_some(),
+        "dye" => item.dye.is_some(),
+        "provides_trim_material" => item.trim_material.is_some(),
+        "provides_banner_patterns" => !item.patterns.is_empty(),
+        "use_remainder" => item.remainder > 0 && item.consume_seconds > 0.0,
+        "use_cooldown" => item.cooldown > 0,
+        "banner_patterns" => name.ends_with("_banner") || name == "shield",
+        "bundle_contents" => name.ends_with("bundle"),
+        "container" => item.block.is_some_and(|block| {
+            let block = data().blocks[usize::from(block)].short_name();
+            crate::chunk::container_size(block).is_some()
+                || block.ends_with("shulker_box")
+                || block.ends_with("shelf")
+                || crate::chunk::is_furnace(block)
+                || matches!(block, "brewing_stand" | "crafter" | "campfire" | "soul_campfire")
+        }),
+        "potion_contents" => matches!(name, "potion" | "splash_potion" | "lingering_potion" | "tipped_arrow"),
+        "entity_data" => name.ends_with("spawn_egg"),
+        "stored_enchantments" => name == "enchanted_book",
+        "charged_projectiles" => name == "crossbow",
+        "fireworks" => name == "firework_rocket",
+        "glider" => name == "elytra",
+        "death_protection" => name == "totem_of_undying",
+        "blocks_attacks" => name == "shield",
+        "instrument" => name == "goat_horn",
+        "writable_book_content" => name == "writable_book",
+        "suspicious_stew_effects" => name == "suspicious_stew",
+        "ominous_bottle_amplifier" => name == "ominous_bottle",
+        "pot_decorations" => name == "decorated_pot",
+        "bees" => matches!(name, "beehive" | "bee_nest"),
+        _ => false,
     }
 }
 
@@ -505,7 +577,21 @@ impl ItemStack {
 
     /// Enchantments as ID and level, those stored in books too
     pub fn magic(&self) -> Vec<(i32, i32)> {
-        let Some(raw) = self.component(self.magic_slot()) else { return Vec::new() };
+        self.levels(self.magic_slot())
+    }
+
+    /// Only those that act on the item itself
+    pub fn magic_on(&self) -> Vec<(i32, i32)> {
+        self.levels(ids().enchantments)
+    }
+
+    /// Only those kept in a book
+    pub fn stored(&self) -> Vec<(i32, i32)> {
+        self.levels(ids().stored)
+    }
+
+    fn levels(&self, slot: i32) -> Vec<(i32, i32)> {
+        let Some(raw) = self.component(slot) else { return Vec::new() };
         let mut r = Reader::new(raw);
         let count = r.varint().unwrap_or(0).clamp(0, 256);
         (0..count).map_while(|_| Some((r.varint().ok()?, r.varint().ok()?))).collect()
@@ -712,7 +798,16 @@ impl ItemStack {
 
     /// What a crossbow is loaded with
     pub fn charged(&self) -> Vec<Self> {
-        let Some(raw) = self.component(ids().charged) else { return Vec::new() };
+        self.listed(ids().charged)
+    }
+
+    /// Items in a bundle
+    pub fn bundled(&self) -> Vec<Self> {
+        self.listed(ids().bundle)
+    }
+
+    fn listed(&self, slot: i32) -> Vec<Self> {
+        let Some(raw) = self.component(slot) else { return Vec::new() };
         let mut r = Reader::new(raw);
         let count = r.len(MAX_COMPONENTS).unwrap_or(0);
         let mut out = Vec::with_capacity(count);
@@ -815,6 +910,53 @@ impl ItemStack {
             name.write_network(&mut out);
             self.set_component(ids().custom_name, Some(out));
         }
+    }
+
+    /// Bees in a hive someone carries along
+    pub fn bees(&self) -> Vec<Lodger> {
+        let read = |raw: &[u8]| {
+            let mut r = Reader::new(raw);
+            let count = r.len(MAX_COMPONENTS).ok()?;
+            let bee = |r: &mut Reader<'_>| {
+                let kind = data().registry_name("minecraft:entity_type", r.varint().ok()?)?;
+                let Some(Nbt::Compound(mut bee)) = Nbt::read_network(r).ok()? else { return None };
+                bee.put("id", kind);
+                Some(Lodger { bee, ticks: r.varint().ok()?, stay: r.varint().ok()? })
+            };
+            (0..count).map(|_| bee(&mut r)).collect::<Option<Vec<_>>>()
+        };
+        self.component(ids().bees).and_then(read).unwrap_or_default()
+    }
+
+    pub fn set_bees(&mut self, bees: &[Lodger]) {
+        let Some(kind) = data().registry_id("minecraft:entity_type", "minecraft:bee") else { return };
+        let mut out = Vec::new();
+        out.varint(bees.len() as i32);
+        for lodger in bees {
+            out.varint(kind);
+            let mut bee = lodger.bee.clone();
+            bee.0.retain(|(key, _)| key != "id");
+            Nbt::Compound(bee).write_network(&mut out);
+            out.varint(lodger.ticks);
+            out.varint(lodger.stay);
+        }
+        self.set_component(ids().bees, Some(out));
+    }
+
+    /// Property of the block this item was, such as the honey in a hive
+    pub fn block_prop(&self, name: &str) -> Option<String> {
+        let mut r = Reader::new(self.component(ids().block_state)?);
+        let count = r.len(MAX_COMPONENTS).ok()?;
+        let props = (0..count).map_while(|_| Some((r.string(64).ok()?, r.string(64).ok()?)));
+        props.into_iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+    }
+
+    pub fn set_block_prop(&mut self, name: &str, value: &str) {
+        let mut out = Vec::new();
+        out.varint(1);
+        out.string(name);
+        out.string(value);
+        self.set_component(ids().block_state, Some(out));
     }
 
     /// Background of a decorated shield
@@ -1042,6 +1184,39 @@ impl ItemStack {
         components.remove.iter().for_each(|id| raw.varint(*id));
         out.put("rustcraft_components", Compound::new().with("version", game.data_version).with("raw", raw));
         out
+    }
+
+    /// Does it have this component, by itself or from its kind?
+    pub fn carries(&self, component: i32) -> bool {
+        if let Some(own) = &self.components {
+            if own.add.iter().any(|(id, _)| *id == component) {
+                return true;
+            }
+            if own.remove.contains(&component) {
+                return false;
+            }
+        }
+        let name = data().registry_name("minecraft:data_component_type", component).map_or("", rc_data::short);
+        inherent(data().item(self.id), name)
+    }
+
+    /// Value of a component in the common notation. `None` also if the server cannot write it down.
+    pub fn trait_value(&self, component: i32) -> Option<Nbt> {
+        if let Some(raw) = self.component(component) {
+            return readable().iter().find(|(id, ..)| *id == component).and_then(|(.., form)| form.decode(raw));
+        }
+        if !self.carries(component) {
+            return None;
+        }
+        let item = data().item(self.id);
+        Some(match rc_data::short(data().registry_name("minecraft:data_component_type", component)?) {
+            "max_stack_size" => Nbt::Int(i32::from(item.max_stack)),
+            "max_damage" => Nbt::Int(item.max_damage),
+            "damage" | "repair_cost" => Nbt::Int(0),
+            "enchantments" | "stored_enchantments" | "potion_contents" => Nbt::Compound(Compound::new()),
+            "lore" | "container" | "bundle_contents" | "charged_projectiles" => Nbt::List(Vec::new()),
+            _ => return None,
+        })
     }
 
     pub fn from_nbt(tag: &Compound) -> Self {

@@ -2,6 +2,7 @@
 //!
 //! Without game data (`rustcraft setup`) these tests are skipped.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -1847,6 +1848,8 @@ async fn hoppers_feed_machines() {
         admin.run("setblock 9 -60 9 air").map_err(|e| e.to_string())?;
         admin.run("setblock 9 -60 9 lever[face=floor,facing=north,powered=true]").map_err(|e| e.to_string())?;
         watch.sees(&mut anna, beyond, "air").await?;
+        // The fire charge must not burn the target down.
+        admin.run("gamerule fire_spread_radius_around_player 0").map_err(|e| e.to_string())?;
         for shot in ["arrow", "snowball", "fire_charge", "wind_charge"] {
             admin.run("setblock 12 -60 8 target").map_err(|e| e.to_string())?;
             load(&mut anna, &mut watch, shot).await?;
@@ -2897,7 +2900,8 @@ async fn commands_run_elsewhere_and_under_conditions() {
             ("execute if dimension overworld", "Test passed"),
             ("execute if entity @a", "Test passed, count: 1"),
             ("execute as Anna run nonsense", "Unknown command"),
-            ("execute if data a b", "not supported"),
+            ("execute if data a b", "does not fit"),
+            ("execute if block 8 -57 8", "Something is missing"),
         ] {
             answers(line, wanted)?;
         }
@@ -2953,6 +2957,201 @@ async fn commands_run_elsewhere_and_under_conditions() {
     check(run.await);
 }
 
+/// Writes a file of a data pack.
+fn pack(server: &Running, path: &str, text: &str) {
+    let path = server.dir.join("world/datapacks/test").join(path);
+    std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+    std::fs::write(path, text).expect("write");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_look_into_data_and_run_functions() {
+    let Some((data, path)) = data() else { return };
+    let options = "gamemode=creative\ndifficulty=peaceful";
+    let server = Running::start(&path, "functions", options, "");
+    pack(&server, "pack.mcmeta", r#"{"pack":{"description":"Test","min_format":100,"max_format":100}}"#);
+    for (name, text) in [
+        ("five", "scoreboard players add runs n 1\nreturn 5\nscoreboard players add runs n 100"),
+        ("zero", "return 0"),
+        ("fail", "return fail"),
+        ("nothing", "# only a comment\nscoreboard players add runs n 1"),
+        ("first", "execute as @a run return 7\nreturn 8"),
+        ("nested", "nonsense\nreturn run function t:five"),
+        ("void", "return run function t:nothing"),
+        ("macro", "$scoreboard players set $(who) n $(value)"),
+        ("count", "scoreboard players add loop n 1\nexecute if score loop n matches ..4999 run function t:count"),
+        ("forever", "function t:forever"),
+        ("deep", "scoreboard players add deep n 1\nfunction t:deep\nscoreboard players add back n 1"),
+        ("op", "op Anna"),
+    ] {
+        pack(&server, &format!("data/t/function/{name}.mcfunction"), text);
+    }
+    pack(&server, "data/t/tags/function/both.json", r#"{"values":["t:nothing","t:five"]}"#);
+    pack(&server, "data/t/tags/function/empty.json", r#"{"values":[]}"#);
+    pack(
+        &server,
+        "data/t/predicate/stand.json",
+        r#"{"condition":"minecraft:entity_properties","entity":"this",
+        "predicate":{"minecraft:entity_type":"minecraft:armor_stand","minecraft:location":{"position":{"x":{"max":5}}}}}"#,
+    );
+    pack(&server, "data/t/predicate/broken.json", r#"{"condition":"minecraft:nonsense"}"#);
+    let ask = |rcon: &mut Rcon, line: &str, wanted: &str| {
+        let answer = rcon.run(line).map_err(|e| e.to_string())?;
+        if answer.contains(wanted) { Ok(()) } else { Err(format!("{line}: `{answer}` instead of `{wanted}`")) }
+    };
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let mut wrong = Vec::new();
+        for (line, wanted) in [
+            ("reload", "Reloaded"),
+            ("scoreboard objectives add n dummy", "Created"),
+            ("tp Anna 8.5 -60 8.5", "Teleported"),
+            // Items and slots
+            ("give Anna stick 5", "Gave"),
+            ("give Anna oak_log 3", "Gave"),
+            ("execute if items entity Anna container.* stick", "count: 5"),
+            ("execute if items entity Anna hotbar.* *", "count: 8"),
+            ("execute if items entity Anna hotbar.* #minecraft:logs[count~{min:3}]", "count: 3"),
+            ("execute if items entity Anna hotbar.* #logs[count~{min:4}]", "Test failed"),
+            ("execute unless items entity Anna armor.* *", "Test passed"),
+            ("execute if items entity @e[type=pig] armor.* *", "Nothing was found"),
+            ("execute store result score sticks n if items entity Anna container.* stick", "count: 5"),
+            ("scoreboard players get sticks n", "has 5"),
+            ("execute if slots entity Anna hotbar.*", "count: 9"),
+            ("execute if slots entity Anna horse.14", "Test failed"),
+            ("setblock 3 -60 3 chest", "Placed"),
+            ("execute if slots block 3 -60 3 container.*", "count: 27"),
+            ("execute if items block 3 -60 3 container.* *", "Test failed"),
+            // Data
+            ("execute if data block 3 -60 3 id", "count: 1"),
+            ("execute if data block 3 -60 3 nothing", "Test failed"),
+            ("execute if data block 3 -60 4 id", ""),
+            ("execute if data entity Anna SelectedItem{id:\"minecraft:stick\"}", "count: 1"),
+            ("execute if data entity Anna Inventory[]", "count: 2"),
+            ("execute if data entity @e[type=pig] Pos", "Nothing was found"),
+            ("summon armor_stand 2 -60 2", "Summoned"),
+            ("summon armor_stand 9 -60 2", "Summoned"),
+            ("scoreboard players set up n 7", "7"),
+            (
+                "execute store result entity @n[type=armor_stand,x=2,y=-60,z=2] Pos[1] double -8 run scoreboard players get up n",
+                "has 7",
+            ),
+            ("execute if entity @e[type=armor_stand,x=2,y=-56,z=2,distance=..1]", "count: 1"),
+            ("execute store result entity @e[type=armor_stand] Pos[1] double 1 run seed", "Only a single"),
+            ("execute if data storage t:s a", "Test failed"),
+            ("execute store result storage t:s a.b int 2 run scoreboard players get up n", "has 7"),
+            ("execute if data storage t:s a{b:14}", "count: 1"),
+            ("execute store success storage t:s \"odd name\" byte 1 if entity @a", "count: 1"),
+            ("execute if data storage t:s \"odd name\"", "count: 1"),
+            ("execute store result bossbar t:bar value run seed", "No bossbar exists"),
+            // Predicates
+            ("execute as @e if predicate t:stand", "Test passed"),
+            ("execute if entity @e[predicate=t:stand]", "count: 1"),
+            ("execute if entity @e[type=armor_stand,predicate=!t:stand]", "count: 1"),
+            ("execute if predicate t:broken", "Unknown predicate"),
+            (
+                "execute if predicate {type: int_value_check, value: {type: score, target: {type: fixed, name: up}, score: n}, test: 7}",
+                "Test passed",
+            ),
+            (
+                "execute as Anna if predicate {type:entity_properties,entity:this,predicate:{\"type_specific/player\":{gamemode:[creative]}}}",
+                "Test passed",
+            ),
+            (
+                "execute positioned 8 -61 8 if predicate {type:location_check,offsetY:-1,predicate:{block:{blocks:dirt}}}",
+                "Test passed",
+            ),
+            ("execute if predicate {type:nonsense}", "not supported"),
+            // Selectors
+            ("execute if entity @e[type=armor_stand,nbt={Pos:[9.0d]}]", ""),
+            ("execute if entity @a[nbt={Inventory:[{id:\"minecraft:stick\"}]}]", "count: 1"),
+            ("team add red", ""),
+            ("team join red Anna", "Anna"),
+            ("execute if entity @a[team=red]", "count: 1"),
+            ("execute if entity @a[team=]", "Test failed"),
+            // Functions
+            ("function t:five", "returned 5"),
+            ("scoreboard players get runs n", "has 1"),
+            ("function t:nothing", "Ran the function"),
+            ("function t:fail", "failed"),
+            ("function t:nowhere", "Unknown function"),
+            ("function t:first", "returned 7"),
+            ("function t:nested", "returned 5"),
+            ("function t:void", "failed"),
+            ("function t:macro", "needs values"),
+            ("function t:macro {who: filled, value: 12b}", "Ran"),
+            ("scoreboard players get filled n", "has 12"),
+            ("function t:macro {who: filled}", "missing"),
+            ("function t:macro with storage t:s a", "missing"),
+            ("execute if function t:five run say yes", ""),
+            ("scoreboard players set result n -1", "-1"),
+            ("execute if function t:five store success score result n run seed", "Seed"),
+            ("scoreboard players get result n", "has 1"),
+            ("scoreboard players set result n -1", "-1"),
+            ("execute unless function t:five run scoreboard players set result n 3", ""),
+            ("execute if function t:zero run scoreboard players set result n 3", ""),
+            ("execute if function t:nothing run scoreboard players set result n 3", ""),
+            ("execute if function #t:empty run scoreboard players set result n 3", ""),
+            ("execute unless function #t:empty run scoreboard players set result n 3", ""),
+            ("scoreboard players get result n", "has -1"),
+            ("execute unless function t:nothing run scoreboard players set result n 4", "4"),
+            ("execute if function #t:both run scoreboard players set result n 5", "5"),
+            ("execute store result score result n run function t:five", "returned 5"),
+            ("scoreboard players get result n", "has 5"),
+            // Without a result nothing is stored.
+            ("execute store result score result n run function t:nothing", "Ran"),
+            ("scoreboard players get result n", "has 5"),
+            ("execute if function t:five", "missing after the function"),
+            ("function t:count", "Ran"),
+            ("scoreboard players get loop n", "has 5000"),
+            ("function t:forever", "Ran"),
+            ("function t:deep", "Ran"),
+            ("execute if score deep n matches 50..", "Test passed"),
+            ("execute if score back n = deep n", "Test passed"),
+            ("function t:op", "Ran"),
+            // Stopwatches
+            ("stopwatch create t:w", "Started"),
+            ("stopwatch create t:w", "already exists"),
+            ("execute if stopwatch t:w ..60", "Test passed"),
+            ("execute if stopwatch t:w 60..", "Test failed"),
+            ("execute unless stopwatch t:x 1", "does not exist"),
+            ("stopwatch query t:w 1000", "seconds"),
+        ] {
+            wrong.extend(ask(&mut rcon, line, wanted).err());
+        }
+        if !wrong.is_empty() {
+            return Err(wrong.join("\n"));
+        }
+        // Functions may do less than the console.
+        anna.command("op Ben").await?;
+        hears(&mut anna, "do not have permission").await?;
+
+        // Whoever was hit knows by whom.
+        ask(&mut rcon, "gamemode survival Anna", "survival")?;
+        ask(&mut rcon, "execute as Anna on attacker run seed", "")?;
+        let mut ben = server.join(data, "Ben").await?;
+        ask(&mut rcon, "tp Ben 8.5 -60 9.5", "Teleported")?;
+        meets(&mut ben, "player").await?;
+        let id = anna.entity;
+        ben.send(PlayIn::Attack, |out| out.varint(id)).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ask(&mut rcon, "execute as Anna on attacker if entity @s[name=Ben]", "count: 1")
+    };
+    check(run.await);
+    drop(rcon);
+    let server = server.restart();
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    for (line, wanted) in [
+        ("execute if data storage t:s a{b:14}", "count: 1"),
+        ("execute if stopwatch t:w 0.1..60", "Test passed"),
+        ("function t:five", "returned 5"),
+        ("scoreboard players get loop n", "has 5000"),
+    ] {
+        check(ask(&mut rcon, line, wanted));
+    }
+}
+
 /// Waits until a client shows this score.
 async fn scores(client: &mut Client, holder: &str, objective: &str, value: i32) -> Outcome {
     let packet = client.data.packets.play_out.set_score;
@@ -2998,7 +3197,8 @@ async fn scores_and_tags_work_and_survive_a_restart() {
         // Display
         asks("scoreboard objectives add coins dummy &6Many coins", "Created")?;
         asks("scoreboard objectives add coins dummy", "already is an objective")?;
-        asks("scoreboard objectives add mined minecraft.mined:minecraft.stone", "does not exist here")?;
+        asks("scoreboard objectives add mined minecraft.mined:minecraft.stone", "Created")?;
+        asks("scoreboard objectives add odd minecraft.mined:minecraft.nothing", "does not exist here")?;
         asks("scoreboard players set Anna coins 5", "Anna now has 5")?;
         asks("scoreboard objectives setdisplay sidebar coins", "now displayed in sidebar")?;
         anna.until("objective", |c, id| {
@@ -3154,6 +3354,161 @@ async fn visit_island(rcon: &mut Rcon, client: &mut Client) -> Result<i32, Strin
         }
     }
     Err("no podium".to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_change_data_and_show_bars() {
+    /// Action and content of the next change to a bar
+    async fn next(client: &mut Client, data: &GameData, action: u8) -> Result<Vec<u8>, String> {
+        client.until("bar", |_, id| id == data.packets.play_out.boss_event).await?;
+        let body = client.body()[16..].to_vec();
+        if body[0] == action { Ok(body[1..].to_vec()) } else { Err(format!("{} instead of {action}", body[0])) }
+    }
+    fn ask(rcon: &mut Rcon, line: &str, wanted: &str) -> Result<(), String> {
+        let answer = rcon.run(line).map_err(|e| e.to_string())?;
+        if answer.contains(wanted) { Ok(()) } else { Err(format!("{line}: `{answer}` instead of `{wanted}`")) }
+    }
+    let Some((data, path)) = data() else { return };
+    let options = "gamemode=creative\ndifficulty=peaceful";
+    let server = Running::start(&path, "changes", options, "[chat]\nboss-bar = \"\"");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let mut wrong = Vec::new();
+        for (line, wanted) in [
+            ("scoreboard objectives add n dummy", "Created"),
+            ("tp Anna 8.5 -60 8.5", "Teleported"),
+            // Storage
+            ("data get storage t:s", "{}"),
+            ("data merge storage t:s {a:{b:1},list:[1,2],text:\"hello world\"}", "Changed"),
+            ("data merge storage t:s {a:{b:1}}", "Nothing changed"),
+            ("data get storage t:s a", "{b:1}"),
+            ("data get storage t:s a.b 2.5", "2"),
+            ("data get storage t:s text 2", "not a number"),
+            ("data get storage t:s list[]", "several"),
+            ("data get storage t:s nothing", "nothing under"),
+            ("execute store result score size n run data get storage t:s text", "hello world"),
+            ("scoreboard players get size n", "has 11"),
+            ("data modify storage t:s list append value 5", "Changed"),
+            ("data modify storage t:s list prepend from storage t:s a.b", "Changed"),
+            ("data modify storage t:s list insert 1 value {k: \"v w\"}", "Changed"),
+            ("data get storage t:s list", "[1,{k:\"v w\"},1,2,5]"),
+            ("data modify storage t:s list insert 9 value 1", "no place 9"),
+            ("data modify storage t:s text append value 1", "not a list"),
+            ("data modify storage t:s part set string storage t:s text -5", "Changed"),
+            ("data modify storage t:s part set string storage t:s text 6 11", "Nothing changed"),
+            ("data get storage t:s part", "world"),
+            ("data modify storage t:s part set string storage t:s text 0 99", "no part"),
+            ("data modify storage t:s a merge value {c:2}", "Changed"),
+            ("data modify storage t:s a merge value 3", "not in braces"),
+            ("data modify storage t:s sum set compute default integer {type:add,inputs:[2,3]}", "Changed"),
+            ("data get storage t:s sum", "5"),
+            ("data modify storage t:s copy set from storage t:s", "Changed"),
+            ("data get storage t:s copy.a", "{b:1,c:2}"),
+            ("data remove storage t:s copy", "Changed"),
+            ("data remove storage t:s copy", "Nothing changed"),
+            ("data modify storage t:s list", "Usage"),
+            // Blocks
+            ("setblock 3 -60 3 chest", "Placed"),
+            ("data get block 3 -60 4", "no data"),
+            ("data merge block 3 -60 3 {Items:[{Slot:0b,id:\"minecraft:stick\",count:3}]}", "Changed"),
+            ("execute if items block 3 -60 3 container.0 stick", "count: 3"),
+            ("data modify block 3 -60 3 Items append value {Slot:5b,id:\"minecraft:dirt\",count:1}", "Changed"),
+            ("execute if items block 3 -60 3 container.* *", "count: 4"),
+            ("data remove block 3 -60 3 Items[{Slot:0b}]", "Changed"),
+            ("execute if items block 3 -60 3 container.* *", "count: 1"),
+            ("data merge block 3 -60 3 {Nonsense:1}", "Nothing changed"),
+            // Entities
+            ("summon cow 5 -60 5", "Summoned"),
+            ("data get entity @n[type=cow] Health", "10"),
+            ("data merge entity @n[type=cow] {Health:4f,CustomName:\"Berta\",Tags:[\"x\"]}", "Changed"),
+            ("execute if entity @e[type=cow,tag=x,name=Berta,nbt={Health:4f}]", "count: 1"),
+            ("data modify entity @n[type=cow] Tags append value y", "Changed"),
+            ("execute if entity @e[type=cow,tag=x,tag=y]", "count: 1"),
+            ("data modify entity @n[type=cow] Pos[0] set value 6.5d", "Changed"),
+            ("data get entity @n[type=cow] Pos[0]", "6.5"),
+            ("data remove entity @n[type=cow] CustomName", "Changed"),
+            ("execute if entity @e[type=cow,name=Berta]", "Test failed"),
+            (
+                "data modify entity @n[type=cow] equipment.mainhand set value {id:\"minecraft:stick\",count:1}",
+                "Changed",
+            ),
+            ("execute if items entity @n[type=cow] weapon.mainhand stick", "count: 1"),
+            ("data merge entity @n[type=cow] {Nonsense:1}", "Nothing changed"),
+            ("data merge entity Anna {Health:1f}", "cannot be changed"),
+            ("data get entity Anna foodLevel", "20"),
+            ("data get entity @e[type=pig]", "Nothing was found"),
+            ("data modify storage t:s where set from entity Anna Pos[1]", "Changed"),
+            ("data get storage t:s where", "-60"),
+            // Bars
+            ("bossbar list", "no bars"),
+            ("bossbar add t:bar {text:\"Big Boss\"}", "[Big Boss]"),
+            ("bossbar add t:bar Again", "already exists"),
+            ("bossbar add t:BAR Again", "not a valid ID"),
+            ("bossbar list", "1 bar: t:bar"),
+            ("bossbar get t:bar max", "100"),
+            ("bossbar get t:nothing max", "No bossbar exists"),
+            ("bossbar get t:bar players", "0 players"),
+            ("bossbar set t:bar max 0", "at least 1"),
+            ("bossbar set t:bar value 0", "Nothing changed"),
+            ("bossbar set t:bar color green", "Set color"),
+            ("bossbar set t:bar color brown", "Possible are"),
+            ("bossbar set t:bar players @a[name=Ben]", "Nothing changed"),
+            ("bossbar set t:bar players @a", "1 player"),
+        ] {
+            wrong.extend(ask(&mut rcon, line, wanted).err());
+        }
+        if !wrong.is_empty() {
+            return Err(wrong.join("\n"));
+        }
+        let shown = next(&mut anna, data, 0).await?;
+        assert!(String::from_utf8_lossy(&shown).contains("Big Boss"));
+        // Fill, color, style and flags
+        assert_eq!(shown[shown.len() - 7..], [0, 0, 0, 0, 3, 0, 0]);
+
+        ask(&mut rcon, "scoreboard players set half n 50", "50")?;
+        ask(&mut rcon, "execute store result bossbar t:bar value run scoreboard players get half n", "has 50")?;
+        assert_eq!(next(&mut anna, data, 2).await?, 0.5f32.to_be_bytes());
+        ask(&mut rcon, "execute store result bossbar t:bar max run scoreboard players get half n", "has 50")?;
+        assert_eq!(next(&mut anna, data, 2).await?, 1.0f32.to_be_bytes());
+        ask(&mut rcon, "bossbar set t:bar style notched_10", "Set style")?;
+        assert_eq!(next(&mut anna, data, 4).await?, [3, 2]);
+        ask(&mut rcon, "bossbar set t:bar name Small Boss", "[Small Boss]")?;
+        assert!(String::from_utf8_lossy(&next(&mut anna, data, 3).await?).contains("Small Boss"));
+        ask(&mut rcon, "bossbar set t:bar visible false", "Set visible")?;
+        next(&mut anna, data, 1).await?;
+        // What nobody sees is not sent, the next thing is the whole bar.
+        ask(&mut rcon, "bossbar set t:bar value 25", "Set value")?;
+        ask(&mut rcon, "bossbar set t:bar visible true", "Set visible")?;
+        let shown = next(&mut anna, data, 0).await?;
+        assert_eq!(shown[shown.len() - 7..], [0x3F, 0, 0, 0, 3, 2, 0]);
+        ask(&mut rcon, "bossbar set t:bar players", "0 players")?;
+        next(&mut anna, data, 1).await?;
+        ask(&mut rcon, "bossbar set t:bar players Anna", "1 player")?;
+        next(&mut anna, data, 0).await.map(drop)
+    };
+    check(run.await);
+    drop(rcon);
+    let server = server.restart();
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let run = async {
+        for (line, wanted) in [
+            ("data get storage t:s sum", "5"),
+            ("bossbar get t:bar value", "25"),
+            ("bossbar get t:bar players", "0 players"),
+            ("bossbar add t:other Other", "[Other]"),
+        ] {
+            ask(&mut rcon, line, wanted)?;
+        }
+        let mut anna = Client::join(data, &server.addr, "Anna", 4).await?;
+        let shown = next(&mut anna, data, 0).await?;
+        assert!(String::from_utf8_lossy(&shown).contains("Small Boss"));
+        ask(&mut rcon, "bossbar get t:bar players", "Anna")?;
+        ask(&mut rcon, "bossbar remove t:bar", "Removed")?;
+        next(&mut anna, data, 1).await?;
+        ask(&mut rcon, "bossbar list", "1 bar: t:other")
+    };
+    check(run.await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3514,4 +3869,205 @@ async fn blows_bring_the_dragon_down() {
         becomes(rcon, &mut anna, &there(&format!("if block 0 {} 0 dragon_egg", y + 4)), "passed", 5).await
     };
     check(run.await);
+}
+
+/// Food gets done over the flames, a shovel puts them out, and pots take plants.
+#[tokio::test(flavor = "multi_thread")]
+async fn campfires_roast_and_pots_hold_plants() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "hearth", "difficulty=peaceful", "");
+    server.say("gamerule spawn_mobs false");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default().map(|v| v.floor() as i32);
+        let (fire, pot) = (BlockPos::new(x + 2, y, z), BlockPos::new(x, y, z + 2));
+        server.say(&format!("setblock {} {y} {z} campfire", fire.x));
+        server.say(&format!("setblock {x} {y} {} flower_pot", pot.z));
+        sees(&mut anna, pot, "flower_pot").await?;
+
+        hold(&mut server, &mut anna, "beef", 1).await?;
+        anna.use_on(fire)?;
+        anna.flush().await?;
+        let content = data.packets.play_out.block_entity_data;
+        let shown = |c: &Client, id: i32| id == content && c.body().windows(14).any(|part| part == b"minecraft:beef");
+        anna.until("the beef on the fire", shown).await?;
+
+        hold(&mut server, &mut anna, "poppy", 1).await?;
+        anna.use_on(pot)?;
+        anna.flush().await?;
+        sees(&mut anna, pot, "potted_poppy").await?;
+        server.say("clear Anna");
+        rest(&mut anna, 300).await;
+        anna.use_on(pot)?;
+        anna.flush().await?;
+        sees(&mut anna, pot, "flower_pot").await?;
+
+        // Half a minute until it is done
+        for _ in 0..2 {
+            rest(&mut anna, 10_000).await;
+        }
+        meets(&mut anna, "item").await?;
+        hold(&mut server, &mut anna, "iron_shovel", 1).await?;
+        anna.use_on(fire)?;
+        anna.flush().await?;
+        sees(&mut anna, fire, "campfire[lit=false]").await
+    };
+    check(run.await);
+    server.stop();
+}
+
+/// A bee collects nectar, moves into the hive and leaves it when it burns. Whoever takes the honey gets stung.
+#[tokio::test(flavor = "multi_thread")]
+async fn bees_work_and_defend_their_honey() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "bees", QUIET, "");
+    for rule in ["spawn_mobs false", "random_tick_speed 0", "advance_time false", "advance_weather false"] {
+        server.say(&format!("gamerule {rule}"));
+    }
+    server.say("time set noon");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        let [x, y, z] = anna.pos.unwrap_or_default().map(|v| v.floor() as i32);
+        let hive = BlockPos::new(x + 2, y + 1, z);
+        server.say(&format!("setblock {} {} {z} beehive[facing=north]", hive.x, hive.y));
+        for i in 0..3 {
+            server.say(&format!("setblock {} {y} {} dandelion", x + 3 + i, z - 3));
+        }
+        server.say(&format!("summon bee {}.5 {}.5 {}.5", x + 3, y + 1, z - 3));
+        let (bee, _) = meets(&mut anna, "bee").await?;
+        let flags = "Bee.DATA_FLAGS_ID";
+        let mut laden = Err(String::new());
+        for _ in 0..6 {
+            laden = anna.until("nectar", |c, id| shows(c, id, bee, flags, &[8])).await;
+            if laden.is_ok() {
+                break;
+            }
+        }
+        laden?;
+        let gone = data.packets.play_out.remove_entities;
+        let mut wanted = vec![1];
+        wanted.varint(bee);
+        let mut home = Err(String::new());
+        for _ in 0..3 {
+            home = anna.until("the way home", |c, id| id == gone && c.body() == wanted).await;
+            if home.is_ok() {
+                break;
+            }
+        }
+        home?;
+
+        // A flame drives it out again.
+        server.say(&format!("setblock {} {} {z} netherrack", hive.x + 1, hive.y - 1));
+        server.say(&format!("setblock {} {} {z} fire", hive.x + 1, hive.y));
+        meets(&mut anna, "bee").await?;
+        server.say(&format!("setblock {} {} {z} air", hive.x + 1, hive.y));
+
+        server.say(&format!("setblock {} {} {z} beehive[facing=north,honey_level=5]", hive.x, hive.y));
+        sees(&mut anna, hive, "beehive[facing=north,honey_level=5]").await?;
+        hold(&mut server, &mut anna, "shears", 1).await?;
+        anna.use_on(hive)?;
+        anna.flush().await?;
+        sees(&mut anna, hive, "beehive[facing=north,honey_level=0]").await?;
+        // It stings once and keeps the mark of it.
+        let mut stung = Err(String::new());
+        for _ in 0..2 {
+            stung = anna
+                .until("a sting", |c, id| {
+                    let kind = c.data.packets.play_out.set_entity_data;
+                    let (index, _) = c.data.field(flags).unwrap_or_default();
+                    id == kind && c.body().windows(3).any(|part| part[..2] == [index, 0] && part[2] & 4 != 0)
+                })
+                .await;
+            if stung.is_ok() {
+                break;
+            }
+        }
+        stung
+    };
+    check(run.await);
+    server.stop();
+}
+
+/// Whoever comes too close to a horse left behind by lightning faces four horsemen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skeleton_horse_is_a_trap() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "horsemen", QUIET, "");
+    server.say("gamerule spawn_mobs false");
+    server.say("time set midnight");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        server.say("gamemode creative Anna");
+        server.say("event trap Anna");
+        let (horse, [x, y, z]) = meets(&mut anna, "skeleton_horse").await?;
+        // Nothing happens at a distance.
+        rest(&mut anna, 500).await;
+        server.say(&format!("tp Anna {x} {y} {}", z + 2.0));
+        // Four skeletons, and each of them sits on a horse of its own.
+        let seats = data.packets.play_out.set_passengers;
+        let (mut skeletons, mut mounts) = (Vec::new(), HashMap::new());
+        anna.until("four horsemen", |c, id| {
+            skeletons.extend(appeared(c, id, "skeleton").map(|(skeleton, _)| skeleton));
+            if id == seats {
+                let mut r = Reader::new(c.body());
+                if let (Ok(mount), Ok(1), Ok(rider)) = (r.varint(), r.varint(), r.varint()) {
+                    mounts.insert(rider, mount);
+                }
+            }
+            skeletons.len() == 4 && skeletons.iter().all(|skeleton| mounts.contains_key(skeleton))
+        })
+        .await?;
+        let steeds: HashSet<i32> = skeletons.iter().map(|skeleton| mounts[skeleton]).collect();
+        assert!(steeds.len() == 4 && steeds.contains(&horse));
+        // At first nothing can harm them.
+        rest(&mut anna, 4000).await;
+        server.say("kill @e[type=skeleton]");
+        event(&mut anna, skeletons[3], 3).await
+    };
+    check(run.await);
+    server.stop();
+}
+
+/// What falls out of a frame lands in front of the wall and not inside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_drop_their_items_in_front_of_the_wall() {
+    let Some((data, path)) = data() else { return };
+    let mut server = Running::start(&path, "frames", "difficulty=peaceful", "");
+    let mut rcon = Rcon::connect(&server.rcon, "secret").expect("RCON");
+    let run = async {
+        let mut anna = server.join(data, "Anna").await?;
+        server.say("fill 4 -60 5 5 -57 11 stone");
+        server.say("tp Anna 1.2 -60 8.5");
+        anna.until("place", |c, _| c.pos == Some([1.2, -60.0, 8.5])).await?;
+        let inside = "execute if entity @e[type=item,x=4.2,y=-61,z=4,dx=1,dy=5,dz=8]";
+        for round in 0..10 {
+            server.say("gamemode creative Anna");
+            hold(&mut server, &mut anna, "item_frame", 1).await?;
+            anna.use_side(BlockPos::new(4, FLOOR + 1, 8), 4)?;
+            anna.flush().await?;
+            let (frame, _) = meets(&mut anna, "item_frame").await?;
+            hold(&mut server, &mut anna, "elytra", 1).await?;
+            touch(&mut anna, frame).await?;
+            rest(&mut anna, 100).await;
+            server.say("clear Anna");
+            server.say("gamemode survival Anna");
+            // First the content comes off, then the frame itself.
+            for item in ["the elytra", "the frame"] {
+                anna.send(PlayIn::Attack, |out| out.varint(frame)).await?;
+                meets(&mut anna, "item").await.map_err(|e| format!("{item}, round {round}: {e}"))?;
+            }
+            // Otherwise she sometimes picks up what falls towards her.
+            server.say("gamemode spectator Anna");
+            rest(&mut anna, 700).await;
+            let stuck = rcon.run(inside).map_err(|e| e.to_string())?;
+            if stuck.contains("count") {
+                return Err(format!("round {round}: something is stuck in the wall: {stuck}"));
+            }
+            becomes(&mut rcon, &mut anna, "execute if entity @e[type=item]", "count: 2", 2).await?;
+            server.say("kill @e[type=item]");
+        }
+        Ok(())
+    };
+    check(run.await);
+    server.stop();
 }

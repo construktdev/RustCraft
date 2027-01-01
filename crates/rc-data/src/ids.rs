@@ -73,6 +73,7 @@ outbound!(PlayOut = "play/clientbound" {
     pong_response, open_sign_editor, update_recipes, open_book, clear_titles, explode,
     set_passengers, set_entity_link, merchant_offers, mount_screen_open, move_vehicle,
     map_item_data, level_particles, set_objective, set_display_objective, set_score, reset_score,
+    set_player_team,
 });
 
 inbound!(LoginIn = "login/serverbound" {

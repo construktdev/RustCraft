@@ -201,6 +201,8 @@ pub struct Player {
     pub last_damage: f32,
     pub last_attack: u64,
     pub last_attacker: Option<(String, u64)>,
+    /// Network ID of whoever hurt this player last, and when
+    pub attacker: Option<(i32, u64)>,
     pub sneaking: bool,
     pub sprinting: bool,
     /// Entity this player sits on
@@ -256,6 +258,8 @@ pub struct Player {
     pub shown_health: (f32, i32, f32),
     /// Knows the scoreboard and only needs its changes
     pub board: bool,
+    /// Values last entered for objectives that follow them, and when
+    pub tracked: (u32, [i32; 6]),
     /// Marks from `/tag`
     pub tags: Vec<String>,
     pub shown_absorption: f32,
@@ -321,6 +325,7 @@ impl Player {
             last_damage: 0.0,
             last_attack: 0,
             last_attacker: None,
+            attacker: None,
             sneaking: false,
             sprinting: false,
             vehicle: None,
@@ -360,6 +365,7 @@ impl Player {
             shown_pose: Pose::Standing,
             shown_health: (-1.0, 0, 0.0),
             board: false,
+            tracked: (0, [0; 6]),
             tags: Vec::new(),
             shown_absorption: 0.0,
             shown_air: MAX_AIR,

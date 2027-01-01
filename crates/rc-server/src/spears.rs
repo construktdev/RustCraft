@@ -387,13 +387,14 @@ impl Server {
     }
 
     /// Moves a creature or the mount it sits on.
-    fn advance(&mut self, entity: &Entity, mob: &mut Mob, goal: [f64; 3]) {
+    pub fn advance(&mut self, entity: &Entity, mob: &mut Mob, goal: [f64; 3]) {
         let mount = entity.vehicle.and_then(|id| self.entities.by_id(id)).and_then(|i| self.entities.get_mut(i));
         match mount.map(|e| &mut e.kind) {
             Some(Kind::Mob(mount)) => {
                 mob.halt();
                 let pace = match mount.species.name {
                     "zombie_horse" => 1.4,
+                    "skeleton_horse" => 1.2,
                     "camel_husk" => 4.0,
                     _ => 1.0,
                 };

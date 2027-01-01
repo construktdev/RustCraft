@@ -571,7 +571,7 @@ mod tests {
         let inside = BlockPos::new(2, 2, 0);
         let gate = world.gate_around(inside).unwrap();
         assert_eq!(gate, Opening { axis: Axis::X, corner: BlockPos::new(1, 1, 0), width: 2, height: 3 });
-        assert!(world.kindle(BlockPos::new(1, 1, 0), &mut rng));
+        assert!(world.kindle(&tables, BlockPos::new(1, 1, 0)));
         world.calm(&tables, &mut rng);
         assert_eq!(world.portals.len(), 6);
         assert_eq!(world.gate_at(inside), Some(gate));
@@ -589,8 +589,8 @@ mod tests {
     #[test]
     fn the_nearest_portal_is_the_way_out() {
         let Some(mut world) = lab("way_out") else { return };
-        let mut rng = Rng::new(1);
-        world.kindle(BlockPos::new(1, 1, 0), &mut rng);
+        let tables = Tables::new(world.data);
+        world.kindle(&tables, BlockPos::new(1, 1, 0));
         let gate = world.gate_at(BlockPos::new(1, 1, 0)).unwrap();
         // The test world has no chunks beyond its middle, so no other one can be built.
         assert_eq!(world.way_out(BlockPos::new(-3, 9, 3), Axis::Z, false), Some(Some(gate)));
